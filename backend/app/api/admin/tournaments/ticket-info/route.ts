@@ -1,11 +1,10 @@
-// ==========================================
-// Admin API - Tournament ticket information
-// Uses platform Reservoir: reservoir status + ticket-units (IDs and value metadata).
-// ==========================================
+// Admin read of this player's unique tournament tickets and fungible credits.
 
 import { NextRequest } from 'next/server';
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
-import { platformGamePassClient, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import { buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import { readAppHoldings } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { availableTickets, readPlayerTickets } from '@/lib/services/platform/reservoir/ticket-units';
 import { handleCorsPreflight } from '@/lib/cors';
 
 export async function OPTIONS(request: NextRequest) {
@@ -16,43 +15,42 @@ export const POST = withApiHandler(
   async (request: NextRequest) => {
     const body = await getRequestBody<{
       playerAddress?: string;
-      ticketId?: number;
-      contract?: 'new' | 'old' | 'both';
       ecosystemId?: string;
     }>(request);
 
-    const { playerAddress } = body;
-
-    if (!playerAddress) {
-      throw new Error('playerAddress is required. Lookup by ticketId only is game-specific; implement in game backend if needed.');
+    const playerAddress = body.playerAddress?.trim() ?? '';
+    if (!playerAddress.startsWith('0x')) {
+      throw new Error('playerAddress is required');
     }
 
-    const platformOptions = buildPlatformCallOptions(request, body);
-
-    const [status, ticketsResult] = await Promise.all([
-      platformGamePassClient.getReservoirStatus(playerAddress, platformOptions),
-      platformGamePassClient.getAvailableTicketUnits(playerAddress, platformOptions),
+    const options = buildPlatformCallOptions(request, body);
+    const [holdings, ticketRead] = await Promise.all([
+      readAppHoldings(playerAddress, options),
+      readPlayerTickets(playerAddress, options),
     ]);
-
-    if (!status.success) {
-      throw new Error(status.error ?? 'Failed to get reservoir status');
+    if (!holdings.success) {
+      throw new Error(holdings.error ?? 'Failed to read wallet holdings');
+    }
+    if (!ticketRead.success) {
+      throw new Error(ticketRead.error ?? 'Failed to read tickets');
     }
 
-    const tickets = ticketsResult.success
-      ? (ticketsResult.tickets ?? []).map((t) => ({
-          ticketId: t.ticketId,
-          valuePaidUsdCents: t.valuePaidUsdCents ?? 0,
-          purchasedAt: t.purchasedAt ?? 0,
-        }))
-      : [];
+    const tickets = availableTickets(ticketRead.tickets).map((ticket) => ({
+      ticketId: ticket.unitId,
+      unitId: ticket.unitId,
+      valuePaidUsdCents: ticket.valuePaidUsdCents,
+      purchasedAt: ticket.purchasedAt,
+      metadata: ticket.metadata,
+      data: ticket.data,
+    }));
 
     return {
       success: true,
       playerAddress,
+      credits: holdings.credits,
       tickets,
       totalTickets: tickets.length,
-      balance: status.balance ?? 0,
-      itemCount: status.itemCount ?? 0,
+      holdingsObjectId: ticketRead.holdingsObjectId ?? holdings.holdingsObjectId,
     };
   }
 );

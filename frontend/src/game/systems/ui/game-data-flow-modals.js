@@ -58,6 +58,29 @@ function onBadgeModalHidden() {
             updateGameReadiness();
           }
         } catch (_) {}
+
+        const continueAfterMint = window.__continueAfterMintOffer;
+        if (typeof continueAfterMint === 'function') {
+          window.__continueAfterMintOffer = null;
+          window.__revealMenuAfterMint = false;
+          continueAfterMint();
+        } else if (window.__revealMenuAfterMint) {
+          window.__revealMenuAfterMint = false;
+          const mainMenu = document.getElementById('mainMenuOverlay');
+          if (mainMenu) {
+            mainMenu.classList.remove('main-menu-overlay-hidden');
+            mainMenu.classList.add('main-menu-overlay-visible');
+            mainMenu.style.display = '';
+            mainMenu.style.visibility = '';
+            mainMenu.style.opacity = '';
+          }
+          if (typeof MenuService !== 'undefined') {
+            MenuService._isVisible = true;
+            if (typeof MenuService._updateGameState === 'function') {
+              MenuService._updateGameState({ isMenuVisible: true });
+            }
+          }
+        }
       } else {
         console.log('⏳ [FLOW MODALS] Badge modal still visible - skipping load');
       }

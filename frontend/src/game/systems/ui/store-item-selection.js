@@ -96,6 +96,21 @@ async function removeOfferFromSelection(offerId, event) {
   }
 }
 
+async function clearOfferFromSelection(offerId, event) {
+  if (event) {
+    event.stopPropagation();
+    event.preventDefault();
+  }
+  const sel = getSelectedOffersState();
+  if (!sel) return;
+  const id = String(offerId || '').trim();
+  if (!id || sel[id] == null) return;
+  delete sel[id];
+  if (typeof updateStoreUI === 'function') {
+    await updateStoreUI();
+  }
+}
+
 function selectStoreOffer(offerId) {
   console.log('🛒 [STORE ITEM SELECTION] Selecting offer:', offerId);
   void addOfferToSelection(offerId);
@@ -113,7 +128,11 @@ function getItemQuantity(itemId, level) {
 /**
  * Add item to selection (increment quantity)
  */
-async function addItemToSelection(itemId, level) {
+async function addItemToSelection(itemId, level, event) {
+  if (event) {
+    event.stopPropagation();
+    event.preventDefault();
+  }
   const offerId = resolveOfferIdForItemLevel(itemId, level);
   if (!offerId) return;
   await addOfferToSelection(offerId);
@@ -245,6 +264,7 @@ if (typeof window !== 'undefined') {
   window.selectStoreOffer = selectStoreOffer;
   window.addOfferToSelection = addOfferToSelection;
   window.removeOfferFromSelection = removeOfferFromSelection;
+  window.clearOfferFromSelection = clearOfferFromSelection;
   window.clearLevelSelection = clearLevelSelection;
   window.clearStoreSelection = clearStoreSelection;
 }

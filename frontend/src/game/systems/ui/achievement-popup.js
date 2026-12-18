@@ -79,7 +79,7 @@ function showAchievementPopup(achievements) {
           </div>
         </div>
         <div class="achievement-rewards">
-          ${achievement.credits > 0 ? `<div class="achievement-reward"><span class="reward-icon">💰</span> ${achievement.credits} Free Credit${achievement.credits > 1 ? 's' : ''}</div>` : ''}
+          ${achievement.credits > 0 ? `<div class="achievement-reward"><span class="reward-icon">${typeof storeIconForId === 'function' ? storeIconForId('credits') : '🪙'}</span> ${achievement.credits} Free Credit${achievement.credits > 1 ? 's' : ''}</div>` : ''}
           ${itemsList ? `<div class="achievement-reward"><span class="reward-icon">🎁</span> ${itemsList}</div>` : ''}
         </div>
       </div>

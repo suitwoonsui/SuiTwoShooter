@@ -1,20 +1,22 @@
 // ==========================================
 // Platform App Config - Use platform as the single source for game config (apps define; platform stores).
 // When enabled: GET /api/game-config returns platform config; admin pack/ticket/minBalance/badge proxy to platform.
-// Packs/ticket bundles: Stockroom. minTokenBalance: Helm. Badge: discounts+thresholds in Aquifer (badge_discounts_and_thresholds), minting fee in Helm (badge_minting_fee).
-// Pack/ticket writes use Channel item SKUs (stockroom-admin-set-item-listing / remove-item-listing). Bundle-only rows use stockroom-admin-set-offer (type 1). Helm writes use app-config-set/app-config-remove.
+// Packs/ticket bundles: Stockroom. minTokenBalance: Helm. Badge discounts+thresholds: Aquifer definition key badge_discounts_and_thresholds (Aquifer is generic defs; badges are one consumer). Minting fee: Helm (badge_minting_fee).
+// Pack/ticket writes use stockroom-v2-set-item-listing / stockroom-v2-remove-item-listing.
+// Bundle rows use stockroom-v2-set-offer. Helm keys use app-config-set (needs a Helm runtime-config object on the platform).
 //
 // Env: PLATFORM_APP_CONFIG_URL | PLATFORM_BACKEND_URL | API_BASE_URL (platform base),
 //      optional API key override (PLATFORM_API_KEY / PLATFORM_ECOSYSTEM_API_KEY),
 //      corridor caps via CORRIDOR_CAPABILITY_OBJECT_ID_*, CORRIDOR_ADMIN_CAP_OBJECT_ID_*.
 // ==========================================
 
-import { getApiKeyForEcosystemApp, getCorridorCapabilityObjectIdFromEnv, getCorridorAdminCapabilityObjectIdFromEnv, getEcosystemIdFromEnv, getAppIdFromEnv, getSonarClient, buildBatchViaChannel, platformTxClient, platformMilestonesClient } from '@/lib/services/platform/client/platform-client';
+import { getApiKeyForEcosystemApp, getCorridorCapabilityObjectIdFromEnv, getCorridorAdminCapabilityObjectIdFromEnv, getEcosystemIdFromEnv, getAppIdFromEnv, getSonarClient, getStockroomCatalogV2ObjectIdFromEnv, getObjectGraphWriteParams, buildBatchViaChannel, platformTxClient, platformMilestonesClient } from '@/lib/services/platform/client/platform-client';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
 import { getConfig } from '@/config/config';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { priceConverter } from '@/lib/services/payments/converter/price-converter';
+import { PUBLIC_GAME_CONFIG_TTL_MS } from '@/lib/cache/game-config-ttl';
 
 const PLATFORM_APP_CONFIG_URL = process.env.PLATFORM_APP_CONFIG_URL
   || process.env.PLATFORM_BACKEND_URL
@@ -26,26 +28,43 @@ const PLATFORM_APP_ID = process.env.PLATFORM_APP_ID || process.env.APP_ID || '';
 const PLATFORM_API_KEY_OVERRIDE = process.env.PLATFORM_API_KEY || '';
 const PLATFORM_ECOSYSTEM_API_KEY_OVERRIDE = process.env.PLATFORM_ECOSYSTEM_API_KEY || '';
 
+function stockroomCatalogIdOrError():
+  | { stockroomCatalogV2ObjectId: string }
+  | { success: false; error: string } {
+  const stockroomCatalogV2ObjectId = getStockroomCatalogV2ObjectIdFromEnv();
+  if (!stockroomCatalogV2ObjectId.startsWith('0x')) {
+    return {
+      success: false,
+      error:
+        'STOCKROOM_CATALOG_V2_OBJECT_ID is required in config/contracts.<network>.json for Stockroom v2 writes.',
+    };
+  }
+  return { stockroomCatalogV2ObjectId };
+}
+
 /**
- * In-memory cache for platform app config (Stockroom + Helm + Aquifer badge key in one fetch).
- * Default 30 minutes — aligns with long-lived store/tier config; override with PLATFORM_APP_CONFIG_CACHE_TTL_MS (milliseconds).
+ * In-memory fill cache for platform app config (Stockroom + Helm + Aquifer).
+ * Single TTL: PUBLIC_GAME_CONFIG_TTL_MS (`PUBLIC_DATA_GAME_CONFIG_TTL_MS`).
  * Call invalidatePlatformAppConfigCache() after admin pack/helm/stockroom updates.
  */
-function readMsFromEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-const APP_CONFIG_CACHE_TTL_MS = readMsFromEnv('PLATFORM_APP_CONFIG_CACHE_TTL_MS', 30 * 60 * 1000);
+type DefaultRewardConfigFill = {
+  rewardDepth: number;
+  poolDepth: number;
+  poolDistribution: number[];
+  poolSource: number;
+  itemRewards: Record<number, Array<{ itemId: string; level: number; quantity: number }>>;
+};
+
 type PlatformAppConfigResult = {
   packs: Array<{ packType: number; priceUsdCents: number; games: number; name: string; description: string }>;
   ticketBundles: Array<{ packType: number; quantity: number; priceUsdCents: number; name: string; description: string }>;
+  stockroomOffers?: Record<string, StockroomOfferDef>;
   minTokenBalance?: number;
   badgeConfig?: BadgeConfigFromPlatform;
   tournamentCreationFeeUsdCents?: number;
   tournamentCreationFeeToken?: 'SUI' | 'MEWS' | 'USDC';
   tournamentCreationFeeTokenAmount?: number;
+  defaultRewardConfig?: DefaultRewardConfigFill;
   configSource: 'platform' | 'none';
   platformDebug?: PlatformAppConfigDebug;
 } | null;
@@ -59,19 +78,23 @@ let appConfigInFlight: Promise<{
   tournamentCreationFeeUsdCents?: number;
   tournamentCreationFeeToken?: 'SUI' | 'MEWS' | 'USDC';
   tournamentCreationFeeTokenAmount?: number;
+  defaultRewardConfig?: DefaultRewardConfigFill;
   configSource: 'platform' | 'none';
   platformDebug?: PlatformAppConfigDebug;
 } | null> | null = null;
 
-/** Invalidate the platform app-config cache (call after admin updates packs/helm/badge). */
-export function invalidatePlatformAppConfigCache(): void {
+export function clearPlatformAppConfigFillCache(): void {
   appConfigCache = null;
   appConfigInFlight = null;
-  import('@/lib/cache/public-nonuser-data-cache')
-    .then((m) => m.invalidateGameConfigPublicCache())
-    .catch((e) =>
-      PlatformLogger.warn('invalidateGameConfigPublicCache failed', { error: String(e) })
-    );
+}
+
+export function isPlatformAppConfigCacheFresh(): boolean {
+  return !!(appConfigCache && Date.now() < appConfigCache.expiresAt);
+}
+
+/** Invalidate the platform app-config cache (call after admin updates packs/helm/badge). */
+export function invalidatePlatformAppConfigCache(): void {
+  clearPlatformAppConfigFillCache();
 }
 
 export function isPlatformAppConfigEnabled(): boolean {
@@ -101,7 +124,7 @@ export function getPlatformEcosystemApiKey(): string {
   if (PLATFORM_ECOSYSTEM_API_KEY_OVERRIDE) return PLATFORM_ECOSYSTEM_API_KEY_OVERRIDE;
   const ecoFromEnv = getEcosystemIdFromEnv() || PLATFORM_ECOSYSTEM_ID;
   const appFromEnv = getAppIdFromEnv() || PLATFORM_APP_ID;
-  return getApiKeyForEcosystemApp(ecoFromEnv, appFromEnv) || '';
+  return getApiKeyForEcosystemApp(ecoFromEnv, appFromEnv) || process.env.AQUEDUCT_API_KEY || process.env.API_KEY || process.env.ADMIN_API_KEY || '';
 }
 
 /** Key prefix for credit/ticket pack config. This game uses "pack:N" (N = packType). */
@@ -135,7 +158,7 @@ export type PlatformAppConfigDebug = {
   lookupAppIdTruncated?: string;
 };
 
-/** Badge config: discounts + thresholds from Aquifer (key badge_discounts_and_thresholds), mint/upgrade fees from Helm. Only chain-sourced; fee fields omitted when not set on Helm. */
+/** Badge config: discounts + thresholds from an Aquifer definition (key badge_discounts_and_thresholds); mint/upgrade fees from Helm. Only chain-sourced; fee fields omitted when not set on Helm. */
 export type BadgeConfigFromPlatform = {
   storeDiscounts: number[];
   gameplayDiscounts: number[];
@@ -147,7 +170,7 @@ export type BadgeConfigFromPlatform = {
   version: number;
 };
 
-/** Aquifer key for badge discounts and thresholds (storeDiscounts, gameplayDiscounts, thresholds, version). */
+/** App Aquifer definition key used by badges for discounts/thresholds (storeDiscounts, gameplayDiscounts, thresholds, version). */
 export const AQUIFER_BADGE_DISCOUNTS_AND_THRESHOLDS_KEY = 'badge_discounts_and_thresholds';
 /** Helm key for badge minting fee only (value = base64 JSON { mintingFeeUsdCents }). */
 export const HELM_BADGE_MINTING_FEE_KEY = 'badge_minting_fee';
@@ -156,7 +179,7 @@ export const HELM_BADGE_UPGRADE_FEE_KEY = 'badge_upgrade_fee';
 /** Helm key for regatta (tournament) creation fee — app fee in USD cents (value = base64 JSON { tournamentCreationFeeUsdCents }). */
 export const HELM_REGATTA_CREATION_FEE_KEY = 'regatta_creation_fee';
 
-/** Use app-scoped Aquifer key to prevent cross-app badge config leakage. */
+/** Use app-scoped Aquifer definition key to prevent cross-app leakage of this badge-related definition. */
 function getAppScopedBadgeDiscountsThresholdsKey(): string {
   const appId = getPlatformAppId().trim().toLowerCase();
   return appId ? `${AQUIFER_BADGE_DISCOUNTS_AND_THRESHOLDS_KEY}:${appId}` : AQUIFER_BADGE_DISCOUNTS_AND_THRESHOLDS_KEY;
@@ -310,7 +333,7 @@ function ticketBundlesFromStockroomOffers(offers: Record<string, StockroomOfferD
   return ticketBundles;
 }
 
-/** Fetch app config from platform. Packs/ticket bundles: Stockroom. minTokenBalance: Helm. Badge: discounts+thresholds from Aquifer (badge_discounts_thresholds), minting fee from Helm (badge_minting_fee). Regatta: app creation fee from Helm (regatta_creation_fee). Runs Stockroom, Helm, and Aquifer in parallel for lower latency. */
+/** Fetch app config from platform. Packs/ticket bundles: Stockroom. minTokenBalance: Helm. Badge discounts+thresholds: Aquifer definition key badge_discounts_and_thresholds; minting fee: Helm. Regatta creation fee: Helm. Runs Stockroom, Helm, and Aquifer in parallel for lower latency. */
 export async function fetchPlatformAppConfig(): Promise<{
   packs: Array<{ packType: number; priceUsdCents: number; games: number; name: string; description: string }>;
   ticketBundles: Array<{ packType: number; quantity: number; priceUsdCents: number; name: string; description: string }>;
@@ -325,6 +348,7 @@ export async function fetchPlatformAppConfig(): Promise<{
   /** Optional token-denominated source for tournament creation fee. */
   tournamentCreationFeeToken?: 'SUI' | 'MEWS' | 'USDC';
   tournamentCreationFeeTokenAmount?: number;
+  defaultRewardConfig?: DefaultRewardConfigFill;
   configSource: 'platform' | 'none';
   /** Set when platform returned empty config (helps diagnose app_id / store match). */
   platformDebug?: PlatformAppConfigDebug;
@@ -358,6 +382,7 @@ async function fetchPlatformAppConfigUncached(): Promise<{
   /** Optional token-denominated source for tournament creation fee. */
   tournamentCreationFeeToken?: 'SUI' | 'MEWS' | 'USDC';
   tournamentCreationFeeTokenAmount?: number;
+  defaultRewardConfig?: DefaultRewardConfigFill;
   configSource: 'platform' | 'none';
   /** Set when platform returned empty config (helps diagnose app_id / store match). */
   platformDebug?: PlatformAppConfigDebug;
@@ -457,12 +482,26 @@ async function fetchPlatformAppConfigUncached(): Promise<{
             thresholds: parsed.thresholds,
             version: parsed.version,
           };
+        } else {
+          PlatformLogger.info('[APP_CONFIG] Aquifer definition present but incomplete; badge config that uses this key omitted until filled', {
+            key: badgeDefinitionKey,
+          });
         }
       } catch {
-        PlatformLogger.warn('[APP_CONFIG] Aquifer badge_discounts_and_thresholds parse failed; badge config may be partial', { key: badgeDefinitionKey });
+        PlatformLogger.warn('[APP_CONFIG] Aquifer definition parse failed; badge config that uses this key may be partial', {
+          key: badgeDefinitionKey,
+        });
       }
+    } else if (aquiferResult.success) {
+      // Empty store / missing key is allowed until the app fills Aquifer — notify only, do not treat as failure.
+      PlatformLogger.info('[APP_CONFIG] Aquifer definition empty or unset; badge config that uses this key omitted until filled', {
+        key: badgeDefinitionKey,
+      });
     } else {
-      PlatformLogger.warn('[APP_CONFIG] Aquifer badge_discounts_and_thresholds unavailable; badge config may be partial', { key: badgeDefinitionKey });
+      PlatformLogger.warn('[APP_CONFIG] Aquifer definition fetch failed; badge config that uses this key may be partial', {
+        key: badgeDefinitionKey,
+        error: (aquiferResult as { error?: string }).error ?? 'unknown',
+      });
     }
     if (mintingFeeRaw) {
       try {
@@ -532,6 +571,16 @@ async function fetchPlatformAppConfigUncached(): Promise<{
       }
     }
 
+    let defaultRewardConfig: DefaultRewardConfigFill | undefined;
+    const rewardRaw = config.default_reward_config ?? config.defaultRewardConfig;
+    if (typeof rewardRaw === 'string' && rewardRaw.trim()) {
+      const { parseDefaultRewardConfigFromHelmValue } = await import(
+        '@/lib/services/tournament/rewards-config/default-reward-config-store'
+      );
+      const parsed = parseDefaultRewardConfigFromHelmValue(rewardRaw);
+      if (parsed) defaultRewardConfig = parsed;
+    }
+
     const result: NonNullable<PlatformAppConfigResult> = {
       packs,
       ticketBundles,
@@ -541,10 +590,11 @@ async function fetchPlatformAppConfigUncached(): Promise<{
       ...(tournamentCreationFeeUsdCents !== undefined && { tournamentCreationFeeUsdCents }),
       ...(tournamentCreationFeeToken !== undefined && { tournamentCreationFeeToken }),
       ...(tournamentCreationFeeTokenAmount !== undefined && { tournamentCreationFeeTokenAmount }),
+      ...(defaultRewardConfig && { defaultRewardConfig }),
       configSource,
       ...(platformDebug && { platformDebug }),
     };
-    appConfigCache = { value: result, expiresAt: Date.now() + APP_CONFIG_CACHE_TTL_MS };
+    appConfigCache = { value: result, expiresAt: Date.now() + PUBLIC_GAME_CONFIG_TTL_MS };
     return result;
   } catch {
     return null;
@@ -653,7 +703,7 @@ export async function platformSetStockroomOffer(body: {
   maxSupply?: number;
   provisionItemKey?: string;
   active?: boolean;
-  bundleLines?: Array<{ balanceKey: string; amount: number }>;
+  bundleLines?: Array<{ balanceKey: string; amount: number; unitKind?: number }>;
 }): Promise<{ success: boolean; digest?: string; error?: string }> {
   if (!isPlatformAppConfigEnabled()) {
     return { success: false, error: 'Platform app config not enabled' };
@@ -686,11 +736,14 @@ export async function platformSetStockroomOffer(body: {
     if (body.offerType === 1 && body.bundleLines && body.bundleLines.length > 0) {
       offerParams.bundleLines = body.bundleLines;
     }
+    const catalog = stockroomCatalogIdOrError();
+    if ('error' in catalog) return catalog;
+    offerParams.stockroomCatalogV2ObjectId = catalog.stockroomCatalogV2ObjectId;
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-set-offer',
+            operationId: 'stockroom-v2-set-offer',
             params: offerParams,
           },
         ],
@@ -709,6 +762,8 @@ export async function platformSetStockroomOffer(body: {
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -740,14 +795,17 @@ export async function platformSetStockroomItemListing(body: {
   if (!corridorAdminCapId?.startsWith('0x')) {
     return { success: false, error: 'Stockroom write requires Channel. Set CORRIDOR_ADMIN_CAP_OBJECT_ID in game backend config/contracts.<network>.json.' };
   }
+  const catalog = stockroomCatalogIdOrError();
+  if ('error' in catalog) return catalog;
 
   try {
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-set-item-listing',
+            operationId: 'stockroom-v2-set-item-listing',
             params: {
+              stockroomCatalogV2ObjectId: catalog.stockroomCatalogV2ObjectId,
               itemKey: body.itemKey,
               ...(typeof body.level === 'number' && Number.isFinite(body.level)
                 ? { level: Math.trunc(body.level) }
@@ -779,6 +837,8 @@ export async function platformSetStockroomItemListing(body: {
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -803,15 +863,19 @@ export async function platformSetStockroomCatalogOrder(body: {
   }
   const offerOrder = Array.isArray(body.offerOrder) ? body.offerOrder.map((s) => String(s ?? '').trim()).filter(Boolean) : [];
   if (offerOrder.length === 0) return { success: false, error: 'offerOrder must be a non-empty string[]' };
+  const catalog = stockroomCatalogIdOrError();
+  if ('error' in catalog) return catalog;
 
   try {
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-set-catalog-order',
+            operationId: 'stockroom-v2-set-catalog-order-page',
             params: {
-              offerOrder,
+              stockroomCatalogV2ObjectId: catalog.stockroomCatalogV2ObjectId,
+              pageIndex: 0,
+              entries: offerOrder,
               senderAddress: adminWalletAddress,
               corridorAdminCapId,
             },
@@ -832,6 +896,8 @@ export async function platformSetStockroomCatalogOrder(body: {
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     return { success: false, error: e instanceof Error ? e.message : String(e) };
@@ -854,13 +920,16 @@ export async function platformSetStockroomOfferActive(body: { offerId: string; a
   if (!corridorAdminCapId?.startsWith('0x')) {
     return { success: false, error: 'CorridorAdminCap not configured' };
   }
+  const offerCatalog = stockroomCatalogIdOrError();
+  if ('error' in offerCatalog) return offerCatalog;
   try {
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-set-offer-active',
+            operationId: 'stockroom-v2-set-offer-active',
             params: {
+              stockroomCatalogV2ObjectId: offerCatalog.stockroomCatalogV2ObjectId,
               offerId: body.offerId,
               active: body.active,
               senderAddress: adminWalletAddress,
@@ -883,6 +952,8 @@ export async function platformSetStockroomOfferActive(body: { offerId: string; a
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     return { success: false, error: e instanceof Error ? e.message : String(e) };
@@ -905,13 +976,16 @@ export async function platformSetStockroomItemListingActive(body: {
   if (!corridorAdminCapId?.startsWith('0x')) {
     return { success: false, error: 'CorridorAdminCap not configured' };
   }
+  const listingCatalog = stockroomCatalogIdOrError();
+  if ('error' in listingCatalog) return listingCatalog;
   try {
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-set-item-listing-active',
+            operationId: 'stockroom-v2-set-item-listing-active',
             params: {
+              stockroomCatalogV2ObjectId: listingCatalog.stockroomCatalogV2ObjectId,
               itemKey: body.itemKey,
               level: body.level,
               active: body.active,
@@ -935,6 +1009,8 @@ export async function platformSetStockroomItemListingActive(body: {
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     return { success: false, error: e instanceof Error ? e.message : String(e) };
@@ -958,13 +1034,20 @@ export async function platformRemoveStockroomOffer(offerId: string): Promise<{ s
   if (!corridorAdminCapId?.startsWith('0x')) {
     return { success: false, error: 'App config remove requires Channel. Set CORRIDOR_ADMIN_CAP_OBJECT_ID (or _TESTNET/_MAINNET) in game backend config/contracts.<network>.json.' };
   }
+  const removeOfferCatalog = stockroomCatalogIdOrError();
+  if ('error' in removeOfferCatalog) return removeOfferCatalog;
   try {
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-remove-offer',
-            params: { offerId: trimmed, senderAddress: adminWalletAddress, corridorAdminCapId },
+            operationId: 'stockroom-v2-remove-offer',
+            params: {
+              offerId: trimmed,
+              senderAddress: adminWalletAddress,
+              corridorAdminCapId,
+              stockroomCatalogV2ObjectId: removeOfferCatalog.stockroomCatalogV2ObjectId,
+            },
           },
         ],
       },
@@ -982,6 +1065,8 @@ export async function platformRemoveStockroomOffer(offerId: string): Promise<{ s
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -1005,13 +1090,16 @@ export async function platformRemoveStockroomItemListing(body: {
   if (!corridorAdminCapId?.startsWith('0x')) {
     return { success: false, error: 'CorridorAdminCap not configured' };
   }
+  const removeListingCatalog = stockroomCatalogIdOrError();
+  if ('error' in removeListingCatalog) return removeListingCatalog;
   try {
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'stockroom-admin-remove-item-listing',
+            operationId: 'stockroom-v2-remove-item-listing',
             params: {
+              stockroomCatalogV2ObjectId: removeListingCatalog.stockroomCatalogV2ObjectId,
               itemKey: body.itemKey,
               ...(typeof body.level === 'number' && Number.isFinite(body.level)
                 ? { level: Math.trunc(body.level) }
@@ -1036,6 +1124,8 @@ export async function platformRemoveStockroomItemListing(body: {
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     return { success: false, error: e instanceof Error ? e.message : String(e) };
@@ -1056,12 +1146,28 @@ export async function platformSetConfigKey(key: string, valueBase64: string): Pr
     return { success: false, error: 'App config write requires Channel. Set CORRIDOR_ADMIN_CAP_OBJECT_ID (or _TESTNET/_MAINNET) in game backend config/contracts.<network>.json.' };
   }
   try {
+    const graph = getObjectGraphWriteParams();
+    if (!graph.runtimeConfigObjectId?.startsWith('0x')) {
+      return {
+        success: false,
+        error:
+          'HELM_RUNTIME_CONFIG_OBJECT_ID_* is required in config/contracts.<network>.json for Helm/app-config writes.',
+      };
+    }
     const build = await buildBatchViaChannel(
       {
         operations: [
           {
             operationId: 'app-config-set',
-            params: { key, value: valueBase64, senderAddress: adminWalletAddress, corridorAdminCapId },
+            params: {
+              key,
+              value: valueBase64,
+              senderAddress: adminWalletAddress,
+              corridorAdminCapId,
+              ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+              ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+              runtimeConfigObjectId: graph.runtimeConfigObjectId,
+            },
           },
         ],
       },
@@ -1077,9 +1183,10 @@ export async function platformSetConfigKey(key: string, valueBase64: string): Pr
     );
     if (!result.success) return { success: false, error: result.error ?? 'Transaction failed' };
     invalidatePlatformAppConfigCache();
-    const client = getConfig().sui?.network === 'testnet' ? adminWallet.getTestnetClient() : adminWallet.getMainnetClient();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -1093,7 +1200,7 @@ export async function platformSetMinTokenBalance(minTokenBalance: number): Promi
   return platformSetConfigKey('minTokenBalance', valueBase64);
 }
 
-/** Set badge discounts and thresholds in Aquifer (key badge_discounts_thresholds). Corridor only. */
+/** Set the Aquifer definition used by badges for discounts/thresholds (key badge_discounts_and_thresholds). Corridor only. */
 export async function platformSetBadgeDiscountsThresholds(payload: {
   storeDiscounts: number[];
   gameplayDiscounts: number[];
@@ -1113,6 +1220,14 @@ export async function platformSetBadgeDiscountsThresholds(payload: {
   const valueBase64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
   const badgeDefinitionKey = getAppScopedBadgeDiscountsThresholdsKey();
   try {
+    const graph = getObjectGraphWriteParams();
+    if (!graph.definitionStoreObjectId?.startsWith('0x')) {
+      return {
+        success: false,
+        error:
+          'AQUIFER_DEFINITIONS_OBJECT_ID_* is required in config/contracts.<network>.json for Aquifer definition writes.',
+      };
+    }
     const build = await buildBatchViaChannel(
       {
         operations: [
@@ -1123,6 +1238,9 @@ export async function platformSetBadgeDiscountsThresholds(payload: {
               value: valueBase64,
               corridorAdminCapabilityObjectId: corridorAdminCapId,
               senderAddress: adminWalletAddress,
+              ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+              ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+              definitionStoreObjectId: graph.definitionStoreObjectId,
             },
           },
         ],
@@ -1141,6 +1259,8 @@ export async function platformSetBadgeDiscountsThresholds(payload: {
     invalidatePlatformAppConfigCache();
     const readClient = getSonarClient();
     await readClient.waitForTransaction({ digest: result.digest!, timeout: 15_000, pollInterval: 500 });
+    const { replaceGameConfigPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceGameConfigPublicSnapshot();
     return { success: true, digest: result.digest };
   } catch (e: unknown) {
     return { success: false, error: e instanceof Error ? e.message : String(e) };

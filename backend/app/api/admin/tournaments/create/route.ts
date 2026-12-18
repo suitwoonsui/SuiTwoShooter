@@ -10,6 +10,8 @@ import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { PlatformValidators } from '@/lib/services/platform/validators/platform-validators';
 import { TournamentRewardConfig } from '@/lib/services/tournament/cost/reward-cost-calculator';
+import { commitTournamentCreated, commitTournamentsPublicSnapshot } from '@/lib/cache/public-nonuser-data-cache';
+import { tournamentDurationError } from '@/lib/services/tournament/payout-rules';
 
 // Handle CORS preflight
 export async function OPTIONS(request: NextRequest) {
@@ -37,6 +39,8 @@ export const POST = withApiHandler(
       startingAnteAmountRaw?: string;
       rewardConfig?: TournamentRewardConfig | null;  // Optional custom reward configuration
       ecosystemId?: string;
+      /** Optional per-event grace after end (ms). Defaults to the app grace setting. */
+      gracePeriodMs?: number;
     }>(request);
 
     const { name, category, startTime, endTime, entryFeeTickets, adminWalletAddress, ticketValueUSDCents, competitionType, participationMode, startingAnteUSDCents, startingAnteToken, startingAnteAmountRaw, rewardConfig } = body;
@@ -76,6 +80,11 @@ export const POST = withApiHandler(
       );
     }
 
+    const durationError = tournamentDurationError(startTime, endTime);
+    if (durationError) {
+      throw new PlatformError(PlatformErrorCode.INVALID_ADDRESS, durationError);
+    }
+
     if (entryFeeTickets === undefined || entryFeeTickets < 1) {
       throw new PlatformError(
         PlatformErrorCode.INVALID_ADDRESS,
@@ -106,16 +115,14 @@ export const POST = withApiHandler(
       startingAnteAmountRaw: startingAnteAmountRaw?.trim() || undefined,
       rewardToken: startingAnteToken || 'MEWS',
       rewardConfig: rewardConfig ?? null,
+      gracePeriodMs: typeof body.gracePeriodMs === 'number' ? body.gracePeriodMs : undefined,
     });
 
     if (!result.success) {
-      const isDefaultRewardsNotSet = result.error?.includes('Default rewards have not been set on-chain') === true;
       const isInsufficientBalance = result.error?.toLowerCase().includes('insufficient') === true;
-      const code = isDefaultRewardsNotSet
-        ? PlatformErrorCode.CONFIG_MISSING
-        : isInsufficientBalance
-          ? PlatformErrorCode.INSUFFICIENT_BALANCE
-          : PlatformErrorCode.TRANSACTION_FAILED;
+      const code = isInsufficientBalance
+        ? PlatformErrorCode.INSUFFICIENT_BALANCE
+        : PlatformErrorCode.TRANSACTION_FAILED;
       const message = result.error || 'Failed to create tournament';
       console.error('[ADMIN TOURNAMENTS CREATE] Tournament create failed', {
         name: body.name,
@@ -125,6 +132,11 @@ export const POST = withApiHandler(
       throw new PlatformError(code, message);
     }
 
+    if (result.tournament?.objectId) {
+      await commitTournamentCreated(result.tournament.objectId);
+    } else {
+      await commitTournamentsPublicSnapshot();
+    }
     return {
       success: true,
       tournament: result.tournament,

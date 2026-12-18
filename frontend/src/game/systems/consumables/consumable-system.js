@@ -84,8 +84,11 @@ async function consumeItemsFromBlockchain(items) {
       console.log(`✅ [CONSUMPTION] Consumed ${items.length} items from blockchain in single transaction`);
       console.log(`   Transaction: ${data.digest}`);
 
-      if (walletAddress && window.PlayerInventoryCache?.refreshInventoryAfterConsumption) {
-        window.PlayerInventoryCache.refreshInventoryAfterConsumption(walletAddress);
+      if (walletAddress && typeof window.commitPlayerSlicesAfterWrite === 'function') {
+        await window.commitPlayerSlicesAfterWrite(walletAddress, {
+          playerCopy: data.playerCopy,
+          inventory: true,
+        });
       }
 
       return { success: true, digest: data.digest };
@@ -405,7 +408,8 @@ const ConsumableSystem = {
           const shortcutLabel = typeof DeviceDetection !== 'undefined' && DeviceDetection.detectDeviceType() !== 'mobile' 
             ? `<span class="keyboard-shortcut">${item.keyboardKey}</span>` 
             : '';
-          button.innerHTML = `<span class="consumable-icon">${item.icon}</span>${shortcutLabel}`;
+          const itemIcon = typeof storeIconForId === 'function' ? storeIconForId(item.id) : (item.icon || '');
+          button.innerHTML = `<span class="consumable-icon">${itemIcon}</span>${shortcutLabel}`;
           button.title = `${item.name} (${item.keyboardKey})`;
           button.disabled = true; // Start disabled
           

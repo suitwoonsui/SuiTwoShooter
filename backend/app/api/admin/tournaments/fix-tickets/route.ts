@@ -11,7 +11,6 @@ export const POST = withApiHandler(
     const body = await getRequestBody<{
       playerAddress: string;
       correctCount: number;
-      contract?: 'new' | 'old';
     }>(request);
 
     const { playerAddress, correctCount } = body;
@@ -29,7 +28,7 @@ export const POST = withApiHandler(
       throw new Error('Correct count must be a non-negative integer');
     }
 
-    const result = await platformGamePassClient.fixTickets(playerAddress, correctCount, body.contract);
+    const result = await platformGamePassClient.fixTickets(playerAddress, correctCount);
 
     if (!result.success) {
       throw new Error(result.error || 'Failed to fix ticket count');

@@ -140,6 +140,55 @@ const GameService = {
   },
 
   /**
+   * A failed start leaves the checklist modal above every other screen.
+   * Dismiss it and return to the tournament list or the main menu.
+   * @param {boolean} isTournamentMode
+   */
+  _abortFailedGameStart(isTournamentMode) {
+    if (typeof hideLoadingModal === 'function') {
+      hideLoadingModal('gameStartLoadingModal');
+    }
+    this._pendingPrepItemModalResult = null;
+    this.enableStartGameButton();
+
+    if (isTournamentMode) {
+      const clearRun = (state) => {
+        if (!state) return;
+        state.isTournamentMode = false;
+        state.tournamentObjectId = null;
+        state.tournamentCategory = null;
+        state.tournamentName = null;
+        state.anchorSessionId = null;
+        state.returnToTournament = false;
+      };
+      clearRun(this._gameState);
+      clearRun(this._uiGameState);
+      if (typeof gameState !== 'undefined') clearRun(gameState);
+      if (typeof window !== 'undefined') {
+        clearRun(window.gameState);
+        clearRun(window.game);
+        window.__tournamentAnchorSessionId = null;
+        if (window.TournamentContext && typeof window.TournamentContext.clear === 'function') {
+          window.TournamentContext.clear();
+        }
+      }
+      this._anchorSessionId = null;
+      if (typeof showTournaments === 'function') {
+        void showTournaments();
+      } else if (typeof window.showTournaments === 'function') {
+        void window.showTournaments();
+      }
+      return;
+    }
+
+    if (typeof MenuService !== 'undefined' && MenuService.show) {
+      void MenuService.show();
+    } else if (typeof showMainMenu === 'function') {
+      showMainMenu();
+    }
+  },
+
+  /**
    * Start items (orb_level, extra_lives, force_field) from item modal result — same shape for tournament and credit runs.
    * @param {{ items?: Record<string, unknown> } | null | undefined} result
    * @returns {Array<{ itemId: string; level: number; quantity: number }>}
@@ -158,23 +207,23 @@ const GameService = {
 
   /** Anchor session id for tournament enter + score submit (shared resolution). */
   _resolveTournamentAnchorSessionId() {
-    if (this._gameState && typeof this._gameState.anchorSessionId === 'number' && this._gameState.anchorSessionId >= 1) {
+    if (this._gameState && typeof this._gameState.anchorSessionId === 'number' && this._gameState.anchorSessionId >= 0) {
       return this._gameState.anchorSessionId;
     }
-    if (typeof window !== 'undefined' && window.gameState && typeof window.gameState.anchorSessionId === 'number' && window.gameState.anchorSessionId >= 1) {
+    if (typeof window !== 'undefined' && window.gameState && typeof window.gameState.anchorSessionId === 'number' && window.gameState.anchorSessionId >= 0) {
       return window.gameState.anchorSessionId;
     }
-    if (typeof window !== 'undefined' && typeof window.__tournamentAnchorSessionId === 'number' && window.__tournamentAnchorSessionId >= 1) {
+    if (typeof window !== 'undefined' && typeof window.__tournamentAnchorSessionId === 'number' && window.__tournamentAnchorSessionId >= 0) {
       return window.__tournamentAnchorSessionId;
     }
-    if (typeof this._anchorSessionId === 'number' && this._anchorSessionId >= 1) {
+    if (typeof this._anchorSessionId === 'number' && this._anchorSessionId >= 0) {
       return this._anchorSessionId;
     }
     const ctx =
       typeof window !== 'undefined' && window.TournamentContext && typeof window.TournamentContext.load === 'function'
         ? window.TournamentContext.load()
         : null;
-    if (ctx && typeof ctx.anchorSessionId === 'number' && ctx.anchorSessionId >= 1) {
+    if (ctx && typeof ctx.anchorSessionId === 'number' && ctx.anchorSessionId >= 0) {
       return ctx.anchorSessionId;
     }
     return null;
@@ -189,21 +238,16 @@ const GameService = {
 
   _onTournamentEnterSuccessSideEffects(tournamentContext, walletAddress) {
     this._clearTournamentMainMenuPrepFlag();
-    if (window.GamePassService?.invalidateCache) {
-      window.GamePassService.invalidateCache();
-    }
-    if (walletAddress && window.PlayerInventoryCache?.refreshInventoryAfterConsumption) {
-      window.PlayerInventoryCache.refreshInventoryAfterConsumption(walletAddress);
-    }
     try {
-      const tid = String(tournamentContext?.tournamentObjectId || '');
-      if (tid && window.apiRequestCache?.invalidateByPattern && walletAddress) {
-        window.apiRequestCache.invalidateByPattern(`tournamentEntry:${walletAddress}:`);
-      }
       if (typeof window !== 'undefined') {
         window.__prefetchedTournaments = null;
-        window.__prefetchedMyTournaments = null;
       }
+    } catch (_) {}
+    if (walletAddress && window.GamePassDisplay?.updateMainMenuDisplay && window.GamePassService?._statusCache) {
+      const cached = window.GamePassService._statusCache;
+      window.GamePassDisplay.updateMainMenuDisplay(cached.credits ?? 0, cached.ticketCount ?? 0);
+    }
+    try {
       if (typeof window.refreshTournaments === 'function') {
         void window.refreshTournaments();
       }
@@ -216,7 +260,7 @@ const GameService = {
    */
   async _postTournamentEnterWithSideEffects({ walletAddress, tournamentContext, startItems, requireAnchorSession }) {
     const anchorSessionId = this._resolveTournamentAnchorSessionId();
-    if (requireAnchorSession && (anchorSessionId == null || anchorSessionId < 1)) {
+    if (requireAnchorSession && (anchorSessionId == null || anchorSessionId < 0)) {
       log.error('GAME SERVICE', 'Cannot enter tournament without valid Anchor session');
       this.enableStartGameButton();
       alert('Session expired or missing. Please start the tournament again from the tournament menu.');
@@ -229,7 +273,7 @@ const GameService = {
       tournamentObjectId: tournamentContext.tournamentObjectId,
       items: Array.isArray(startItems) ? startItems : [],
     };
-    if (typeof anchorSessionId === 'number' && anchorSessionId >= 1) {
+    if (typeof anchorSessionId === 'number' && anchorSessionId >= 0) {
       entryPayload.anchorSessionId = anchorSessionId;
     }
 
@@ -304,6 +348,14 @@ const GameService = {
         tournamentObjectId: tournamentContext.tournamentObjectId,
         alreadyEntered: enterResult.alreadyEntered,
       });
+      if (typeof window.commitPlayerSlicesAfterWrite === 'function') {
+        await window.commitPlayerSlicesAfterWrite(walletAddress, {
+          playerCopy: enterResult.playerCopy,
+          gamePass: true,
+          inventory: true,
+          entered: true,
+        });
+      }
       this._onTournamentEnterSuccessSideEffects(tournamentContext, walletAddress);
       return true;
     } catch (error) {
@@ -314,6 +366,11 @@ const GameService = {
         playerAddress: walletAddress,
       });
       this.enableStartGameButton();
+      const enterMessage = error instanceof Error ? error.message : 'Unknown error';
+      if (enterMessage.includes('stored copy')) {
+        alert(`You are entered, but the menu could not store the new tickets and inventory.\n\n${enterMessage}`);
+        return false;
+      }
       alert(
         `Error entering tournament: ${error instanceof Error ? error.message : 'Unknown error'}\n\nThis might be a network issue. Please try again.\n\nGame cancelled.`
       );
@@ -329,7 +386,7 @@ const GameService = {
     if (!walletAddress || !window.GamePassService) return false;
     try {
       if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Starting game (credit + items)... Please wait', 'gameStartLoadingModal');
+        updateLoadingModalMessage('Starting the game.', 'gameStartLoadingModal');
       }
       const consumeResult = await window.GamePassService.startGame(walletAddress, Array.isArray(startItems) ? startItems : []);
       if (!consumeResult.success) {
@@ -349,21 +406,23 @@ const GameService = {
         return false;
       }
       log.info('GAME SERVICE', 'Credit + items consumed via start-game batch', { digest: consumeResult.digest });
-      if (window.GamePassDisplay) {
-        try {
-          await window.GamePassDisplay.refresh(walletAddress, true, false);
-        } catch (refreshError) {
-          log.warn('GAME SERVICE', 'Failed to refresh credit display', refreshError);
-        }
-      }
-      if (window.PlayerInventoryCache?.refreshInventoryAfterConsumption) {
-        window.PlayerInventoryCache.refreshInventoryAfterConsumption(walletAddress);
+      if (typeof window.commitPlayerSlicesAfterWrite === 'function') {
+        await window.commitPlayerSlicesAfterWrite(walletAddress, {
+          playerCopy: consumeResult.playerCopy,
+          gamePass: true,
+          inventory: Array.isArray(startItems) && startItems.length > 0,
+        });
       }
       return true;
     } catch (error) {
       log.error('GAME SERVICE', 'Error in credit start-game after items', error);
       this.enableStartGameButton();
-      alert(`Error starting game: ${error instanceof Error ? error.message : 'Unknown error'}\n\nGame cancelled. Your credit and items were not consumed.`);
+      const startMessage = error instanceof Error ? error.message : 'Unknown error';
+      if (startMessage.includes('stored copy')) {
+        alert(`The credit was used, but the menu could not store the new totals.\n\n${startMessage}`);
+        return false;
+      }
+      alert(`Error starting game: ${startMessage}\n\nGame cancelled. Your credit and items were not consumed.`);
       return false;
     }
   },
@@ -382,12 +441,11 @@ const GameService = {
   }) {
     const startItems = this._normalizeStartItemsFromModalResult(itemModalResult);
 
-    if (isTournamentMode && tournamentContext && walletAddress) {
-      if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Consuming ticket, items, and registering entry... Please wait', 'gameStartLoadingModal');
-      }
-      if (typeof showLoadingModal === 'function') {
-        showLoadingModal('Consuming ticket, items, and registering entry... Please wait', 'gameStartLoadingModal');
+      if (isTournamentMode && tournamentContext && walletAddress) {
+      if (typeof window.resumeGameStartLoading === 'function') {
+        window.resumeGameStartLoading('start');
+      } else if (typeof showLoadingModal === 'function') {
+        showLoadingModal('Starting the tournament.', 'gameStartLoadingModal');
       }
       const ok = await this._postTournamentEnterWithSideEffects({
         walletAddress,
@@ -502,13 +560,12 @@ const GameService = {
         return;
       }
       
-      // MEWS gate from game-config minTokenBalance only (wallet module); refresh before read
-      if (typeof window.walletAPIInstance.checkMEWSBalance === 'function') {
-        // Gatekeeping uses MAINNET MEWS (separate from testnet purchase testing).
-        await window.walletAPIInstance.checkMEWSBalance(walletAddress, 'mainnet');
-      }
-      const balanceStatus = window.walletAPIInstance.getBalanceStatus();
-      if (!balanceStatus.hasMinimumBalance) {
+      const gameNetwork =
+        String(window.GAME_CONFIG?.NETWORK || '').trim().toLowerCase() === 'mainnet' ? 'mainnet' : 'testnet';
+      const balanceStatus = window.TokenBalanceUtils?.fetchMewsGate
+        ? await window.TokenBalanceUtils.fetchMewsGate(walletAddress, gameNetwork)
+        : { success: false, hasMinimumBalance: false, formattedBalance: '0', balance: '0' };
+      if (!balanceStatus.success || !balanceStatus.hasMinimumBalance) {
         const balanceDisplay =
           _formatMewsFromRawForAlert(balanceStatus.balance) || '0';
         const minRequired =
@@ -522,14 +579,20 @@ const GameService = {
       // Tournament runs must be started from the tournament modal flow (tournament menu -> tournament-entry store -> Start game).
       // Do NOT allow main menu Start Game to start a tournament based on persisted TournamentContext.
 
+      const forceDemo = this._forceDemo === true;
+      if (forceDemo) {
+        this._pendingPrepItemModalResult = { confirmed: true, items: {} };
+      }
+
       // Regular runs should use the same prep-loadout store components as tournaments (without gold chrome).
       // If we don't yet have an embedded prep selection result, route the player into the regular-entry store.
       // The store "Start game" button will validate selection and then call GameService.startGame() again with
       // `_pendingPrepItemModalResult` populated (so we can proceed to _startGameInternal without reopening store).
-      if (
+      // Demo skips the store and starts the first level with no items and no credit.
+      if (!forceDemo && (
         (this._pendingPrepItemModalResult == null || typeof this._pendingPrepItemModalResult !== 'object') &&
         (typeof showStore === 'function' || (typeof window !== 'undefined' && window.StoreService && typeof window.StoreService.show === 'function'))
-      ) {
+      )) {
         try {
           if (startGameBtn) {
             startGameBtn.innerHTML = '<span class="btn-icon">⏳</span> Opening loadout...';
@@ -553,9 +616,11 @@ const GameService = {
       }
       
       // Game Pass check - just check if credits exist (don't consume yet)
-      // Credit will be consumed after item selection
+      // Credit will be consumed after item selection. Demo never spends a credit.
       let hasCredits = false;
-      if (window.GamePassService) {
+      if (forceDemo) {
+        log.info('GAME SERVICE', 'Demo start — first level, no credit');
+      } else if (window.GamePassService) {
         try {
           const status = await window.GamePassService.getCreditsAndTickets(walletAddress);
           hasCredits = status.success && (status.credits || 0) > 0;
@@ -585,6 +650,7 @@ const GameService = {
         startGameBtn.innerHTML = originalBtnText;
       }
     } finally {
+      this._forceDemo = false;
       if (this._pendingPrepItemModalResult != null) {
         this._pendingPrepItemModalResult = null;
       }
@@ -641,26 +707,20 @@ const GameService = {
         }
       }
       
-      // Check if player has tournament tickets (don't consume yet)
-      // Ticket will be consumed after item selection
-      let hasTickets = false;
-      // Credits/tickets are proxied by game backend at /api/reservoir (3001), not platform (3000)
-      const gamePassBase =
-        (window.GAME_CONFIG?.getBackendUrl && window.GAME_CONFIG.getBackendUrl('/api/reservoir/')) ||
-        (window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api'));
+      // Test mode: prefer warm ticket cache; still allow start without tickets.
       try {
-        const gamePassResponse = await fetch(`${gamePassBase}/reservoir/${walletAddress}?contract=new`);
-        if (gamePassResponse.ok) {
-          const gamePassResult = await gamePassResponse.json();
-          hasTickets = gamePassResult.success && (gamePassResult.ticketCount ?? 0) >= tournament.entryFeeTickets;
-          if (!hasTickets) {
-            log.info('GAME SERVICE', 'Player has no tournament tickets (test mode), will start anyway');
-            // In test mode, allow starting even without tickets (for testing)
+        if (typeof window.resolveTicketCountForEnterGate === 'function') {
+          const ticketCount = await window.resolveTicketCountForEnterGate(walletAddress);
+          const need = tournament.entryFeeTickets ?? 1;
+          if (typeof ticketCount === 'number' && ticketCount < need) {
+            log.info('GAME SERVICE', 'Player has no tournament tickets (test mode), will start anyway', {
+              ticketCount,
+              need,
+            });
           }
         }
       } catch (error) {
         log.error('GAME SERVICE', 'Error checking tournament tickets (test mode)', error);
-        // Continue - will check again after item selection
       }
       
       // Start game (bypasses balance check, but uses same ticket consumption flow)
@@ -688,6 +748,7 @@ const GameService = {
 
     // Race condition protection - disable button immediately
     this.disableStartGameButton();
+    let handedToRun = false;
     
     try {
       // Wallet connection check
@@ -730,16 +791,14 @@ const GameService = {
         }
       }
       
-      if (typeof window.walletAPIInstance.checkMEWSBalance === 'function') {
-        // Use the explicitly configured network; do not hardcode mainnet.
-        const network =
-          window.WalletService?.network ||
-          window.GAME_CONFIG?.NETWORK ||
-          'testnet';
-        await window.walletAPIInstance.checkMEWSBalance(walletAddress, network);
-      }
-      const balanceStatus = window.walletAPIInstance.getBalanceStatus();
-      if (!balanceStatus.hasMinimumBalance) {
+      const tournamentNetwork =
+        window.WalletService?.network ||
+        window.GAME_CONFIG?.NETWORK ||
+        'testnet';
+      const balanceStatus = window.TokenBalanceUtils?.fetchMewsGate
+        ? await window.TokenBalanceUtils.fetchMewsGate(walletAddress, tournamentNetwork)
+        : { success: false, hasMinimumBalance: false, formattedBalance: '0', balance: '0' };
+      if (!balanceStatus.success || !balanceStatus.hasMinimumBalance) {
         const balanceDisplay =
           _formatMewsFromRawForAlert(balanceStatus.balance) || '0';
         const minRequired =
@@ -757,29 +816,26 @@ const GameService = {
         return;
       }
       
-      // Check if player has tournament tickets (don't consume yet)
-      // Ticket will be consumed after item selection
-      let hasTickets = false;
-      // Credits/tickets are proxied by game backend at /api/reservoir (3001), not platform (3000)
-      const gamePassBase =
-        (window.GAME_CONFIG?.getBackendUrl && window.GAME_CONFIG.getBackendUrl('/api/reservoir/')) ||
-        (window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api'));
+      // Ticket gate: warm GamePass cache first (same helper as prepareTournamentThenOpenStore).
+      // Ticket is consumed after item selection via POST /tournaments/enter.
       try {
-        const gamePassResponse = await fetch(`${gamePassBase}/reservoir/${walletAddress}?contract=new`);
-        if (gamePassResponse.ok) {
-          const gamePassResult = await gamePassResponse.json();
-          hasTickets = gamePassResult.success && (gamePassResult.ticketCount ?? 0) >= tournament.entryFeeTickets;
-          if (!hasTickets) {
-            alert(`You need ${tournament.entryFeeTickets} tournament ticket${tournament.entryFeeTickets !== 1 ? 's' : ''} to enter this tournament. Purchase tickets from the Store.`);
-            this.enableStartGameButton();
-            // Restore tournament modal visibility if it was hidden
-            const tournamentModal = document.getElementById('tournamentModal');
-            if (tournamentModal) {
-              tournamentModal.classList.remove('tournament-modal-hidden');
-              tournamentModal.classList.add('tournament-modal-visible');
-            }
-            return;
+        let ticketCount = null;
+        if (typeof window.resolveTicketCountForEnterGate === 'function') {
+          ticketCount = await window.resolveTicketCountForEnterGate(walletAddress);
+        } else if (window.GamePassService?.getGamePassStatus) {
+          const status = await window.GamePassService.getGamePassStatus(walletAddress, false);
+          ticketCount = status?.success ? status.ticketCount ?? null : null;
+        }
+        const need = tournament.entryFeeTickets ?? 1;
+        if (typeof ticketCount === 'number' && ticketCount < need) {
+          alert(`You need ${need} tournament ticket${need !== 1 ? 's' : ''} to enter this tournament. Purchase tickets from the Store.`);
+          this.enableStartGameButton();
+          const tournamentModal = document.getElementById('tournamentModal');
+          if (tournamentModal) {
+            tournamentModal.classList.remove('tournament-modal-hidden');
+            tournamentModal.classList.add('tournament-modal-visible');
           }
+          return;
         }
       } catch (error) {
         log.error('GAME SERVICE', 'Error checking tournament tickets', error);
@@ -788,6 +844,7 @@ const GameService = {
       
       // Delegate to internal start with tournament context
       // Ticket consumption will happen after item selection
+      handedToRun = true;
       await this._startGameInternal(false, false, walletAddress, {
         isTournamentMode: true,
         tournamentObjectId: tournament.objectId,
@@ -805,6 +862,10 @@ const GameService = {
       if (tournamentModal) {
         tournamentModal.classList.remove('tournament-modal-hidden');
         tournamentModal.classList.add('tournament-modal-visible');
+      }
+    } finally {
+      if (!handedToRun) {
+        this._pendingPrepItemModalResult = null;
       }
     }
     // Note: Button will be re-enabled by _startGameInternal or error handler
@@ -1143,11 +1204,32 @@ const GameService = {
     
     // Show loading modal FIRST - before any loading starts
     const loadingMessage = isTournamentMode
-      ? `Preparing tournament game: ${tournamentContext.tournamentName || 'Tournament'}... Please wait`
-      : 'Preparing game... Please wait';
-    if (typeof showLoadingModal === 'function') {
-      showLoadingModal(loadingMessage, 'gameStartLoadingModal');
+      ? `Starting ${tournamentContext.tournamentName || 'the tournament'}.`
+      : 'Starting the game.';
+    const gameStartSteps = [
+      { id: 'scripts', label: 'Loading the game.' },
+      { id: 'images', label: 'Loading images.' },
+      { id: 'inventory', label: 'Loading inventory.' },
+      { id: 'start', label: loadingMessage },
+      { id: 'ready', label: 'Getting ready.' },
+    ];
+    const resumeGameStartLoading = (activeId) => {
+      const modal = document.getElementById('gameStartLoadingModal');
+      const hasSteps = !!(modal && modal._loadingSteps && modal._loadingSteps.length);
+      if (typeof showLoadingModal === 'function') {
+        showLoadingModal(loadingMessage, 'gameStartLoadingModal', { keepSteps: hasSteps });
+      }
+      if (!hasSteps && typeof initLoadingModalStepList === 'function') {
+        initLoadingModalStepList('gameStartLoadingModal', gameStartSteps);
+      }
+      if (activeId && typeof setLoadingModalActiveStep === 'function') {
+        setLoadingModalActiveStep('gameStartLoadingModal', activeId);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.resumeGameStartLoading = resumeGameStartLoading;
     }
+    resumeGameStartLoading('scripts');
     
     // Update dependencies if they weren't available during init
     if (!this._menuService && typeof MenuService !== 'undefined') {
@@ -1169,7 +1251,7 @@ const GameService = {
     try {
       // Update loading message
       if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Loading game scripts... Please wait', 'gameStartLoadingModal');
+        updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
       }
       
       // Load game scripts now (only when user actually starts the game)
@@ -1190,14 +1272,7 @@ const GameService = {
       if (typeof window.registerGameImages === 'function') {
         try {
           log.debug('GAME SERVICE', 'Registering game images (minimum critical first)...');
-          if (typeof updateLoadingModalMessage === 'function') {
-            updateLoadingModalMessage('Loading essential game images... Please wait', 'gameStartLoadingModal');
-          }
-          
-          // Ensure loading modal is visible
-          if (typeof showLoadingModal === 'function') {
-            showLoadingModal('Loading essential game images... Please wait', 'gameStartLoadingModal');
-          }
+          resumeGameStartLoading('images');
           
           // Set up progress callback for minimum critical images only
           if (window.ImagePreloader) {
@@ -1207,11 +1282,7 @@ const GameService = {
                 progressCallbackSet = true;
               }
               if (typeof updateLoadingModalMessage === 'function') {
-                const percent = Math.round(progress * 100);
-                updateLoadingModalMessage(
-                  `Loading essential images... ${percent}% (${status.loaded}/${status.total})`,
-                  'gameStartLoadingModal'
-                );
+                updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
               }
             });
           }
@@ -1235,7 +1306,7 @@ const GameService = {
           if (typeof window.preloadGameAssets === 'function') {
             log.debug('GAME SERVICE', 'Pre-loading game assets (dimensions, arrays, etc.)...');
             if (typeof updateLoadingModalMessage === 'function') {
-              updateLoadingModalMessage('Preparing game assets... Please wait', 'gameStartLoadingModal');
+              updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
             }
             await window.preloadGameAssets();
           }
@@ -1268,14 +1339,7 @@ const GameService = {
 
       if (!prepItemResult) {
         // Update loading message - keep loading screen visible while inventory loads
-        if (typeof updateLoadingModalMessage === 'function') {
-          updateLoadingModalMessage('Loading inventory... Please wait', 'gameStartLoadingModal');
-        }
-
-        // Ensure loading modal is still visible (in case it was hidden)
-        if (typeof showLoadingModal === 'function') {
-          showLoadingModal('Loading inventory... Please wait', 'gameStartLoadingModal');
-        }
+        resumeGameStartLoading('inventory');
       }
 
       log.info('GAME SERVICE', 'Checking for item consumption modal', {
@@ -1338,15 +1402,8 @@ const GameService = {
           log.debug('GAME SERVICE', 'Item consumption cancelled');
           if (isTournamentMode) {
             log.info('GAME SERVICE', 'Returning to tournament menu after cancel');
-            this.enableStartGameButton();
-            if (typeof showTournaments === 'function') {
-              showTournaments();
-            } else if (typeof window.showTournaments === 'function') {
-              window.showTournaments();
-            }
-          } else {
-            this.enableStartGameButton();
           }
+          this._abortFailedGameStart(isTournamentMode);
           return;
         }
 
@@ -1356,6 +1413,7 @@ const GameService = {
         });
         log.debug('GAME SERVICE', 'Item consumption confirmed', itemSelectionResult.items);
 
+        resumeGameStartLoading('start');
         const applied = await this._applyConsumptionsAfterItemSelection({
           isTournamentMode,
           tournamentContext,
@@ -1365,13 +1423,7 @@ const GameService = {
           requireAnchorSession: false,
         });
         if (!applied.ok) {
-          if (isTournamentMode) {
-            if (typeof showTournaments === 'function') {
-              showTournaments();
-            } else if (typeof window.showTournaments === 'function') {
-              window.showTournaments();
-            }
-          }
+          this._abortFailedGameStart(isTournamentMode);
           return;
         }
         const isDemoMode = applied.isDemoMode;
@@ -1385,15 +1437,12 @@ const GameService = {
         if (typeof gameState !== 'undefined') {
           gameState.isDemoMode = isDemoMode;
         }
-
-        if (typeof updateLoadingModalMessage === 'function') {
-          updateLoadingModalMessage('Initializing game... Please wait', 'gameStartLoadingModal');
-        }
-        if (prepItemResult && typeof showLoadingModal === 'function') {
-          showLoadingModal('Initializing game... Please wait', 'gameStartLoadingModal');
+        if (typeof window !== 'undefined' && window.game) {
+          window.game.isDemoMode = isDemoMode;
         }
       } else {
         // No item modal: same consumption router (tournament requires Anchor session; credit uses empty item list).
+        resumeGameStartLoading('start');
         const appliedNoModal = await this._applyConsumptionsAfterItemSelection({
           isTournamentMode,
           tournamentContext,
@@ -1403,13 +1452,7 @@ const GameService = {
           requireAnchorSession: true,
         });
         if (!appliedNoModal.ok) {
-          if (isTournamentMode) {
-            if (typeof showTournaments === 'function') {
-              showTournaments();
-            } else if (typeof window.showTournaments === 'function') {
-              window.showTournaments();
-            }
-          }
+          this._abortFailedGameStart(isTournamentMode);
           return;
         }
         const isDemoMode = appliedNoModal.isDemoMode;
@@ -1423,9 +1466,8 @@ const GameService = {
         if (typeof gameState !== 'undefined') {
           gameState.isDemoMode = isDemoMode;
         }
-
-        if (typeof showLoadingModal === 'function') {
-          showLoadingModal('Initializing game... Please wait', 'gameStartLoadingModal');
+        if (typeof window !== 'undefined' && window.game) {
+          window.game.isDemoMode = isDemoMode;
         }
       }
       
@@ -1465,10 +1507,7 @@ const GameService = {
         }
       }
       
-      // Update loading message
-      if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Setting up game display... Please wait', 'gameStartLoadingModal');
-      }
+      resumeGameStartLoading('ready');
       
       // Show game container
       const gameContainer = this._getGameContainer();
@@ -1570,7 +1609,7 @@ const GameService = {
       
       // Update loading message
       if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Initializing game state... Please wait', 'gameStartLoadingModal');
+        updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
       }
       
       // ==========================================
@@ -1588,7 +1627,7 @@ const GameService = {
         
         // Update loading message before initialization
         if (typeof updateLoadingModalMessage === 'function') {
-          updateLoadingModalMessage('Resetting game state... Please wait', 'gameStartLoadingModal');
+          updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
         }
         
         // PRESERVE tournament state before initialization (in case reset clears it)
@@ -1642,7 +1681,7 @@ const GameService = {
         
         // Update loading message after initialization
         if (typeof updateLoadingModalMessage === 'function') {
-          updateLoadingModalMessage('Preparing game world... Please wait', 'gameStartLoadingModal');
+          updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
         }
         
         // Pre-generate initial tiles during loading (if not already done)
@@ -1661,7 +1700,7 @@ const GameService = {
       
       // Update loading message
       if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Starting game engine... Please wait', 'gameStartLoadingModal');
+        updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
       }
       
       // Small delay to ensure everything is ready before starting the loop
@@ -1681,7 +1720,7 @@ const GameService = {
       
       // Update loading message
       if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Almost ready... Please wait', 'gameStartLoadingModal');
+        updateLoadingModalMessage(loadingMessage, 'gameStartLoadingModal');
       }
       
       // Final delay to ensure smooth transition
@@ -1761,14 +1800,8 @@ const GameService = {
       
     } catch (error) {
       log.error('GAME SERVICE', 'Error starting game', error);
-      // Show error to user
       alert(`Error starting game: ${error.message || 'Unknown error'}`);
-      // Hide loading modal on error
-      if (typeof hideLoadingModal === 'function') {
-        hideLoadingModal('gameStartLoadingModal');
-      }
-      // Re-enable start button so user can try again
-      this.enableStartGameButton();
+      this._abortFailedGameStart(isTournamentMode);
     }
   },
   
@@ -1899,9 +1932,7 @@ const GameService = {
       // Enable test button (bypasses balance check, always available for demo)
       this.enableStartGameTestButton();
       
-      // Enable regular start button - always enable for demo mode (even without balance/credits)
-      // The button text will show "Start Demo" if no credits, "Start Game" if credits available
-      // Demo mode is always available, so enable the button even if data isn't fully loaded
+      // Signed in: the play switch chooses Game or Demo, and the button follows it.
           this.enableStartGameButton();
         } else {
       // No wallet connected - disable buttons
@@ -1948,28 +1979,9 @@ const GameService = {
       }
     }
     
-    const startGameBtn = this._getStartGameBtn();
-      const testBtn = this._getStartGameTestBtn();
-    
-    if (startGameBtn) {
-      // Store original text if not already stored
-      if (!startGameBtn.getAttribute('data-original-text')) {
-        const currentText = startGameBtn.innerHTML;
-        startGameBtn.setAttribute('data-original-text', currentText);
-      }
-      
-      // Update text based on credits
-      if (hasCredits) {
-        // Player has credits - show "Start Game"
-        startGameBtn.innerHTML = '<span class="btn-icon">▶️</span> Start Game';
-        startGameBtn.title = 'Start Game';
-      } else {
-        // No credits - show "Start Demo"
-        startGameBtn.innerHTML = '<span class="btn-icon">▶️</span> Start Demo';
-        startGameBtn.title = 'Start Demo (No credits required)';
-      }
-    }
-    
+    this._syncPlayChrome();
+    const testBtn = this._getStartGameTestBtn();
+
       if (testBtn) {
       // Store original text if not already stored
       if (!testBtn.getAttribute('data-original-text')) {
@@ -2064,6 +2076,62 @@ const GameService = {
       startGameBtn.disabled = true;
       startGameBtn.style.opacity = '0.5';
       startGameBtn.style.cursor = 'not-allowed';
+    }
+    this._syncPlayChrome();
+  },
+
+  _isWalletConnected() {
+    try {
+      return !!(
+        window.walletAPIInstance &&
+        typeof window.walletAPIInstance.isConnected === 'function' &&
+        window.walletAPIInstance.isConnected()
+      );
+    } catch (_) {
+      return false;
+    }
+  },
+
+  _startButtonBusy(btn) {
+    const html = btn && btn.innerHTML ? btn.innerHTML : '';
+    return html.includes('⏳') || html.includes('Loading') || html.includes('Starting') || html.includes('Consuming') || html.includes('Opening');
+  },
+
+  /**
+   * Signed out: one Play demo button. Signed in: Game / Demo switch, button follows the choice.
+   */
+  _syncPlayChrome() {
+    const connected = this._isWalletConnected();
+    if (!connected) {
+      this._playMode = 'demo';
+      this._playModeChosen = false;
+    } else if (!this._playModeChosen) {
+      this._playMode = 'game';
+    }
+    const mode = this._playMode === 'demo' ? 'demo' : 'game';
+    const switchEl = document.getElementById('menuPlaySwitch');
+    if (switchEl) switchEl.hidden = !connected;
+    const gameTab = document.getElementById('menuPlayModeGame');
+    const demoTab = document.getElementById('menuPlayModeDemo');
+    if (gameTab) {
+      gameTab.classList.toggle('is-selected', connected && mode === 'game');
+      gameTab.setAttribute('aria-pressed', connected && mode === 'game' ? 'true' : 'false');
+    }
+    if (demoTab) {
+      demoTab.classList.toggle('is-selected', connected && mode === 'demo');
+      demoTab.setAttribute('aria-pressed', connected && mode === 'demo' ? 'true' : 'false');
+    }
+    const demoNote = document.getElementById('menuDemoNote');
+    if (demoNote) demoNote.hidden = mode !== 'demo';
+    const startGameBtn = this._getStartGameBtn();
+    if (startGameBtn && !this._startButtonBusy(startGameBtn)) {
+      if (!connected || mode === 'demo') {
+        startGameBtn.innerHTML = '<span class="btn-icon">▶️</span> Play demo';
+        startGameBtn.title = 'Play demo';
+      } else {
+        startGameBtn.innerHTML = '<span class="btn-icon">▶️</span> Start Game';
+        startGameBtn.title = 'Start Game';
+      }
     }
   },
   

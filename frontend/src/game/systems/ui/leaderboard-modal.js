@@ -208,8 +208,57 @@ function wireLeaderboardModalTabControls(modalEl) {
 /**
  * Show leaderboard modal
  */
-async function showLeaderboard() {
-  log.debug('LEADERBOARD MODAL', 'showLeaderboard() called');
+const LEADERBOARD_MILESTONE_KEY = {
+  score: 'scorePerGame',
+  distance: 'distancePerGame',
+  bosses: 'bossesPerGame',
+  enemies: 'enemiesPerGame',
+  coins: 'coinsPerGame',
+  streak: 'coinStreak',
+};
+
+const MILESTONE_LEADERBOARD_ID = {
+  scorePerGame: 'score',
+  scoreCumulative: 'score',
+  distancePerGame: 'distance',
+  distanceCumulative: 'distance',
+  coinsPerGame: 'coins',
+  coinsCumulative: 'coins',
+  bossesPerGame: 'bosses',
+  bossesCumulative: 'bosses',
+  enemiesPerGame: 'enemies',
+  enemiesCumulative: 'enemies',
+  coinStreak: 'streak',
+};
+
+function jumpFromLeaderboardToMilestones() {
+  const cat = window.LeaderboardService && typeof window.LeaderboardService.getCurrentCategory === 'function'
+    ? window.LeaderboardService.getCurrentCategory()
+    : null;
+  const key = cat && LEADERBOARD_MILESTONE_KEY[cat.id];
+  invokeSwitchMilestoneTab('milestones');
+  if (key && typeof window.setMilestoneCategoryByKey === 'function') {
+    window.setMilestoneCategoryByKey('per-game', key);
+  }
+}
+
+function milestoneHasLeaderboard(milestoneKey) {
+  return !!MILESTONE_LEADERBOARD_ID[milestoneKey];
+}
+
+function jumpFromMilestonesToLeaderboard(milestoneKey) {
+  const id = MILESTONE_LEADERBOARD_ID[milestoneKey];
+  if (!id || !window.LeaderboardService || typeof window.LeaderboardService.setCategoryIndex !== 'function') return;
+  const categories = window.LeaderboardService.getState && window.LeaderboardService.getState().categories;
+  const index = Array.isArray(categories) ? categories.findIndex((category) => category.id === id) : -1;
+  if (index >= 0) window.LeaderboardService.setCategoryIndex(index);
+  invokeSwitchMilestoneTab('leaderboard');
+  if (typeof displayLeaderboardModal === 'function') displayLeaderboardModal();
+}
+
+async function showLeaderboard(landing) {
+  log.debug('LEADERBOARD MODAL', 'showLeaderboard() called', { landing });
+  const openMilestones = landing === 'milestones';
   
   if (!window.LeaderboardService) {
     log.warn('LEADERBOARD MODAL', 'LeaderboardService not available');
@@ -246,19 +295,20 @@ async function showLeaderboard() {
   const currentCategory = window.LeaderboardService.getCurrentCategory();
   
   leaderboardContent.innerHTML = `
-    <!-- Title row: Leaderboard | Milestones split (active = blue, inactive = black) -->
-    <div class="leaderboard-header leaderboard-title-split">
-      <div id="leaderboardMilestoneTabs" class="leaderboard-milestone-tabs leaderboard-milestone-tabs--split" role="tablist" aria-label="Leaderboard views">
-        <div class="leaderboard-split-tabs">
-          <button type="button" class="milestone-tab active" id="milestoneTabLeaderboard" role="tab" aria-selected="true" onclick="window.onLeaderboardModalMainTabClick&&window.onLeaderboardModalMainTabClick('leaderboard')">
-            <span class="tab-icon">🏆</span> Leaderboard
-          </button>
-          <button type="button" class="milestone-tab" id="milestoneTabMilestones" role="tab" aria-selected="false" onclick="window.onLeaderboardModalMainTabClick&&window.onLeaderboardModalMainTabClick('milestones')">
-            <span class="tab-icon">⭐</span> Milestones
-            <span class="milestone-tab-claim-count-badge" id="milestonesTabClaimCountBadge" style="display: none;">0</span>
-          </button>
-        </div>
-      </div>
+    ${window.roomHeaderHtml({
+      className: 'leaderboard-header',
+      titleId: 'leaderboardRoomTitle',
+      title: openMilestones ? 'Milestones' : 'Leaderboard',
+      back: { label: 'Back to Menu', onclick: 'hideLeaderboard()' }
+    })}
+    <div id="leaderboardMilestoneTabs" class="room-tabs" role="tablist" aria-label="Leaderboard views">
+      <button type="button" class="milestone-tab${openMilestones ? '' : ' active'}" id="milestoneTabLeaderboard" role="tab" aria-selected="${openMilestones ? 'false' : 'true'}" onclick="window.onLeaderboardModalMainTabClick&&window.onLeaderboardModalMainTabClick('leaderboard')">
+        <span class="tab-icon">🏆</span> Leaderboard
+      </button>
+      <button type="button" class="milestone-tab${openMilestones ? ' active' : ''}" id="milestoneTabMilestones" role="tab" aria-selected="${openMilestones ? 'true' : 'false'}" onclick="window.onLeaderboardModalMainTabClick&&window.onLeaderboardModalMainTabClick('milestones')">
+        <span class="tab-icon">⭐</span> Milestones
+        <span class="milestone-tab-claim-count-badge" id="milestonesTabClaimCountBadge" style="display: none;">0</span>
+      </button>
     </div>
 
     <div id="milestoneTabContentLeaderboard" class="milestone-tab-content active">
@@ -270,6 +320,7 @@ async function showLeaderboard() {
           <!-- Category sits in the center column only (above the list), not between arrows -->
           <div class="leaderboard-category-row leaderboard-category-row--in-panel" id="leaderboardCategoryRow">
             <div class="leaderboard-category-heading" id="leaderboardCategoryTitle" role="heading" aria-level="2">${currentCategory.icon} ${currentCategory.name}</div>
+            <button type="button" class="room-passage" onclick="jumpFromLeaderboardToMilestones()">Milestones</button>
           </div>
           <div class="leaderboard-column-headers" role="row" aria-label="Column headings">
             <div class="leaderboard-main-flex leaderboard-column-headers-main">
@@ -294,9 +345,6 @@ async function showLeaderboard() {
       <div class="leaderboard-actions">
         <button class="menu-btn" id="leaderboardRefreshBtn" onclick="refreshLeaderboard()">
           <span class="btn-icon">🔄</span> Refresh
-        </button>
-        <button class="menu-btn primary" onclick="hideLeaderboard()">
-          <span class="btn-icon">←</span> Back to Menu
         </button>
       </div>
     </div>
@@ -335,9 +383,6 @@ async function showLeaderboard() {
         <button type="button" class="menu-btn" id="milestoneRefreshBtn">
           <span class="btn-icon">🔄</span> Refresh
         </button>
-        <button class="menu-btn primary" onclick="hideLeaderboard()">
-          <span class="btn-icon">←</span> Back to Menu
-        </button>
       </div>
     </div>
   `;
@@ -348,6 +393,9 @@ async function showLeaderboard() {
   wireLeaderboardModalTabControls(leaderboardModal);
   if (typeof window.__bindMilestoneTabImplementations === 'function') {
     window.__bindMilestoneTabImplementations();
+  }
+  if (openMilestones) {
+    invokeSwitchMilestoneTab('milestones');
   }
 
   // Refresh claim-count badge on Milestones tab (DOM is prebuilt above; addMilestoneProgressToLeaderboard is a no-op for structure)
@@ -426,7 +474,7 @@ async function showLeaderboard() {
     } catch (_) {}
   } else if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
     // Only show a blocking loader when we have nothing to display yet.
-    MenuPanelLoading.show('Loading leaderboard... Please wait');
+    MenuPanelLoading.show('Opening the leaderboard.');
   }
 
   // Only refresh on open when we have no prefetched data, or it’s stale.
@@ -459,6 +507,10 @@ async function showLeaderboard() {
 /**
  * Hide leaderboard modal
  */
+function showMilestones() {
+  return showLeaderboard('milestones');
+}
+
 function hideLeaderboard() {
   const leaderboardModal = document.getElementById('leaderboardModal');
   if (leaderboardModal) {
@@ -549,12 +601,14 @@ function displayLeaderboardModal() {
     return;
   }
   
-  // Sort by current category's primary field (descending) - sort ALL data first
-  const sortedData = [...dataToDisplay].sort((a, b) => {
-    const aValue = a[primaryField] || 0;
-    const bValue = b[primaryField] || 0;
-    return bValue - aValue;
-  });
+  const entryStat = (entry, field) =>
+    typeof window.leaderboardEntryStat === 'function'
+      ? window.leaderboardEntryStat(entry, field)
+      : Number(entry?.[field] || 0) || 0;
+  const storedOrder = dataToDisplay.every((entry) => Number(entry?.rank) > 0);
+  const sortedData = storedOrder
+    ? dataToDisplay.slice().sort((a, b) => Number(a.rank) - Number(b.rank))
+    : dataToDisplay.slice().sort((a, b) => entryStat(b, primaryField) - entryStat(a, primaryField));
   
   // Find current wallet's rank and entry (from all sorted data)
   let currentWalletRank = null;
@@ -569,18 +623,16 @@ function displayLeaderboardModal() {
     });
     
     if (walletEntries.length > 0) {
-      // Get the best entry for this category (first in sorted list is best)
       currentWalletEntry = walletEntries[0];
-      // Find rank by finding the first entry with this value (handles ties correctly)
-      const bestValue = currentWalletEntry[primaryField] || 0;
-      // Find the rank - count how many entries have a better value, then add 1
-      currentWalletRank = sortedData.findIndex(entry => {
-        const entryValue = entry[primaryField] || 0;
-        return entryValue <= bestValue; // Find first entry <= bestValue (will be the wallet's entry or a tie)
-      }) + 1; // +1 because findIndex is 0-based, rank is 1-based
-      
-      // If multiple entries have the same value, all get the same rank (the first rank)
-      // This is correct behavior for leaderboards
+      if (storedOrder && Number(currentWalletEntry.rank) > 0) {
+        currentWalletRank = Number(currentWalletEntry.rank);
+      } else {
+        const bestValue = entryStat(currentWalletEntry, primaryField);
+        currentWalletRank = sortedData.findIndex(entry => {
+          const entryValue = entryStat(entry, primaryField);
+          return entryValue <= bestValue;
+        }) + 1;
+      }
     }
   }
   
@@ -599,7 +651,7 @@ function displayLeaderboardModal() {
     walletInDisplayedList = itemsToDisplay.some(entry => {
       const entryAddress = entry.walletAddress || entry.playerAddress || '';
       return entryAddress.toLowerCase() === currentWalletAddress.toLowerCase() &&
-             entry[primaryField] === currentWalletEntry[primaryField];
+             entryStat(entry, primaryField) === entryStat(currentWalletEntry, primaryField);
     });
   }
   
@@ -644,7 +696,7 @@ function displayLeaderboardModal() {
     
     const statDiv = document.createElement('div');
     statDiv.className = 'leaderboard-stat';
-    const statValue = currentWalletEntry[primaryField] || 0;
+    const statValue = entryStat(currentWalletEntry, primaryField);
     statDiv.textContent = window.formatStatValue ? window.formatStatValue(statValue, primaryField) : statValue;
     statDiv.style.fontWeight = 'bold';
     
@@ -683,8 +735,7 @@ function displayLeaderboardModal() {
       li.className = 'leaderboard-item';
     }
     
-    // Rank (global rank in sorted data, 1-based)
-    const globalRank = displayIndex + 1;
+    const globalRank = storedOrder && Number(entry.rank) > 0 ? Number(entry.rank) : displayIndex + 1;
     const rankDiv = document.createElement('div');
     rankDiv.className = 'leaderboard-rank';
     rankDiv.textContent = globalRank;
@@ -702,7 +753,7 @@ function displayLeaderboardModal() {
     // Primary stat (score for current category)
     const statDiv = document.createElement('div');
     statDiv.className = 'leaderboard-stat';
-    const statValue = entry[primaryField] || 0;
+    const statValue = entryStat(entry, primaryField);
     statDiv.textContent = window.formatStatValue ? window.formatStatValue(statValue, primaryField) : statValue;
     
     // Main flex container
@@ -726,6 +777,10 @@ function displayLeaderboardModal() {
 // Expose globally
 if (typeof window !== 'undefined') {
   window.showLeaderboard = showLeaderboard;
+  window.showMilestones = showMilestones;
+  window.jumpFromLeaderboardToMilestones = jumpFromLeaderboardToMilestones;
+  window.jumpFromMilestonesToLeaderboard = jumpFromMilestonesToLeaderboard;
+  window.milestoneHasLeaderboard = milestoneHasLeaderboard;
   window.hideLeaderboard = hideLeaderboard;
   window.displayLeaderboardModal = displayLeaderboardModal;
   /** Inline onclick on split tabs — always defined before modal innerHTML can reference it */

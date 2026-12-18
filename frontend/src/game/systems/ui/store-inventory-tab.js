@@ -20,6 +20,12 @@ function _getStoreContextForInventoryTab() {
 const StoreInventoryTab = {
   _selected: null,
   _applyPrepRunSelectionHighlights() {
+    const snap =
+      typeof window !== 'undefined' && typeof window.getCurrentGameItemSelectionSnapshot === 'function'
+        ? window.getCurrentGameItemSelectionSnapshot()
+        : null;
+    this._paintLoadoutStrip(snap);
+
     const root = document.querySelector('#storeInventoryTabContent [data-inventory-items-container]');
     if (!root) return;
 
@@ -28,10 +34,6 @@ const StoreInventoryTab = {
       el.classList.remove('inventory-run-selected');
     });
 
-    const snap =
-      typeof window !== 'undefined' && typeof window.getCurrentGameItemSelectionSnapshot === 'function'
-        ? window.getCurrentGameItemSelectionSnapshot()
-        : null;
     if (!snap || typeof snap !== 'object') return;
 
     for (const [itemType, levelOrBool] of Object.entries(snap)) {
@@ -134,6 +136,7 @@ const StoreInventoryTab = {
         }
       }
       inventory = this._normalizeInventoryKeys(inventory);
+      await this._loadMergeRecipes();
       this._renderInventoryDisplay(container, inventory);
       
     } catch (error) {
@@ -177,18 +180,20 @@ const StoreInventoryTab = {
     if (!hasItems) {
       container.innerHTML = `
         <div class="inventory-tab-content">
+          ${isPrep ? this._renderLoadoutStrip() : ''}
           <div class="inventory-empty-state">
             <div class="inventory-empty-icon">📦</div>
             <h3 class="inventory-empty-title">Your Inventory is Empty</h3>
             <p class="inventory-empty-message">
-              You don't have any items yet. Purchase items from the Items tab to get started!
+              You don't have any items yet. Purchase items from the Buy tab to get started!
             </p>
             <button class="menu-btn primary" onclick="switchStoreTab('items')" style="margin-top: 20px;">
-              <span class="btn-icon">🛒</span> Browse Items
-            </button>
+            <span class="btn-icon">🛒</span> Buy items
+          </button>
           </div>
         </div>
       `;
+      if (isPrep) this._applyPrepRunSelectionHighlights();
       return;
     }
     
@@ -236,21 +241,15 @@ const StoreInventoryTab = {
     let itemsHTML = '';
     for (const itemType of itemOrder) {
       if (itemsByType[itemType]) {
-        itemsHTML += this._renderItemType(itemType, itemsByType[itemType]);
+        itemsHTML += this._renderItemType(itemType, itemsByType[itemType], isPrep);
       }
     }
     
-    const mergeSubtitle = isPrep
-      ? 'Click a level to use for this run and for merging. Same selection: merge actions on the right. Click again to clear.'
-      : 'Click an item level to prepare a merge. Merge actions are on the right.';
-
     container.innerHTML = `
       <div class="inventory-tab-content">
+        ${isPrep ? this._renderLoadoutStrip() : ''}
         <div class="inventory-header">
           <h3 class="inventory-title">📦 Your Inventory</h3>
-          <p class="inventory-subtitle">
-            ${mergeSubtitle}
-          </p>
         </div>
 
         <div class="inventory-items-container" data-inventory-items-container data-inventory-merge-zone>
@@ -261,15 +260,10 @@ const StoreInventoryTab = {
 
     this._pruneInvalidInventorySelection(itemsByType, isPrep);
     this._attachInventorySelectionHandlers(itemsByType, isPrep);
-    if (this._selected) {
-      this._highlightSelectedCard(this._selected.itemType, this._selected.level);
-    } else {
-      this._highlightSelectedCard(null, null);
-    }
     if (isPrep) {
       this._applyPrepRunSelectionHighlights();
     }
-    this._ensureMergePanelRendered(itemsByType);
+    this.closeMergeSheet();
   },
 
   /**
@@ -295,9 +289,9 @@ const StoreInventoryTab = {
   },
 
   /**
-   * Prep loadout: one row drives merge panel and game start item selection.
+   * Prep loadout: the plate toggles which stack is used this run.
    */
-  _selectInventoryRowPrepAndMerge(itemType, levelNum, itemsByType) {
+  _selectInventoryRowPrepAndMerge(itemType, levelNum) {
     const same = this._selected?.itemType === itemType && Number(this._selected?.level) === Number(levelNum);
     if (same) {
       this._selected = null;
@@ -306,18 +300,14 @@ const StoreInventoryTab = {
       } else if (typeof window.clearPrepLoadoutGameItemSelection === 'function') {
         window.clearPrepLoadoutGameItemSelection();
       }
-      this._highlightSelectedCard(null, null);
       this._applyPrepRunSelectionHighlights();
-      this._renderMergePanelBody(itemsByType);
       return;
     }
     this._selected = { itemType, level: levelNum };
     if (typeof window.setPrepLoadoutGameItemSelectionFromRow === 'function') {
       window.setPrepLoadoutGameItemSelectionFromRow(itemType, levelNum);
     }
-    this._highlightSelectedCard(itemType, levelNum);
     this._applyPrepRunSelectionHighlights();
-    this._renderMergePanelBody(itemsByType);
   },
   
   /**
@@ -325,9 +315,74 @@ const StoreInventoryTab = {
    * @param {Object} inventory - Raw inventory data
    * @returns {Object} Items grouped by type with levels
    */
+  _recipes: [],
+  _recipesLoadedAt: 0,
+
+  async _loadMergeRecipes() {
+    const ttlMs = 60 * 1000;
+    if (this._recipesLoadedAt && Date.now() - this._recipesLoadedAt < ttlMs) return;
+    const API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
+    try {
+      const response = await fetch(`${API_BASE_URL}/inventory/merge-recipes`, { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data?.success || !Array.isArray(data.recipes)) {
+        throw new Error(data?.error || `Failed to load merge recipes (${response.status})`);
+      }
+      this._recipes = data.recipes;
+      this._recipesLoadedAt = Date.now();
+    } catch (error) {
+      console.warn('⚠️ [STORE INVENTORY TAB] Merge recipes unavailable', error);
+      this._recipes = [];
+      this._recipesLoadedAt = 0;
+    }
+  },
+
+  _splitBalanceKey(balanceKey) {
+    const raw = String(balanceKey || '');
+    const m = /^(.+)_([0-9]+)$/.exec(raw);
+    if (!m) return { itemId: raw, level: null };
+    return { itemId: m[1], level: parseInt(m[2], 10) || null };
+  },
+
+  _recipesForBalanceKey(balanceKey) {
+    const key = String(balanceKey || '');
+    return (this._recipes || []).filter((recipe) =>
+      Array.isArray(recipe?.inputs) && recipe.inputs.some((leg) => leg?.balanceKey === key)
+    );
+  },
+
+  _pricedMergePath(recipe, balanceKey) {
+    const inputs = Array.isArray(recipe?.inputs) ? recipe.inputs : [];
+    const outputs = Array.isArray(recipe?.outputs) ? recipe.outputs : [];
+    const input = inputs.find((leg) => leg?.balanceKey === balanceKey);
+    const output = outputs[0];
+    if (!input || inputs.length !== 1 || outputs.length !== 1 || !output?.balanceKey) return null;
+    const inn = this._splitBalanceKey(input.balanceKey);
+    const out = this._splitBalanceKey(output.balanceKey);
+    if (!inn.level || !out.level || inn.itemId !== out.itemId) return null;
+    const hyper = inn.level === 1 && out.level === 3;
+    const standard = (inn.level === 1 && out.level === 2) || (inn.level === 2 && out.level === 3);
+    if (!hyper && !standard) return null;
+    const qty = Number(input.qty);
+    if (!Number.isInteger(qty) || qty <= 0) return null;
+    return {
+      recipeId: String(recipe.recipeId || ''),
+      sourceLevel: inn.level,
+      targetLevel: out.level,
+      isHyperMerge: hyper,
+      qty,
+    };
+  },
+
+  _mergePathsForBalanceKey(balanceKey) {
+    return this._recipesForBalanceKey(balanceKey)
+      .map((recipe) => this._pricedMergePath(recipe, balanceKey))
+      .filter((path) => path && path.recipeId);
+  },
+
   _groupItemsByType(inventory) {
     const itemsByType = {};
-    // Inventory endpoint may include balance-like keys (e.g. credits). Those are not inventory items.
+    // Credits are the fungible play balance, not an inventory item.
     const excludedTypes = new Set(['credits']);
     
     // Item type mappings (snake_case keys from backend: extra_lives_1, force_field_2, etc.)
@@ -375,11 +430,13 @@ const StoreInventoryTab = {
         if (!itemsByType[itemType]) {
           itemsByType[itemType] = {
             name: displayName,
-            levels: {}
+            levels: {},
+            balanceKeys: {}
           };
         }
         
         itemsByType[itemType].levels[level] = quantity;
+        itemsByType[itemType].balanceKeys[level] = key;
       }
     }
     
@@ -518,63 +575,156 @@ const StoreInventoryTab = {
    * @param {Object} itemData - Item data with name and levels
    * @returns {string} HTML string
    */
-  _renderItemType(itemType, itemData) {
-    const { name, levels } = itemData;
-    const isSingleLevel = this._isSingleLevelItem(itemType);
-    
-    // Check if Level 1 has 9+ items for hyper merge option
-    const level1Quantity = parseInt(levels['1'] || 0);
-    const canHyperMerge = !isSingleLevel && level1Quantity >= 9;
+  _escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  },
+
+  _loadoutTypeOrder() {
+    const fallback = ['extra_lives', 'force_field', 'orb_level', 'coin_tractor_beam', 'slow_time', 'destroy_all', 'boss_kill_shot'];
+    const known = new Set(fallback);
+    const offerOrder =
+      (typeof StoreService !== 'undefined' && StoreService._state && Array.isArray(StoreService._state.offerOrder))
+        ? StoreService._state.offerOrder
+        : (typeof getStoreState === 'function' && Array.isArray(getStoreState()?.offerOrder))
+          ? getStoreState().offerOrder
+          : [];
+    const out = [];
+    const seen = new Set();
+    for (const raw of offerOrder) {
+      let id = String(raw ?? '').trim().toLowerCase();
+      const marked = id.match(/^(.+):l\d+$/);
+      if (marked) id = marked[1];
+      if (!known.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    for (const id of fallback) {
+      if (!seen.has(id)) out.push(id);
+    }
+    return out;
+  },
+
+  _loadoutTypeName(itemType) {
+    const item = typeof getItemById === 'function' ? getItemById(itemType) : null;
+    if (item && item.name) return item.name;
+    const names = {
+      extra_lives: 'Extra Lives',
+      force_field: 'Force Field',
+      orb_level: 'Orb Level',
+      slow_time: 'Slow Time',
+      coin_tractor_beam: 'Coin Tractor',
+      destroy_all: 'Destroy All',
+      boss_kill_shot: 'Boss Kill Shot',
+    };
+    return names[itemType] || itemType;
+  },
+
+  _renderLoadoutStrip() {
+    const slots = this._loadoutTypeOrder().map((itemType) => {
+      const name = this._escapeHtml(this._loadoutTypeName(itemType));
+      const icon = this._escapeHtml(this._itemIcon(itemType));
+      return `
+        <div class="loadout-strip-slot" role="listitem" data-loadout-type="${itemType}" title="${name}" aria-label="${name}, not selected">
+          <span class="loadout-strip-icon" aria-hidden="true">${icon}</span>
+          <span class="loadout-strip-level" hidden></span>
+        </div>
+      `;
+    }).join('');
+    return `<div class="loadout-strip-block"><h3 class="loadout-strip-label">Your loadout</h3><div class="loadout-strip" role="list" aria-label="Your loadout">${slots}</div></div>`;
+  },
+
+  _paintLoadoutStrip(snap) {
+    const strip = document.querySelector('#storeInventoryTabContent .loadout-strip');
+    if (!strip) return;
+    const selection = snap && typeof snap === 'object' ? snap : {};
+    strip.querySelectorAll('[data-loadout-type]').forEach((slot) => {
+      const itemType = slot.getAttribute('data-loadout-type');
+      const value = selection[itemType];
+      const active = value != null && value !== false;
+      slot.classList.toggle('loadout-strip-slot--on', active);
+      const name = this._loadoutTypeName(itemType);
+      const levelEl = slot.querySelector('.loadout-strip-level');
+      const showLevel = active && !this._isSingleLevelItem(itemType);
+      if (levelEl) {
+        if (showLevel) {
+          const levelNum = value === true ? 1 : Number(value) || 1;
+          levelEl.textContent = String(levelNum);
+          levelEl.classList.remove('store-item-level--1', 'store-item-level--2', 'store-item-level--3');
+          levelEl.classList.add(`store-item-level--${levelNum}`);
+          levelEl.hidden = false;
+          slot.setAttribute('aria-label', `${name}, level ${levelNum}`);
+        } else {
+          levelEl.textContent = '';
+          levelEl.hidden = true;
+          slot.setAttribute('aria-label', active ? `${name}, selected` : `${name}, not selected`);
+        }
+      }
+    });
+  },
+
+  _itemIcon(itemType) {
+    const item = typeof getItemById === 'function' ? getItemById(itemType) : null;
+    const catalogIcon = item && item.icon ? item.icon : '';
+    if (typeof storeIconForId === 'function') return storeIconForId(itemType, catalogIcon);
+    return catalogIcon || '📦';
+  },
+
+  _renderItemType(itemType, itemData, isPrep) {
+    const { name, levels, balanceKeys } = itemData;
+    const keys = balanceKeys || {};
     
     let levelsHTML = '';
     for (const [level, quantity] of Object.entries(levels)) {
       const levelNum = parseInt(level);
-      const canMerge = !isSingleLevel && quantity >= 3 && levelNum < 3;
+      const balanceKey = keys[level] || `${itemType}_${levelNum}`;
+      const paths = this._mergePathsForBalanceKey(balanceKey);
+      const ready = paths.filter((path) => quantity >= path.qty);
       const description = this._getItemDescription(itemType, levelNum);
+      const showLevel = !this._isSingleLevelItem(itemType);
+      const levelMark = showLevel
+        ? `<span class="store-item-level store-item-level--${levelNum}">L${levelNum}</span>`
+        : '';
+      const safeName = this._escapeHtml(name);
+      const safeDesc = this._escapeHtml(description);
+      const levelLabel = showLevel ? ` level ${levelNum}` : '';
+      const face = `
+        ${levelMark}
+        <span class="store-item-owned">×${quantity}</span>
+        <span class="store-item-icon">${this._escapeHtml(this._itemIcon(itemType))}</span>
+      `;
+      const plateInner = isPrep
+        ? `<button type="button" class="store-item-hit inventory-tile-hit" title="${safeDesc}" aria-label="${safeName}${levelLabel}, ${quantity} owned. Select for this run.">${face}</button>`
+        : `<div class="inventory-tile-face" title="${safeDesc}">${face}</div>`;
+      let caption = '';
+      if (paths.length > 0) {
+        if (ready.length) {
+          caption = `<div class="store-item-caption"><button type="button" class="inventory-merge-open" data-inventory-open-merge aria-label="Merge ${safeName}${levelLabel}">Merge</button></div>`;
+        } else {
+          const needQty = paths.reduce((min, path) => Math.min(min, path.qty), Infinity);
+          caption = `<div class="store-item-caption"><span class="inventory-merge-need">Need ${needQty}</span></div>`;
+        }
+      }
 
       levelsHTML += `
-        <div class="inventory-item-level-card"
-             role="button"
-             tabindex="0"
+        <div class="inventory-item-level-card store-item-tile"
              data-inventory-select-item-type="${itemType}"
              data-inventory-select-level="${levelNum}">
-          <div class="inventory-item-level-info">
-            <div class="inventory-item-level-header">
-              ${!isSingleLevel ? `<span class="inventory-item-level-badge">Level ${levelNum}</span>` : ''}
-              <span class="inventory-item-quantity-badge">${quantity}x</span>
-            </div>
-            <div class="inventory-item-level-name">${name}</div>
-            <div class="inventory-item-level-description">${description}</div>
+          <div class="store-item-plate">
+            ${plateInner}
           </div>
-          <div class="inventory-item-level-action">
-            ${isSingleLevel ? `
-              <span class="inventory-status-badge inventory-single-level">
-                <span class="status-icon">📌</span> Fixed Tier
-              </span>
-            ` : levelNum >= 3 ? `
-              <span class="inventory-status-badge inventory-max-level">
-                <span class="status-icon">⭐</span> Max Level
-              </span>
-            ` : canMerge ? `
-              <span class="inventory-status-badge inventory-can-merge">
-                <span class="status-icon">🔗</span> Select to merge
-              </span>
-            ` : `
-              <span class="inventory-status-badge inventory-cannot-merge">
-                <span class="status-icon">⏳</span> Need 3+ to merge
-              </span>
-            `}
-          </div>
+          ${caption}
         </div>
       `;
     }
     
     return `
       <div class="inventory-item-type-card">
-        <div class="inventory-item-type-header">
-          <h4 class="inventory-item-type-name">${name}</h4>
-        </div>
-        <div class="inventory-item-levels">
+        <h4 class="store-item-group-label">${this._escapeHtml(name)}</h4>
+        <div class="inventory-item-levels store-item-tile-row">
           ${levelsHTML}
         </div>
       </div>
@@ -582,159 +732,118 @@ const StoreInventoryTab = {
   },
   
   /**
-   * Attach click/keyboard handlers for selecting an item level.
-   * @param {boolean} isPrep - When true, selection also sets run loadout (gameItemSelection).
+   * In prep, the plate toggles the run loadout. Merge is the button under the plate.
+   * @param {boolean} isPrep - When true, the plate toggles gameItemSelection.
    */
   _attachInventorySelectionHandlers(itemsByType, isPrep) {
     const root = document.querySelector('#storeInventoryTabContent [data-inventory-items-container]');
     if (!root) return;
 
-    const select = (itemType, levelNum) => {
-      if (isPrep) {
-        this._selectInventoryRowPrepAndMerge(itemType, levelNum, itemsByType);
-      } else {
-        this._selected = { itemType, level: levelNum };
-        this._highlightSelectedCard(itemType, levelNum);
-        this._renderMergePanelBody(itemsByType);
-      }
+    const openFrom = (el) => {
+      const itemType = el.getAttribute('data-inventory-select-item-type');
+      const levelNum = Number(el.getAttribute('data-inventory-select-level') || 1) || 1;
+      this.openMergeSheet(itemType, levelNum, itemsByType);
     };
 
     root.querySelectorAll('[data-inventory-select-item-type][data-inventory-select-level]').forEach((el) => {
       const itemType = el.getAttribute('data-inventory-select-item-type');
-      const levelStr = el.getAttribute('data-inventory-select-level');
-      const levelNum = Number(levelStr || 1) || 1;
-
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        select(itemType, levelNum);
-      });
-
-      el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+      const levelNum = Number(el.getAttribute('data-inventory-select-level') || 1) || 1;
+      const hit = el.querySelector('.inventory-tile-hit');
+      if (hit && isPrep) {
+        hit.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          select(itemType, levelNum);
-        }
-      });
+          this._selectInventoryRowPrepAndMerge(itemType, levelNum);
+        });
+      }
+      const mergeBtn = el.querySelector('[data-inventory-open-merge]');
+      if (mergeBtn) {
+        mergeBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openFrom(el);
+        });
+      }
     });
   },
 
-  _highlightSelectedCard(itemType, levelNum) {
-    const root = document.querySelector('#storeInventoryTabContent [data-inventory-items-container]');
-    if (!root) return;
-
-    root.querySelectorAll('.inventory-item-level-card').forEach((el) => {
-      el.classList.remove('inventory-merge-selected');
-      el.setAttribute('aria-selected', 'false');
-    });
-
-    if (itemType == null || levelNum == null) return;
-
-    const selected = root.querySelector(
-      `.inventory-item-level-card[data-inventory-select-item-type="${CSS.escape(String(itemType))}"][data-inventory-select-level="${levelNum}"]`
-    );
-    if (selected) {
-      selected.classList.add('inventory-merge-selected');
-      selected.setAttribute('aria-selected', 'true');
-    }
+  closeMergeSheet() {
+    const overlay = document.querySelector('[data-store-merge]');
+    if (overlay) overlay.hidden = true;
+    const body = document.querySelector('[data-inventory-merge-body]');
+    if (body) body.innerHTML = '';
   },
 
-  _ensureMergePanelRendered(itemsByType) {
-    const panel = document.querySelector('[data-inventory-merge-panel]');
-    const body = document.querySelector('[data-inventory-merge-body]');
-    const hint = document.querySelector('[data-inventory-merge-hint]');
-    if (!panel || !body || !hint) return;
-
-    // If selection is missing or invalid, show default hint + clear body.
-    if (!this._selected || !itemsByType?.[this._selected.itemType]) {
-      body.innerHTML = '';
-      hint.style.display = '';
-      return;
-    }
-
-    hint.style.display = 'none';
-    this._renderMergePanelBody(itemsByType);
-  },
-
-  _renderMergePanelBody(itemsByType) {
-    const body = document.querySelector('[data-inventory-merge-body]');
-    const hint = document.querySelector('[data-inventory-merge-hint]');
-    if (!body || !hint) return;
-
-    const selected = this._selected;
-    if (!selected || !itemsByType?.[selected.itemType]) {
-      body.innerHTML = '';
-      hint.style.display = '';
-      return;
-    }
-
-    hint.style.display = 'none';
-
-    const itemData = itemsByType[selected.itemType];
-    const name = itemData?.name || selected.itemType;
-    const isSingleLevel = this._isSingleLevelItem(selected.itemType);
-    const level = Number(selected.level || 1) || 1;
-    const quantity = Number(itemData?.levels?.[level] || 0);
-
-    if (isSingleLevel) {
-      body.innerHTML = `
-        <div class="store-placeholder" style="padding: 0;">
-          <p style="margin: 0 0 8px 0;"><strong>${name}</strong></p>
-          <p style="margin: 0; font-size: 0.95em; color: rgba(255,255,255,0.65);">
-            This item is a fixed tier and can’t be merged.
-          </p>
-        </div>
-      `;
-      return;
-    }
-
-    if (level >= 3) {
-      body.innerHTML = `
-        <div class="store-placeholder" style="padding: 0;">
-          <p style="margin: 0 0 8px 0;"><strong>${name}</strong> (Level ${level})</p>
-          <p style="margin: 0; font-size: 0.95em; color: rgba(255,255,255,0.65);">
-            Max level reached.
-          </p>
-        </div>
-      `;
-      return;
-    }
-
-    const canMerge = quantity >= 3;
-    const canHyperMerge = level === 1 && quantity >= 9;
-    const mergeFee = this._getMergeFee(level, false);
-    const tokenSymbol = mergeFee.tokenType === 'sui' ? 'SUI' : (mergeFee.tokenType === 'usdc' ? 'USDC' : 'MEWS');
-
-    const hyperFee = canHyperMerge ? this._getMergeFee(1, true) : null;
-    const hyperTokenSymbol = hyperFee
-      ? (hyperFee.tokenType === 'sui' ? 'SUI' : (hyperFee.tokenType === 'usdc' ? 'USDC' : 'MEWS'))
-      : tokenSymbol;
-
-    body.innerHTML = `
-      <div class="store-placeholder" style="padding: 0;">
-        <p style="margin: 0 0 8px 0;"><strong>${name}</strong> (Level ${level})</p>
-        <p style="margin: 0 0 10px 0; font-size: 0.95em; color: rgba(255,255,255,0.65);">
-          You have <strong>${quantity}x</strong>. Select 3 to merge to Level ${level + 1}${level === 1 ? ', or 9 to hyper merge to Level 3.' : '.'}
-        </p>
-        <div class="inventory-merge-container">
-          <button type="button" class="menu-btn primary inventory-merge-btn"
-                  ${canMerge ? '' : 'disabled'}
-                  onclick="StoreInventoryTab.initiateMerge('${selected.itemType}', ${level}, false)">
-            <span class="btn-icon">🔗</span> Merge to L${level + 1}
-          </button>
-          <div class="inventory-merge-price">${mergeFee.formatted} ${tokenSymbol}</div>
-          ${level === 1 ? `
-            <button type="button" class="menu-btn primary inventory-merge-btn inventory-hyper-merge-btn"
-                    ${canHyperMerge ? '' : 'disabled'}
-                    onclick="StoreInventoryTab.initiateMerge('${selected.itemType}', 1, true)">
-              <span class="btn-icon">⚡</span> Hyper Merge to L3
-            </button>
-            <div class="inventory-merge-price">${hyperFee ? `${hyperFee.formatted} ${hyperTokenSymbol}` : ''}</div>
-          ` : ''}
-        </div>
+  _mergePlateHtml(itemType, levelNum, count, showLevel) {
+    const levelMark = showLevel
+      ? `<span class="store-item-level store-item-level--${levelNum}">L${levelNum}</span>`
+      : '';
+    return `
+      <div class="cart-line-plate merge-recipe-plate" aria-hidden="true">
+        ${levelMark}
+        <span class="store-item-owned">×${count}</span>
+        <span class="store-item-icon">${this._escapeHtml(this._itemIcon(itemType))}</span>
       </div>
     `;
+  },
+
+  _mergeFeeLabel(path) {
+    const fee = this._getMergeFee(path.sourceLevel, path.isHyperMerge);
+    const formatted = String(fee?.formatted || '');
+    if (!formatted || formatted.startsWith('$')) return formatted || 'N/A';
+    const tokenSymbol = fee.tokenType === 'sui' ? 'SUI' : (fee.tokenType === 'usdc' ? 'USDC' : 'MEWS');
+    return `${formatted} ${tokenSymbol}`;
+  },
+
+  openMergeSheet(itemType, levelNum, itemsByType) {
+    const overlay = document.querySelector('[data-store-merge]');
+    const body = document.querySelector('[data-inventory-merge-body]');
+    const title = document.querySelector('[data-store-merge-title]');
+    if (!overlay || !body) return;
+
+    const itemData = itemsByType?.[itemType];
+    const level = Number(levelNum || 1) || 1;
+    const quantity = Number(itemData?.levels?.[level] || 0);
+    const balanceKey = itemData?.balanceKeys?.[level] || `${itemType}_${level}`;
+    const paths = this._mergePathsForBalanceKey(balanceKey)
+      .slice()
+      .sort((a, b) => a.targetLevel - b.targetLevel || a.qty - b.qty);
+    if (!itemData || !paths.length) return;
+
+    const name = itemData.name || itemType;
+    const showLevel = !this._isSingleLevelItem(itemType);
+    if (title) title.textContent = name;
+
+    body.innerHTML = paths.map((path) => {
+      const ready = quantity >= path.qty;
+      const feeLabel = this._escapeHtml(this._mergeFeeLabel(path));
+      const need = ready ? '' : `<div class="merge-recipe-need">Need ${path.qty} · you have ${quantity}</div>`;
+      return `
+        <div class="merge-recipe${ready ? '' : ' merge-recipe--short'}">
+          ${this._mergePlateHtml(itemType, path.sourceLevel, path.qty, showLevel)}
+          <div class="merge-recipe-arrow">
+            <div class="merge-recipe-fee">${feeLabel}</div>
+            <div class="merge-recipe-arrow-mark" aria-hidden="true">→</div>
+            ${need}
+          </div>
+          ${this._mergePlateHtml(itemType, path.targetLevel, 1, true)}
+          <button type="button" class="menu-btn primary inventory-merge-btn" data-merge-recipe="${this._escapeHtml(path.recipeId)}" ${ready ? '' : 'disabled'}>Merge</button>
+        </div>
+      `;
+    }).join('');
+
+    body.querySelectorAll('.inventory-merge-btn').forEach((btn) => {
+      const recipeId = btn.getAttribute('data-merge-recipe') || '';
+      const path = paths.find((entry) => entry.recipeId === recipeId);
+      if (!path || quantity < path.qty) return;
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.initiateMerge(itemType, path.sourceLevel, path.isHyperMerge, path.recipeId, btn);
+      });
+    });
+
+    overlay.hidden = false;
   },
   
   /**
@@ -743,8 +852,12 @@ const StoreInventoryTab = {
    * @param {number} sourceLevel - Source level
    * @param {boolean} isHyperMerge - If true, performs L1→L3 direct merge (9 items), otherwise standard merge (3 items)
    */
-  async initiateMerge(itemType, sourceLevel, isHyperMerge = false) {
-    console.log('🔗 [STORE INVENTORY TAB] Initiating merge', { itemType, sourceLevel, isHyperMerge });
+  async initiateMerge(itemType, sourceLevel, isHyperMerge = false, recipeId = '', button = null) {
+    console.log('🔗 [STORE INVENTORY TAB] Initiating merge', { itemType, sourceLevel, isHyperMerge, recipeId });
+    if (!recipeId) {
+      alert('This item has no merge recipe.');
+      return;
+    }
     
     // Get wallet address
     let walletAddress = null;
@@ -793,47 +906,82 @@ const StoreInventoryTab = {
 
     const mergeType = isHyperMerge ? 'Hyper Merge' : 'Merge';
 
+    const btn = button instanceof HTMLElement ? button : null;
+    const originalHTML = btn ? btn.innerHTML : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="btn-icon">⏳</span> Processing...';
+    }
+    const resetButton = () => {
+      if (!btn) return;
+      btn.disabled = false;
+      btn.innerHTML = originalHTML;
+    };
+
     try {
-      // Show loading
-      const btn = document.querySelector(`[onclick*="initiateMerge('${itemType}', ${sourceLevel}, ${isHyperMerge})"]`);
-      if (btn) {
-        btn.disabled = true;
-        const originalHTML = btn.innerHTML;
-        btn.innerHTML = '<span class="btn-icon">⏳</span> Processing...';
-        
-        // Re-enable button after transaction (success or failure)
-        const resetButton = () => {
-          btn.disabled = false;
-          btn.innerHTML = originalHTML;
-        };
-
-        try {
-          // Call merge API
+          // Call merge API. The first signature creates this wallet's access policy when it
+          // does not have one yet. The following request builds the craft.
           const API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
-          const response = await fetch(`${API_BASE_URL}/inventory/merge`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              playerAddress: walletAddress,
-              itemType: itemType,
-              sourceLevel: sourceLevel,
-              targetLevel: targetLevel,
-              paymentToken: paymentToken.toUpperCase(),
-              isHyperMerge: isHyperMerge,
-              badgeDiscount: badgeDiscount,
-            }),
-          });
+          const mergeChain =
+            (typeof window.GAME_CONFIG !== 'undefined' && window.GAME_CONFIG.NETWORK === 'mainnet')
+              ? 'sui:mainnet'
+              : 'sui:testnet';
+          let playerPolicyDigest = '';
+          let result = null;
+          for (let policyAttempt = 0; policyAttempt < 8; policyAttempt += 1) {
+            const response = await fetch(`${API_BASE_URL}/inventory/merge`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                playerAddress: walletAddress,
+                itemType: itemType,
+                sourceLevel: sourceLevel,
+                targetLevel: targetLevel,
+                paymentToken: paymentToken.toUpperCase(),
+                isHyperMerge: isHyperMerge,
+                recipeId: recipeId,
+                badgeDiscount: badgeDiscount,
+                ...(playerPolicyDigest ? { playerPolicyDigest } : {}),
+              }),
+            });
 
-          if (!response.ok) {
-            const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(errorData.error || `HTTP ${response.status}: ${response.statusText}`);
+            if (!response.ok) {
+              const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
+              throw new Error(errorData.error || `HTTP ${response.status}: ${response.statusText}`);
+            }
+
+            result = await response.json();
+            if (!result.success) {
+              throw new Error(result.error || 'Failed to build merge transaction');
+            }
+            if (result.phase === 'await-player-policy') {
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+              continue;
+            }
+            if (result.phase === 'create-player-policy' && result.transaction) {
+              if (!window.walletAPIInstance || !window.walletAPIInstance.isConnected()) {
+                throw new Error('Wallet not connected');
+              }
+              const created = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction, {
+                chain: mergeChain,
+              });
+              const createdDigest = typeof created?.digest === 'string' ? created.digest.trim() : '';
+              if ((!created?.success && !createdDigest) || !createdDigest) {
+                throw new Error(created?.error || 'Player access policy signing failed');
+              }
+              playerPolicyDigest = createdDigest;
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+              continue;
+            }
+            break;
           }
 
-          const result = await response.json();
-
-          if (!result.success) {
+          if (!result?.success || result.phase === 'create-player-policy' || result.phase === 'await-player-policy') {
+            throw new Error(result?.message || result?.error || 'Player access policy was not ready. Try the merge again.');
+          }
+          if (!result.transaction) {
             throw new Error(result.error || 'Failed to build merge transaction');
           }
 
@@ -842,7 +990,9 @@ const StoreInventoryTab = {
             throw new Error('Wallet not connected');
           }
 
-          const executeResult = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction);
+          const executeResult = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction, {
+            chain: mergeChain,
+          });
 
           if (!executeResult?.success && !executeResult?.digest) {
             throw new Error(executeResult?.error || 'Transaction signing failed');
@@ -885,6 +1035,7 @@ const StoreInventoryTab = {
           }
 
           if (chainStatus === 'success') {
+            this.closeMergeSheet();
             alert(`✅ ${mergeType} successful! You now have 1x ${itemType} Level ${targetLevel}.`);
             
             // Keep inventory caches consistent (PlayerInventoryCache + store/item-selection).
@@ -913,16 +1064,11 @@ const StoreInventoryTab = {
                 : `Merge not confirmed in time (digest: ${digest}). Check your wallet or explorer before retrying.`;
             throw new Error(msg);
           }
-        } catch (error) {
-          console.error('Merge error:', error);
-          alert(`❌ Merge failed: ${error.message || 'Unknown error'}`);
-        } finally {
-          resetButton();
-        }
-      }
     } catch (error) {
       console.error('Merge error:', error);
       alert(`❌ Merge failed: ${error.message || 'Unknown error'}`);
+    } finally {
+      resetButton();
     }
   }
 };
@@ -930,5 +1076,6 @@ const StoreInventoryTab = {
 // Expose globally
 if (typeof window !== 'undefined') {
   window.StoreInventoryTab = StoreInventoryTab;
+  window.closeStoreMerge = () => StoreInventoryTab.closeMergeSheet();
 }
 

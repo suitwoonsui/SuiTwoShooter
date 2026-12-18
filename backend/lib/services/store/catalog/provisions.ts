@@ -5,12 +5,14 @@
 // Sell prices are in Stockroom only — use stockroom-pricing / Terminal store-catalog for USD amounts.
 // ==========================================
 
-import { getProvisionsService } from '@/lib/services/store/catalog/provisions-service';
+import { mapPlatformCatalogToProvisions } from '@/lib/services/store/catalog/provisions-service';
 import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
 import {
   fetchStockroomOffersMap,
   getStockroomUsdPriceForLevel,
 } from '@/lib/services/store/stockroom-pricing';
+import { getOrLoadStoreCatalogPayload, invalidateStoreCatalogPublicCache } from '@/lib/cache/public-nonuser-data-cache';
+import type { StoreCatalogPayload } from '@/lib/services/store/terminal-store-catalog';
 
 export interface ItemLevel {
   level: number;
@@ -115,48 +117,66 @@ export const DEFAULT_PROVISIONS_SEED: ProvisionsCatalog = {
   },
 };
 
-// Cache for loaded provisions
-let _catalogCache: ProvisionsCatalog | null = null;
-let _catalogCacheTimestamp: number = 0;
-const _catalogCacheTTL = 60000; // 1 minute
+let lastProvisionsCatalog: ProvisionsCatalog = {};
 
-/**
- * Get the current provisions catalog. Catalog from platform only; no fallback to chain or static data.
- * When platform is not configured or the request fails, returns empty catalog (cache cleared).
- */
-export async function getProvisions(): Promise<ProvisionsCatalog> {
-  const now = Date.now();
-
-  if (_catalogCache && (now - _catalogCacheTimestamp) < _catalogCacheTTL) {
-    return _catalogCache;
+export function provisionsCatalogFromStorePayload(payload: StoreCatalogPayload): ProvisionsCatalog {
+  if (payload.definitions && typeof payload.definitions === 'object' && Object.keys(payload.definitions).length > 0) {
+    return mapPlatformCatalogToProvisions(payload.definitions as Record<string, { id?: string; name?: string; description?: string; category?: unknown; icon?: string; levels?: Array<{ level?: number; effect?: string; description?: string }> }>);
   }
-
-  const provisionsService = getProvisionsService();
-  const result = await provisionsService.getCatalog();
-  if (result.success && result.catalog && Object.keys(result.catalog).length > 0) {
-    _catalogCache = result.catalog;
-    _catalogCacheTimestamp = now;
-    return result.catalog;
+  const fromItems: Record<string, { id?: string; name?: string; description?: string; category?: unknown; icon?: string; levels?: Array<{ level?: number; effect?: string; description?: string }> }> = {};
+  for (const row of Array.isArray(payload.items) ? payload.items : []) {
+    if (!row || typeof row !== 'object') continue;
+    const it = row as Record<string, unknown>;
+    const id = String(it.id ?? '').trim();
+    if (!id) continue;
+    const rawLevels = Array.isArray(it.levels) ? it.levels : [];
+    fromItems[id] = {
+      id,
+      name: typeof it.name === 'string' ? it.name : '',
+      description: typeof it.description === 'string' ? it.description : '',
+      category: it.category,
+      icon: typeof it.icon === 'string' ? it.icon : '',
+      levels: rawLevels.map((l) => {
+        const lvl = l && typeof l === 'object' ? (l as Record<string, unknown>) : {};
+        return {
+          level: typeof lvl.level === 'number' ? lvl.level : 0,
+          effect: typeof lvl.effect === 'string' ? lvl.effect : '',
+          description: typeof lvl.description === 'string' ? lvl.description : '',
+        };
+      }),
+    };
   }
-
-  _catalogCache = {};
-  _catalogCacheTimestamp = now;
-  return {};
+  return mapPlatformCatalogToProvisions(fromItems);
 }
 
 /**
- * Clear the provisions cache. Call after updating catalog to force a fresh fetch.
+ * Get the current provisions catalog from the Terminal store snapshot (same fill as public store).
+ */
+export async function getProvisions(options?: { forceRefresh?: boolean }): Promise<ProvisionsCatalog> {
+  try {
+    const payload = await getOrLoadStoreCatalogPayload(options);
+    const catalog = provisionsCatalogFromStorePayload(payload);
+    lastProvisionsCatalog = catalog;
+    return catalog;
+  } catch {
+    lastProvisionsCatalog = {};
+    return {};
+  }
+}
+
+/**
+ * Clear the last-known catalog and the Terminal snapshot so the next read refills.
  */
 export function clearProvisionsCache(): void {
-  _catalogCache = null;
-  _catalogCacheTimestamp = 0;
+  lastProvisionsCatalog = {};
+  invalidateStoreCatalogPublicCache();
 }
 
 /**
- * Get provisions catalog synchronously (uses cache). Returns empty if not initialized.
+ * Get provisions catalog synchronously (last successful snapshot). Returns empty if not loaded.
  */
 export function getProvisionsSync(): ProvisionsCatalog {
-  return _catalogCache || {};
+  return lastProvisionsCatalog;
 }
 
 /**

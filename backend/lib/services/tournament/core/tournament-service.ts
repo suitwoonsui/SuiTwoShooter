@@ -3,7 +3,7 @@
 // ==========================================
 // Create, enter, submit score, leaderboard, list: platform only via HTTP API (tournament/station).
 // Events follow the platform’s three-table model: **Upcoming**, **Active**, **Ended** (past).
-// We list upcoming (getUpcomingEvents), active (getActiveEvents), and past (getPastEvents); move-to-past uses Channel station-move-event-to-past.
+// We list upcoming (getUpcomingEvents), active (getActiveEvents), and past (getPastEvents); the lifecycle cycle advances ended events to pending (public advance) and distributes them.
 
 import { Transaction } from '@mysten/sui/transactions';
 import { getConfig } from '@/config/config';
@@ -12,11 +12,15 @@ import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger'
 import { PaymentToken } from '@/lib/services/wallet/payments/payment-transaction-builder';
 import { priceConverter } from '@/lib/services/payments/converter/price-converter';
 import { calculateRewardCost, calculateTotalPayment, TournamentRewardConfig as RewardCostConfig } from '@/lib/services/tournament/cost/reward-cost-calculator';
-import { checkBalanceBeforeTransaction } from '@/lib/services/wallet/balance/balance-checker';
-import { callPlatformBackend, getEcosystemIdFromEnv, getAppIdFromEnv, getCorridorAdminCapabilityObjectIdFromEnv, getCorridorCapabilityObjectIdFromEnv, platformTournamentClient, platformGamePassClient, platformEventsClient, platformTxClient, buildBatchViaChannel, buildPlatformCallOptions, signAndExecuteSigned, type CallPlatformBackendOptions } from '@/lib/services/platform/client/platform-client';
+import { callPlatformBackend, getEcosystemIdFromEnv, getAppIdFromEnv, getCorridorAdminCapabilityObjectIdFromEnv, getCorridorCapabilityObjectIdFromEnv, platformTournamentClient, platformEventsClient, platformTxClient, buildBatchViaChannel, buildPlatformCallOptions, signAndExecuteSigned, type CallPlatformBackendOptions } from '@/lib/services/platform/client/platform-client';
 
 import { getGameConfigService } from '@/lib/services/config/game-config/game-config-service';
+import { getSystemDefaultRewards } from '@/lib/services/tournament/rewards-config/default-rewards-constants';
+import { shooterTournamentRules, tournamentDurationError } from '@/lib/services/tournament/payout-rules';
+import { attachUniqueCustodyVault, custodyTicketValueUsdCents } from '@/lib/services/tournament/unique-custody';
+import { getTournamentSettings } from '@/lib/services/tournament/tournament-settings';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
+import { readPlayerEnteredTournaments, writePlayerEnteredTournaments } from '@/lib/cache/player-entered-store';
 
 // Tournament category constants (matching Move contract)
 const CATEGORY_TOTAL_COINS = 0;
@@ -99,6 +103,128 @@ export interface TournamentEntry {
 /**
  * TournamentService - Handles tournament-related blockchain operations
  */
+/** Created Station event id from a channel execute objectChanges list. */
+function createdStationEventObjectId(objectChanges: unknown): string | undefined {
+  if (!Array.isArray(objectChanges)) return undefined;
+  const rows = objectChanges.filter((raw) => raw && typeof raw === 'object') as Array<{
+    type?: string;
+    objectType?: string;
+    objectId?: string;
+    object_type?: string;
+    object_id?: string;
+  }>;
+  const created = rows.filter((ch) => ch.type === 'created');
+  const idOf = (ch: (typeof created)[number]) => ch.objectId ?? ch.object_id;
+  const typeOf = (ch: (typeof created)[number]) => ch.objectType ?? ch.object_type ?? '';
+  for (const ch of created) {
+    const typ = typeOf(ch);
+    const oid = idOf(ch);
+    if (oid && typ.includes('::station::') && typ.includes('Event')) return oid;
+  }
+  for (const ch of created) {
+    const typ = typeOf(ch);
+    const oid = idOf(ch);
+    if (oid && typ.includes('Event') && !typ.includes('Vault')) return oid;
+  }
+  return undefined;
+}
+
+function createdLockedVaultObjectId(objectChanges: unknown): string | undefined {
+  if (!Array.isArray(objectChanges)) return undefined;
+  for (const raw of objectChanges) {
+    if (!raw || typeof raw !== 'object') continue;
+    const row = raw as { type?: string; objectType?: string; object_type?: string; objectId?: string; object_id?: string };
+    if (row.type !== 'created') continue;
+    const typ = row.objectType ?? row.object_type ?? '';
+    const id = row.objectId ?? row.object_id ?? '';
+    if (id.startsWith('0x') && typ.includes('LockedVault')) return id;
+  }
+  return undefined;
+}
+
+/** Glacier vault, then Station bind. Separate transactions because published Glacier links an older Station. */
+async function attachEventPoolVault(params: {
+  eventObjectId: string;
+  senderAddress: string;
+  keypair: Parameters<typeof signAndExecuteSigned>[0]['keypair'];
+  endTime: number;
+  gracePeriodMs: number;
+  label: string;
+  startingAnteAmountRaw: string;
+  vaultCoinTypeId?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  const corridorAdminCapId = getCorridorAdminCapabilityObjectIdFromEnv();
+  if (!corridorAdminCapId.startsWith('0x')) {
+    return { success: false, error: 'Corridor admin capability is not configured.' };
+  }
+  const anteRaw = params.startingAnteAmountRaw.trim() || '0';
+  if (BigInt(anteRaw) > 0n && !(params.vaultCoinTypeId ?? '').includes('::')) {
+    return { success: false, error: 'Prize vault coin type is required when the tournament has an ante.' };
+  }
+  const options = buildPlatformCallOptions();
+  const unlockAtMs = params.endTime + params.gracePeriodMs;
+  const created = await buildBatchViaChannel(
+    {
+      operations: [
+        {
+          operationId: 'glacier-create-event-pool-vault',
+          params: {
+            senderAddress: params.senderAddress,
+            corridorAdminCapId,
+            unlockAtMs,
+            depositDeadlineMs: unlockAtMs,
+            label: params.label,
+            startingAnteAmountRaw: anteRaw,
+            vaultCoinTypeId: params.vaultCoinTypeId,
+          },
+        },
+      ],
+    },
+    options
+  );
+  const createTx = created.transactions?.[0];
+  if (!created.success || !createTx) {
+    return { success: false, error: created.error ?? created.errors?.[0] ?? 'Could not build the prize vault.' };
+  }
+  const exec = (await signAndExecuteSigned({
+    keypair: params.keypair,
+    transactionBytesBase64: createTx,
+    options,
+  })) as { success: boolean; error?: string; objectChanges?: unknown };
+  if (!exec.success) return { success: false, error: exec.error ?? 'Prize vault create failed.' };
+  const vaultId = createdLockedVaultObjectId(exec.objectChanges);
+  if (!vaultId) {
+    return { success: false, error: 'Prize vault transaction succeeded but the vault id was not in the result.' };
+  }
+  const bound = await buildBatchViaChannel(
+    {
+      operations: [
+        {
+          operationId: 'events-bind-pool-vault',
+          params: {
+            eventObjectId: params.eventObjectId,
+            vaultId,
+            corridorAdminCapId,
+            senderAddress: params.senderAddress,
+          },
+        },
+      ],
+    },
+    options
+  );
+  const bindTx = bound.transactions?.[0];
+  if (!bound.success || !bindTx) {
+    return { success: false, error: bound.error ?? bound.errors?.[0] ?? 'Could not bind the prize vault.' };
+  }
+  const bindExec = await signAndExecuteSigned({
+    keypair: params.keypair,
+    transactionBytesBase64: bindTx,
+    options,
+  });
+  if (!bindExec.success) return { success: false, error: bindExec.error ?? 'Prize vault bind failed.' };
+  return { success: true };
+}
+
 /** Creation fee in USD cents for player-created tournaments ($5.00). Used for creator reward and mapping from platform events. */
 const PLAYER_CREATION_FEE_USD_CENTS = 500;
 
@@ -109,13 +235,21 @@ export class TournamentService {
   // Cache for active tournaments to reduce RPC calls
   private _activeTournamentsCache: Tournament[] | null = null;
   private _activeTournamentsCacheTimestamp: number = 0;
-  private readonly _activeTournamentsCacheTTL = 120000; // 2 minutes (Tide also warms listing after each cycle)
+  private readonly _activeTournamentsCacheTTL = 120000; // 2 minutes (the lifecycle cycle refreshes the listing after each advance/distribute)
   // Coalesce platform station reads to avoid duplicate concurrent calls.
   private _inFlightEventFetches: Map<string, Promise<{ success: boolean; events?: any[]; error?: string }>> = new Map();
 
   constructor() {
     this.config = getConfig();
     // Tournament create/enter/submit/list/leaderboard go through platform backend API only (platformEventsClient, platformTournamentClient).
+  }
+
+  /** Canonical 0x + 64 hex so listed Station keys match the connected wallet. */
+  private normalizePlayerAddress(raw: string): string {
+    let hex = raw.trim().toLowerCase();
+    if (hex.startsWith('0x')) hex = hex.slice(2);
+    if (!hex || hex.length > 64 || !/^[0-9a-f]+$/.test(hex)) return '';
+    return `0x${hex.padStart(64, '0')}`;
   }
 
   /**
@@ -135,7 +269,7 @@ export class TournamentService {
       entry.address ??
       entry.playerAddress ??
       entry.entryData?.['participant'];
-    return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    return typeof raw === 'string' ? this.normalizePlayerAddress(raw) : '';
   }
 
   /**
@@ -202,14 +336,14 @@ export class TournamentService {
   } = { config: null, timestamp: 0 };
   private readonly _defaultRewardConfigCacheTTL = 60000; // 1 minute
 
-  /** Message shown when default rewards are not set on-chain (used for consistent API responses). */
-  static readonly DEFAULT_REWARDS_NOT_SET_MESSAGE =
-    'Default rewards have not been set on-chain. Please initialize default rewards from the admin panel (Tournaments → Default Rewards → Initialize to blockchain) first.';
+  /** Drop the cached Helm default so the next create reads the value just saved. */
+  invalidateDefaultRewardConfigCache(): void {
+    this._defaultRewardConfigCache = { config: null, timestamp: 0 };
+  }
 
   /**
-   * Get default reward config from on-chain only.
-   * The backend file is only used for initializing (pushing to chain); tournament creation must use on-chain config.
-   * Throws PlatformError(CONFIG_MISSING) if not set on-chain so the creator is informed to initialize first.
+   * Reward config copied onto a new event. Admin defaults live in Helm (`default_reward_config`).
+   * A missing Helm value falls back to the game's code defaults.
    */
   private async getDefaultRewardConfig(options?: CallPlatformBackendOptions): Promise<{
     rewardDepth: number;
@@ -224,45 +358,41 @@ export class TournamentService {
       return this._defaultRewardConfigCache.config;
     }
 
+    void options;
     try {
-      const appId = getAppIdFromEnv() || '';
-      const path = appId ? `api/regatta/default-sustain-config?appId=${encodeURIComponent(appId)}` : 'api/regatta/default-sustain-config';
-      const result = await callPlatformBackend<{
-        success?: boolean;
-        rewardConfig?: Record<string, unknown>;
-        source?: string;
-      }>(path, {
-        method: 'GET',
-      });
-      if (result?.success && result.source === 'chain' && result.rewardConfig && typeof result.rewardConfig === 'object') {
-        const r = result.rewardConfig;
-        const hasContent = typeof r.rewardDepth === 'number' ||
-          (r.itemRewards && typeof r.itemRewards === 'object' && Object.keys(r.itemRewards).length > 0);
-        if (hasContent) {
-          const config = {
-            rewardDepth: typeof r.rewardDepth === 'number' ? r.rewardDepth : 10,
-            poolDepth: typeof r.poolDepth === 'number' ? r.poolDepth : 3,
-            poolDistribution: Array.isArray(r.poolDistribution) ? r.poolDistribution : [50, 30, 20],
-            poolSource: typeof r.poolSource === 'number' ? r.poolSource : 0,
-            itemRewards: r.itemRewards && typeof r.itemRewards === 'object'
-              ? (r.itemRewards as Record<number, Array<{ itemId: string; level: number; quantity: number }>>)
-              : {},
-          };
-          this._defaultRewardConfigCache = { config, timestamp: now };
-          PlatformLogger.info('⚙️ [DEFAULT REWARDS] Using on-chain default rewards for tournament creation');
-          return config;
-        }
+      const { readDefaultRewardConfig } = await import('@/lib/services/tournament/rewards-config/default-reward-config-store');
+      const stored = await readDefaultRewardConfig();
+      if (stored.source === 'helm' && stored.config) {
+        this._defaultRewardConfigCache = { config: stored.config, timestamp: now };
+        PlatformLogger.info('⚙️ [DEFAULT REWARDS] Using Helm default rewards for tournament creation');
+        return stored.config;
       }
     } catch (e) {
-      PlatformLogger.warn('⚙️ [DEFAULT REWARDS] On-chain default not available', {
+      PlatformLogger.warn('⚙️ [DEFAULT REWARDS] Helm default not available', {
         error: e instanceof Error ? e.message : 'Unknown',
       });
     }
 
-    throw new PlatformError(
-      PlatformErrorCode.CONFIG_MISSING,
-      TournamentService.DEFAULT_REWARDS_NOT_SET_MESSAGE
-    );
+    const raw = getSystemDefaultRewards();
+    const defaults = {
+      rewardDepth: raw.rewardDepth,
+      poolDepth: raw.poolDepth,
+      poolDistribution: raw.poolDistribution,
+      poolSource: raw.poolSource,
+      itemRewards: Object.fromEntries(
+        Object.entries(raw.itemRewards).map(([rank, items]) => [
+          Number(rank),
+          items.map((item) => ({
+            itemId: item.itemId,
+            level: item.level ?? 1,
+            quantity: item.quantity,
+          })),
+        ])
+      ),
+    };
+    PlatformLogger.info('⚙️ [DEFAULT REWARDS] Using code defaults for tournament creation');
+    this._defaultRewardConfigCache = { config: defaults, timestamp: now };
+    return defaults;
   }
 
   /**
@@ -293,6 +423,120 @@ export class TournamentService {
       [CATEGORY_MOST_ENEMIES]: 'mostEnemies',
     };
     return map[categoryU8] ?? 'highestScore';
+  }
+
+  /**
+   * Score submit writes the category metric on `value`. The platform ranks that field.
+   * The category itself is stored on the event config so listings can tell the modes apart.
+   */
+  private rankingConfigForCreate(): { valueKey: 'value'; sort: 'desc' } {
+    return { valueKey: 'value', sort: 'desc' };
+  }
+
+  /** Shooter house rule written onto the event. The platform does not choose the headcount. */
+  private async payoutRulesForCreate(): Promise<Record<string, unknown>> {
+    return shooterTournamentRules();
+  }
+
+  /** Prize in USD cents: ticket face values in custody, plus the ante posted at create. */
+  private async prizePoolUsdCents(params: {
+    startingAnteUSDCents?: number;
+    multiDomainVaultId?: string;
+  }): Promise<number> {
+    const ante = Math.max(0, Math.floor(Number(params.startingAnteUSDCents) || 0));
+    const vaultId = typeof params.multiDomainVaultId === 'string' ? params.multiDomainVaultId : '';
+    const tickets = await custodyTicketValueUsdCents(vaultId);
+    return ante + tickets;
+  }
+
+  /** Rank field is `value`; category-named fields are denormalized copies. */
+  private categoryValueFromSubmission(
+    data: Record<string, unknown>,
+    category: Tournament['category']
+  ): number {
+    const named: Record<Tournament['category'], string[]> = {
+      totalCoins: ['value', 'coins', 'totalCoins'],
+      longestStreak: ['value', 'longestCoinStreak'],
+      highestScore: ['value', 'score'],
+      longestDistance: ['value', 'distance'],
+      mostBosses: ['value', 'bossesDefeated'],
+      mostEnemies: ['value', 'enemiesDefeated'],
+    };
+    for (const key of named[category] ?? ['value']) {
+      if (data[key] === undefined || data[key] === null) continue;
+      const n = Number(data[key]);
+      if (Number.isFinite(n)) return n;
+    }
+    return 0;
+  }
+
+  /** Fields compared after `value` is equal. Higher wins. Names match the score submission. */
+  private tieBreaksForCategory(category: Tournament['category']): Array<{ valueKey: string; sort: 'desc' }> {
+    switch (category) {
+      case 'longestStreak':
+        return [
+          { valueKey: 'coins', sort: 'desc' },
+          { valueKey: 'score', sort: 'desc' },
+        ];
+      case 'totalCoins':
+        return [
+          { valueKey: 'score', sort: 'desc' },
+          { valueKey: 'distance', sort: 'desc' },
+        ];
+      case 'longestDistance':
+        return [
+          { valueKey: 'score', sort: 'desc' },
+          { valueKey: 'enemiesDefeated', sort: 'desc' },
+        ];
+      case 'mostBosses':
+        return [
+          { valueKey: 'score', sort: 'desc' },
+          { valueKey: 'enemiesDefeated', sort: 'desc' },
+        ];
+      case 'mostEnemies':
+        return [
+          { valueKey: 'score', sort: 'desc' },
+          { valueKey: 'bossesDefeated', sort: 'desc' },
+        ];
+      case 'highestScore':
+      default:
+        return [
+          { valueKey: 'coins', sort: 'desc' },
+          { valueKey: 'distance', sort: 'desc' },
+        ];
+    }
+  }
+
+  /** Listing must not depend on the admin key. A missing key used to fail the whole past list. */
+  private creationFeePaidFor(createdBy: unknown): number {
+    if (typeof createdBy !== 'string' || !createdBy) return 0;
+    try {
+      return createdBy !== this.adminWallet.getAddress() ? PLAYER_CREATION_FEE_USD_CENTS : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private categoryFromMetadata(metadata: Record<string, unknown> | null | undefined): Tournament['category'] {
+    const record = metadata && typeof metadata === 'object' ? metadata : {};
+    const nested = record.config && typeof record.config === 'object' && !Array.isArray(record.config)
+      ? (record.config as Record<string, unknown>)
+      : {};
+    const label = record.categoryLabel ?? nested.categoryLabel;
+    const labels: Tournament['category'][] = [
+      'totalCoins',
+      'longestStreak',
+      'highestScore',
+      'longestDistance',
+      'mostBosses',
+      'mostEnemies',
+    ];
+    if (typeof label === 'string' && (labels as string[]).includes(label)) {
+      return label as Tournament['category'];
+    }
+    const raw = record.category ?? nested.category ?? 2;
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    return this.u8ToCategory(Number.isFinite(n) ? n : 2);
   }
 
   /**
@@ -349,9 +593,13 @@ export class TournamentService {
       rewardTokenTypeId?: string;
       createdBy?: string;  // Tournament creator address (default: admin wallet)
       createdByApiKey?: string;  // Optional API key for creator tracking
+      /** Grace after end before the event closes (ms). Defaults to the app's grace setting; the app owns this. */
+      gracePeriodMs?: number;
     },
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; tournament?: Tournament; error?: string }> {
+    const durationError = tournamentDurationError(config.startTime, config.endTime);
+    if (durationError) return { success: false, error: durationError };
     try {
       // Use platform identity from env (APP_ID); same as inventory and game config
       const appId = getAppIdFromEnv() || this.config.server.appId || '';
@@ -415,132 +663,141 @@ export class TournamentService {
         vaultCreationFeeMist: fees.vaultCreationFeeMist,
       });
 
-      // Admin-created flow: admin wallet is creator, vault signer, and ante payer. User-created tournaments use a different flow (user pays).
-      // Create tournament via platform backend API (SaaS pattern).
-      // When admin pays for vault+ante: phase 1 returns vault tx; admin signs; phase 2 sends signed tx and platform creates event (create_vault_with_coin).
+      // Admin-created flow: Station event, then a Glacier prize vault, then bind. Glacier cannot share the event transaction.
       const createdBy = config.createdBy?.trim() || this.adminWallet.getAddress();
-      const appAdminAddress = this.adminWallet.getAddress(); // Admin-created only: app admin holds CorridorAdminCap and signs vault create (Glacier). User-created flow uses user as payer, different path.
-      const hasAnte = (startingAnteUSDCents > 0) || (config.startingAnteAmountRaw?.trim() && BigInt(config.startingAnteAmountRaw.trim()) > 0n);
-      // When no ante, still send rewardTokenTypeId so platform creates an empty vault (pool funded by ticket entries).
-      // Vault pool (Glacier), admin-created only: platform needs appAdminAddress and X-Corridor-Admin-Capability-Object-Id to return create_vault tx for admin to sign.
-      const regattaOptions: CallPlatformBackendOptions = {
-        ...options,
-        corridorAdminCapabilityObjectId: options?.corridorAdminCapabilityObjectId ?? getCorridorAdminCapabilityObjectIdFromEnv(),
-      };
-      const competitionType = (config.competitionType?.trim() || 'all-vs-all');
-      const participationMode = config.participationMode === 'team' ? 'team' : 'individual';
-      let createParams: Parameters<typeof platformTournamentClient.createTournament>[0] = {
-        name: config.name,
-        category: config.category,
-        competitionType,
-        startTime: config.startTime,
-        endTime: config.endTime,
-        entryFeeTickets: config.entryFeeTickets,
-        ticketValueUSDCents: config.ticketValueUSDCents ?? 100,
-        participationMode,
-        startingAnteUSDCents,
-        startingAnteAmountRaw: config.startingAnteAmountRaw,
-        rewardToken,
-        rewardTokenTypeId,
-        rewardConfig: tournamentMetadata.rewardConfig,
-        createdBy,
-        createdByApiKey: config.createdByApiKey,
-        appAdminAddress,
-        ...(hasAnte ? { senderAddress: appAdminAddress } : {}),
-        // Fee amounts from platform so platform uses them when building the create transaction (gas comes from Channel dry-run).
-        tournamentCreationFeeMist: fees.tournamentCreationFeeMist,
-        vaultCreationFeeMist: fees.vaultCreationFeeMist,
-      };
-      let createResult = await platformTournamentClient.createTournament(createParams, regattaOptions);
-
-      PlatformLogger.info('🏆 [TOURNAMENT CREATE] Platform createTournament response', {
-        name: config.name,
-        success: createResult.success,
-        phase: createResult.phase ?? null,
-        hasTransaction: Boolean(createResult.transaction),
-        hasTournament: Boolean(createResult.tournament),
-        error: createResult.error ?? null,
-      });
-
-      // Phases: Option A single PTB (sign_tournament_create) → tournament; or legacy: transfer_ante → vault → create_event_corridor → tournament.
-      while (createResult.success && createResult.transaction && !createResult.tournament) {
-        const txBytes = Buffer.from(createResult.transaction, 'base64');
-        const signed = await this.adminWallet.getKeypair().signTransaction(txBytes);
-        const isVaultPhase = createResult.phase === 'create_vault_with_coin' || createResult.phase === 'create_vault';
-        const isEventCorridorPhase = createResult.phase === 'create_event_corridor';
-        const isOptionASignPhase = createResult.phase === 'sign_tournament_create';
-        const noGasPayment = { signedGasPaymentTransactionBlock: undefined, gasPaymentSignature: undefined };
-        if (isVaultPhase) {
-          createParams = {
-            ...createParams,
-            vaultTransactionBlock: createResult.transaction,
-            vaultPartialSignature: signed.signature,
-            // Important: the CorridorAdminCap is consumed/mutated by the vault tx. Any previously-built
-            // create-event tx would now reference a stale version and fail with "not available for consumption".
-            signedCreateEventTransactionBlock: undefined,
-            createEventSignature: undefined,
-            ...noGasPayment,
-          };
-        } else if (isEventCorridorPhase || isOptionASignPhase) {
-          createParams = {
-            ...createParams,
-            // Platform returns vaultId alongside create_event_corridor so it can be sent back on the follow-up request.
-            vaultId: (createResult as { vaultId?: string }).vaultId ?? (createParams as any).vaultId,
-            signedCreateEventTransactionBlock: createResult.transaction,
-            createEventSignature: signed.signature,
-            // Prevent accidental reuse of other signed tx payloads across phases.
-            vaultTransactionBlock: undefined,
-            vaultPartialSignature: undefined,
-            signedTransactionBlock: undefined,
-            signature: undefined,
-            ...noGasPayment,
-          };
-        } else {
-          createParams = {
-            ...createParams,
-            signedTransactionBlock: createResult.transaction,
-            signature: signed.signature,
-            // Prevent accidental reuse of stale phase payloads.
-            vaultTransactionBlock: undefined,
-            vaultPartialSignature: undefined,
-            signedCreateEventTransactionBlock: undefined,
-            createEventSignature: undefined,
-            ...noGasPayment,
+      const appAdminAddress = this.adminWallet.getAddress();
+      const adminCapId = options?.corridorAdminCapabilityObjectId ?? getCorridorAdminCapabilityObjectIdFromEnv();
+      if (!adminCapId?.startsWith('0x')) {
+        return { success: false, error: 'Corridor admin capability is not configured.' };
+      }
+      let anteRaw = config.startingAnteAmountRaw?.trim() || '0';
+      if ((!anteRaw || BigInt(anteRaw) === 0n) && startingAnteUSDCents > 0) {
+        const conversion = await priceConverter.convertUSDToToken(startingAnteUSDCents / 100, rewardToken);
+        if (!conversion.success || !conversion.tokenAmount) {
+          return {
+            success: false,
+            error: conversion.error || 'Could not convert the starting ante into the reward token.',
           };
         }
-        PlatformLogger.info('🏆 [TOURNAMENT CREATE] Signing and resubmitting to platform', {
-          name: config.name,
-          phase: createResult.phase,
-        });
-        createResult = await platformTournamentClient.createTournament(createParams, regattaOptions);
-        PlatformLogger.info('🏆 [TOURNAMENT CREATE] Platform createTournament response (after sign)', {
-          name: config.name,
-          success: createResult.success,
-          phase: createResult.phase ?? null,
-          hasTournament: Boolean(createResult.tournament),
-          error: createResult.error ?? null,
-        });
+        anteRaw = conversion.tokenAmount;
       }
-
-      if (!createResult.success || !createResult.tournament) {
-        const errorMessage =
-          createResult.error ||
-          (createResult.phase === 'sign_tournament_create' && !createResult.transaction
-            ? 'Platform returned sign_tournament_create but no transaction to sign. Check platform logs.'
-            : 'Failed to create tournament');
-        PlatformLogger.error('🏆 [TOURNAMENT CREATE] Create failed', {
-          name: config.name,
-          phase: createResult.phase ?? null,
-          platformError: createResult.error ?? null,
-          returnedError: errorMessage,
-        });
+      const competitionType = (config.competitionType?.trim() || 'all-vs-all');
+      const participationMode = config.participationMode === 'team' ? 'team' : 'individual';
+      const feeMist = fees.tournamentCreationFeeMist + fees.vaultCreationFeeMist;
+      const callOptions = buildPlatformCallOptions();
+      const gracePeriodMs =
+        typeof config.gracePeriodMs === 'number' && config.gracePeriodMs > 0
+          ? Math.floor(config.gracePeriodMs)
+          : (await getTournamentSettings()).gracePeriodMs;
+      const buildRes = await buildBatchViaChannel(
+        {
+          operations: [{
+            operationId: 'regatta-create-tournament',
+            params: {
+              gracePeriodMs,
+              name: config.name,
+              competitionType,
+              participationMode,
+              startTime: config.startTime,
+              endTime: config.endTime,
+              entryFeeTickets: config.entryFeeTickets,
+              ticketValueUSDCents: config.ticketValueUSDCents ?? 100,
+              startingAnteUSDCents,
+              startingAnteAmountRaw: anteRaw,
+              rewardToken,
+              rewardTokenTypeId,
+              rewardConfig: tournamentMetadata.rewardConfig,
+              rankingConfig: this.rankingConfigForCreate(),
+              rules: await this.payoutRulesForCreate(),
+              submissionWritePolicy: 'replace',
+              tieBreaks: this.tieBreaksForCategory(config.category),
+              config: {
+                category: tournamentMetadata.category,
+                categoryLabel: tournamentMetadata.categoryLabel,
+                entryFeeTickets: config.entryFeeTickets,
+                ticketValueUSDCents: config.ticketValueUSDCents ?? 100,
+                submissionWritePolicy: 'replace',
+              },
+              createdBy,
+              createdByApiKey: config.createdByApiKey,
+              appAdminAddress,
+              corridorAdminCapId: adminCapId,
+              platformGasPaymentAmountMist: feeMist,
+              skipPlatformPayment: feeMist === 0,
+            },
+          }],
+        },
+        callOptions
+      );
+      if (!buildRes.success || !buildRes.transactions?.[0]) {
         return {
           success: false,
-          error: errorMessage,
+          error: buildRes.error ?? buildRes.errors?.[0] ?? 'Platform did not return a tournament transaction.',
         };
       }
-
-      const tournamentResponse = createResult.tournament;
+      const exec = await signAndExecuteSigned({
+        keypair: this.adminWallet.getKeypair(),
+        transactionBytesBase64: buildRes.transactions[0],
+        options: callOptions,
+      }) as { success: boolean; digest?: string; error?: string; objectChanges?: unknown };
+      if (!exec.success) {
+        return { success: false, error: exec.error ?? 'Tournament create transaction failed.' };
+      }
+      const eventObjectId = createdStationEventObjectId(exec.objectChanges);
+      if (!eventObjectId) {
+        return {
+          success: false,
+          error: `Tournament transaction succeeded (${exec.digest ?? 'no digest'}) but the event object id was not in the result.`,
+        };
+      }
+      const pool = await attachEventPoolVault({
+        eventObjectId,
+        senderAddress: appAdminAddress,
+        keypair: this.adminWallet.getKeypair(),
+        endTime: config.endTime,
+        gracePeriodMs,
+        label: `tournament-${config.name.trim().slice(0, 32)}`,
+        startingAnteAmountRaw: anteRaw,
+        vaultCoinTypeId: rewardTokenTypeId,
+      });
+      if (!pool.success) {
+        return {
+          success: false,
+          error: pool.error ?? 'Tournament was created but the prize vault could not be bound.',
+        };
+      }
+      const custody = await attachUniqueCustodyVault({
+        eventObjectId,
+        label: config.name.trim().slice(0, 64) || 'tournament-custody',
+        senderAddress: appAdminAddress,
+        keypair: this.adminWallet.getKeypair(),
+      });
+      if (!custody.success) {
+        return {
+          success: false,
+          error: custody.error ?? 'Tournament was created but the unique-item vault could not be bound.',
+        };
+      }
+      const loaded = await this.getTournament(eventObjectId);
+      const tournamentResponse = loaded.success && loaded.tournament
+        ? loaded.tournament
+        : {
+            tournamentId: 0,
+            name: config.name,
+            category: config.category,
+            startTime: config.startTime,
+            endTime: config.endTime,
+            entryFeeTickets: config.entryFeeTickets,
+            ticketValueUSDCents: config.ticketValueUSDCents ?? 100,
+            prizePoolUSDCents: startingAnteUSDCents,
+            participants: 0,
+            status: 'upcoming' as const,
+            createdAt: Date.now(),
+            objectId: eventObjectId,
+            startingAnteUSDCents,
+            rewardToken,
+            createdBy,
+          };
 
       // Map platform response to Tournament interface
       const mappedTournament: Tournament = {
@@ -615,25 +872,21 @@ export class TournamentService {
 
         // Parse tournament metadata
         const metadata = event.metadata || {};
-        const categoryU8 = metadata.category ?? 2; // Default to highestScore
-        const category = this.u8ToCategory(categoryU8);
-        const entryFeeTickets = metadata.entryFeeTickets ?? 1;
+        const category = this.categoryFromMetadata(metadata);
+        const entryFeeTickets = metadata.entryFeeTickets ?? metadata.config?.entryFeeTickets ?? 1;
         const startingAnteUSDCents = metadata.startingAnteUSDCents ?? 0;
         const rewardToken = metadata.rewardToken || 'MEWS';
-        const rewardConfig = metadata.rewardConfig || null;
+        const rewardConfig = metadata.rewardConfig || metadata.config?.rewardConfig || null;
         const hasCustomRewards = !!(rewardConfig && Object.keys(rewardConfig.itemRewards || {}).length > 0);
 
-        // Prize pool from platform event metadata (game reads only from platform)
-        const prizePoolUSDCents =
-          metadata.prizePoolUSDCents !== undefined
-            ? Number(metadata.prizePoolUSDCents)
-            : startingAnteUSDCents;
-        if (prizePoolUSDCents === startingAnteUSDCents && metadata.prizePoolUSDCents === undefined) {
-          PlatformLogger.debug('Prize pool not in metadata, using starting ante only', {
-            eventObjectId: objectId,
-            startingAnteUSDCents,
-          });
-        }
+        const ticketValueUSDCents = metadata.ticketValueUSDCents != null ? Number(metadata.ticketValueUSDCents) : undefined;
+        const poolVaultId = event.poolVault?.vaultId ?? (metadata.vaultId && typeof metadata.vaultId === 'string' ? metadata.vaultId : undefined);
+        const poolVaultBalanceRaw = event.poolVault?.balanceRaw != null ? String(event.poolVault.balanceRaw) : (metadata.poolVaultBalanceRaw != null ? String(metadata.poolVaultBalanceRaw) : undefined);
+        const poolVaultCoinTypeId = event.poolVault?.coinTypeId ?? (metadata.poolVaultCoinTypeId && typeof metadata.poolVaultCoinTypeId === 'string' ? metadata.poolVaultCoinTypeId : undefined);
+        const prizePoolUSDCents = await this.prizePoolUsdCents({
+          startingAnteUSDCents,
+          multiDomainVaultId: typeof event.multiDomainVaultId === 'string' ? event.multiDomainVaultId : undefined,
+        });
 
         // Determine status
         const now = Date.now();
@@ -652,12 +905,10 @@ export class TournamentService {
           name: event.name,
           category,
           participants: event.participantCount,
+          prizePoolUSDCents,
+          poolVaultBalanceRaw,
         });
 
-        const poolVaultId = event.poolVault?.vaultId ?? (metadata.vaultId && typeof metadata.vaultId === 'string' ? metadata.vaultId : undefined);
-        const poolVaultBalanceRaw = event.poolVault?.balanceRaw != null ? String(event.poolVault.balanceRaw) : (metadata.poolVaultBalanceRaw != null ? String(metadata.poolVaultBalanceRaw) : undefined);
-        const poolVaultCoinTypeId = event.poolVault?.coinTypeId ?? (metadata.poolVaultCoinTypeId && typeof metadata.poolVaultCoinTypeId === 'string' ? metadata.poolVaultCoinTypeId : undefined);
-        const ticketValueUSDCents = metadata.ticketValueUSDCents != null ? Number(metadata.ticketValueUSDCents) : undefined;
         const tournament: Tournament = {
           tournamentId: event.eventId,
           name: event.name,
@@ -675,7 +926,7 @@ export class TournamentService {
           startingAnteUSDCents,
           rewardToken,
           createdBy: event.createdBy,
-          creationFeePaid: event.createdBy && event.createdBy !== this.adminWallet.getAddress() ? PLAYER_CREATION_FEE_USD_CENTS : 0,
+          creationFeePaid: this.creationFeePaidFor(event.createdBy),
           creatorRewardUSDCents: 0,
           creatorRewardPaid: false,
           hasCustomRewards,
@@ -703,71 +954,83 @@ export class TournamentService {
     }
   }
 
+  private _enteredLoad = new Map<string, Promise<Tournament[]>>();
+
   /**
-   * Get all tournaments a player has entered (platform only).
-   * Returns tournament IDs (numeric) and object IDs so callers can fetch details via platform (getTournament(objectId)) without querying game contract events.
+   * Load this wallet's entered tournaments from Station's player index and store that list.
+   * Called when the wallet connects, and again after a successful enter.
+   */
+  async refreshPlayerEnteredTournaments(
+    playerAddress: string,
+    options?: CallPlatformBackendOptions
+  ): Promise<Tournament[]> {
+    const id = this.normalizePlayerAddress(playerAddress);
+    const existing = this._enteredLoad.get(id);
+    if (existing) return existing;
+    const load = this.fetchPlayerEnteredFromStation(playerAddress, options).finally(() => {
+      this._enteredLoad.delete(id);
+    });
+    this._enteredLoad.set(id, load);
+    return load;
+  }
+
+  /** Stored list for this wallet. Empty when the wallet has not been loaded yet. */
+  async readStoredPlayerEnteredTournaments(playerAddress: string): Promise<Tournament[] | null> {
+    const saved = await readPlayerEnteredTournaments(playerAddress);
+    if (!saved) return null;
+    return saved.tournaments.map((row) => this.withEnteredClockStatus(row as Tournament));
+  }
+
+  private withEnteredClockStatus(tournament: Tournament): Tournament {
+    const now = Date.now();
+    const status: Tournament['status'] =
+      now < tournament.startTime ? 'upcoming' : now <= tournament.endTime ? 'active' : 'ended';
+    return status === tournament.status ? tournament : { ...tournament, status };
+  }
+
+  private async fetchPlayerEnteredFromStation(
+    playerAddress: string,
+    options?: CallPlatformBackendOptions
+  ): Promise<Tournament[]> {
+    const events: any[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 20; page++) {
+      const res = await platformEventsClient.getPlayerEnteredEvents(
+        playerAddress,
+        { cursor, limit: 200 },
+        options
+      );
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to load entered tournaments');
+      }
+      if (Array.isArray(res.events)) events.push(...res.events);
+      const next = typeof res.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    const tournaments = await this.mapStationEventsToTournaments(events);
+    await writePlayerEnteredTournaments(playerAddress, tournaments);
+    PlatformLogger.info('🏆 [PLAYER ENTERED] Stored entered tournaments from player index', {
+      playerAddress,
+      count: tournaments.length,
+    });
+    return tournaments.map((row) => this.withEnteredClockStatus(row));
+  }
+
+  /**
+   * Tournament ids this player has entered. Reads the stored list, or loads the player index once.
    */
   async getPlayerEnteredTournaments(
     playerAddress: string,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; tournamentIds?: number[]; objectIds?: string[]; error?: string }> {
     try {
-      const appId = getAppIdFromEnv() || this.config.server.appId || '';
-
-      const eventsResult = await this.getEventsWithDedupe('active', options);
-
-      if (!eventsResult.success || !eventsResult.events) {
-        const err = eventsResult.error || 'Failed to get active events from platform';
-        PlatformLogger.warn('getPlayerEnteredTournaments: platform events failed', { playerAddress, error: err });
-        return { success: false, error: err };
-      }
-
-      const tournamentIds: number[] = [];
-      const objectIds: string[] = [];
-      const tournamentEvents = eventsResult.events.filter((e: { type?: number }) => e.type === 0);
-
-      for (const event of tournamentEvents) {
-        try {
-          const entryKey = `entries:${event.objectId}`;
-          const entriesResult = await this.getEventEntriesWithDedupe(entryKey, event.objectId, options);
-          if (entriesResult.success && Array.isArray(entriesResult.entries)) {
-            const playerLower = playerAddress.toLowerCase();
-            const hasEntry = (entriesResult.entries as Array<Record<string, unknown>>).some((entry) => {
-              const addr = this.addressFromStationEventEntry(
-                entry as {
-                  participantAddress?: string;
-                  participant?: string;
-                  address?: string;
-                  playerAddress?: string;
-                  entryData?: Record<string, unknown>;
-                }
-              );
-              return addr.length > 0 && addr === playerLower;
-            });
-            if (hasEntry) {
-              tournamentIds.push(event.eventId);
-              objectIds.push(event.objectId);
-            }
-          }
-        } catch (entryError) {
-          PlatformLogger.warn('Error checking player entry for event', {
-            eventId: event.eventId,
-            playerAddress,
-            error: entryError instanceof Error ? entryError.message : 'Unknown error',
-          });
-        }
-      }
-
-      PlatformLogger.info('🏆 [PLAYER ENTERED] Found tournaments player has entered', {
-        playerAddress,
-        tournamentIds,
-        count: tournamentIds.length,
-      });
-
+      const stored = await this.readStoredPlayerEnteredTournaments(playerAddress);
+      const tournaments = stored ?? (await this.refreshPlayerEnteredTournaments(playerAddress, options));
       return {
         success: true,
-        tournamentIds,
-        objectIds,
+        tournamentIds: tournaments.map((t) => t.tournamentId),
+        objectIds: tournaments.map((t) => t.objectId),
       };
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : 'Unknown error';
@@ -813,7 +1076,7 @@ export class TournamentService {
 
       const tournamentId = tournament.tournament.tournamentId;
       const tournamentName = tournament.tournament.name;
-      const playerLower = playerAddress.trim().toLowerCase();
+      const playerLower = this.normalizePlayerAddress(playerAddress);
 
       const entryKey = `entries:${tournamentObjectId}`;
       const entriesResult = await this.getEventEntriesWithDedupe(entryKey, tournamentObjectId);
@@ -914,8 +1177,8 @@ export class TournamentService {
         PlatformLogger.warn('Failed to get upcoming/active events from platform service', { error: err });
         throw new PlatformError(PlatformErrorCode.PLATFORM_ERROR, err);
       }
-      const upcomingTournaments = this.mapStationEventsToTournaments(upcomingRes.events ?? [], 'upcoming');
-      const activeTournaments = this.mapStationEventsToTournaments(activeRes.events ?? [], 'active');
+      const upcomingTournaments = await this.mapStationEventsToTournaments(upcomingRes.events ?? [], 'upcoming');
+      const activeTournaments = await this.mapStationEventsToTournaments(activeRes.events ?? [], 'active');
       const tournaments = [...upcomingTournaments, ...activeTournaments];
 
       // Update cache
@@ -924,7 +1187,7 @@ export class TournamentService {
 
       PlatformLogger.info('🏆 [TOURNAMENT GET ACTIVE] Retrieved active tournaments via platform service', {
         count: tournaments.length,
-        appId,
+        ...(appId ? { appId } : {}),
       });
 
       return tournaments;
@@ -941,25 +1204,29 @@ export class TournamentService {
    * Map Station API events (type 0 = tournament) to Tournament[].
    * Used by getActiveTournaments, getUpcomingTournaments, and getActiveTournamentsOnly.
    */
-  private mapStationEventsToTournaments(events: any[], assumedStatus?: 'upcoming' | 'active' | 'ended'): Tournament[] {
+  private async mapStationEventsToTournaments(events: any[], assumedStatus?: 'upcoming' | 'active' | 'ended'): Promise<Tournament[]> {
     const tournamentEvents = (events || []).filter((e: any) => Number((e as any)?.type) === 0); // EVENT_TYPE_TOURNAMENT = 0
-    return tournamentEvents.map((event: any) => {
+    return Promise.all(tournamentEvents.map(async (event: any) => {
       const metadata = event.metadata || {};
-      const categoryU8 = metadata.category ?? 2;
-      const category = this.u8ToCategory(categoryU8);
-      const entryFeeTickets = metadata.entryFeeTickets ?? 1;
+      const category = this.categoryFromMetadata(metadata);
+      const entryFeeTickets = metadata.entryFeeTickets ?? metadata.config?.entryFeeTickets ?? 1;
       const startingAnteUSDCents = metadata.startingAnteUSDCents ?? 0;
       const rewardToken = metadata.rewardToken || 'MEWS';
-      const rewardConfig = metadata.rewardConfig || null;
+      const rewardConfig = metadata.rewardConfig || metadata.config?.rewardConfig || null;
       const hasCustomRewards = !!(rewardConfig && Object.keys(rewardConfig.itemRewards || {}).length > 0);
-      // IMPORTANT: Station has explicit tables (upcoming_events, active_events, past_events_*).
-      // Prefer the table-driven classification (caller passes assumedStatus) over time-based self-filtering.
+      // Status is Clock-true from the Station open list (upcoming: now<start; active: start<=now<=end+grace).
+      // Prefer the classification the caller passes (assumedStatus) over time-based self-filtering.
       const status: 'upcoming' | 'active' | 'ended' =
         assumedStatus ??
         (event?.statusLabel === 'upcoming' ? 'upcoming' : event?.statusLabel === 'active' ? 'active' : 'ended');
       const poolVaultId = event.poolVault?.vaultId ?? (metadata.vaultId && typeof metadata.vaultId === 'string' ? metadata.vaultId : undefined);
       const poolVaultBalanceRaw = event.poolVault?.balanceRaw != null ? String(event.poolVault.balanceRaw) : (metadata.poolVaultBalanceRaw != null ? String(metadata.poolVaultBalanceRaw) : undefined);
       const poolVaultCoinTypeId = event.poolVault?.coinTypeId ?? (metadata.poolVaultCoinTypeId && typeof metadata.poolVaultCoinTypeId === 'string' ? metadata.poolVaultCoinTypeId : undefined);
+      const ticketValueUSDCents = metadata.ticketValueUSDCents != null ? Number(metadata.ticketValueUSDCents) : undefined;
+      const prizePoolUSDCents = await this.prizePoolUsdCents({
+        startingAnteUSDCents,
+        multiDomainVaultId: typeof event.multiDomainVaultId === 'string' ? event.multiDomainVaultId : undefined,
+      });
       const distributionStatus = event.rewardsDistributed === true ? DISTRIBUTION_COMPLETED : DISTRIBUTION_PENDING;
       return {
         tournamentId: event.eventId,
@@ -968,7 +1235,8 @@ export class TournamentService {
         startTime: event.startTime,
         endTime: event.endTime,
         entryFeeTickets,
-        prizePoolUSDCents: startingAnteUSDCents,
+        ticketValueUSDCents,
+        prizePoolUSDCents,
         participants: event.participantCount,
         status,
         createdAt: event.createdAt,
@@ -979,7 +1247,7 @@ export class TournamentService {
         startingAnteUSDCents,
         rewardToken,
         createdBy: event.createdBy,
-        creationFeePaid: event.createdBy && event.createdBy !== this.adminWallet.getAddress() ? PLAYER_CREATION_FEE_USD_CENTS : 0,
+        creationFeePaid: this.creationFeePaidFor(event.createdBy),
         creatorRewardUSDCents: 0,
         creatorRewardPaid: false,
         hasCustomRewards,
@@ -987,31 +1255,31 @@ export class TournamentService {
         poolVaultBalanceRaw,
         poolVaultCoinTypeId,
       };
-    });
+    }));
   }
 
   /**
-   * Get upcoming tournaments only (Station upcoming_events table).
+   * Get upcoming tournaments only (Station open list, now < start).
    */
   async getUpcomingTournaments(_forceRefresh = false): Promise<Tournament[]> {
     const res = await this.getEventsWithDedupe('upcoming');
     if (!res.success) {
       throw new PlatformError(PlatformErrorCode.PLATFORM_ERROR, res.error ?? 'Failed to get upcoming events');
     }
-    const tournaments = this.mapStationEventsToTournaments(res.events ?? [], 'upcoming');
+    const tournaments = await this.mapStationEventsToTournaments(res.events ?? [], 'upcoming');
     PlatformLogger.info('🏆 [TOURNAMENT GET UPCOMING] Retrieved upcoming tournaments via platform', { count: tournaments.length });
     return tournaments;
   }
 
   /**
-   * Get active tournaments only (Station active_events table).
+   * Get active tournaments only (Station open list, start <= now <= end + grace).
    */
   async getActiveTournamentsOnly(_forceRefresh = false): Promise<Tournament[]> {
     const res = await this.getEventsWithDedupe('active');
     if (!res.success) {
       throw new PlatformError(PlatformErrorCode.PLATFORM_ERROR, res.error ?? 'Failed to get active events');
     }
-    const tournaments = this.mapStationEventsToTournaments(res.events ?? [], 'active');
+    const tournaments = await this.mapStationEventsToTournaments(res.events ?? [], 'active');
     PlatformLogger.info('🏆 [TOURNAMENT GET ACTIVE ONLY] Retrieved active tournaments via platform', { count: tournaments.length });
     return tournaments;
   }
@@ -1062,158 +1330,102 @@ export class TournamentService {
 
   /**
    * Get past tournaments (ended tournaments).
-   * Uses platform past_events only; Tide move-to-past keeps the platform in sync.
+   * Reads the pending + done lists the app enabled at Station root create.
    */
   async getPastTournaments(limit: number = 50): Promise<Tournament[]> {
+    const appId = getAppIdFromEnv() || this.config.server.appId || '';
+    const byId = new Map<string, Tournament>();
+
     try {
-      const appId = getAppIdFromEnv() || this.config.server.appId || '';
-
-      const mapToTournaments = (events: any[]): Tournament[] => {
-        const tournamentEvents = (events || []).filter((e: any) => Number((e as any)?.type) === 0);
-        return tournamentEvents.map((event: any) => {
-          const metadata = event.metadata || {};
-          const categoryU8 = metadata.category ?? 2;
-          const category = this.u8ToCategory(categoryU8);
-          const entryFeeTickets = metadata.entryFeeTickets ?? 1;
-          const startingAnteUSDCents = metadata.startingAnteUSDCents ?? 0;
-          const rewardToken = metadata.rewardToken || 'MEWS';
-          const rewardConfig = metadata.rewardConfig || null;
-          const hasCustomRewards = !!(rewardConfig && Object.keys(rewardConfig.itemRewards || {}).length > 0);
-          const poolVaultId = event.poolVault?.vaultId ?? (metadata.vaultId && typeof metadata.vaultId === 'string' ? metadata.vaultId : undefined);
-          const poolVaultBalanceRaw = event.poolVault?.balanceRaw != null ? String(event.poolVault.balanceRaw) : (metadata.poolVaultBalanceRaw != null ? String(metadata.poolVaultBalanceRaw) : undefined);
-          const poolVaultCoinTypeId = event.poolVault?.coinTypeId ?? (metadata.poolVaultCoinTypeId && typeof metadata.poolVaultCoinTypeId === 'string' ? metadata.poolVaultCoinTypeId : undefined);
-          const distributionStatus = event.rewardsDistributed === true ? DISTRIBUTION_COMPLETED : DISTRIBUTION_PENDING;
-          return {
-            tournamentId: event.eventId,
-            name: event.name,
-            category,
-            startTime: event.startTime,
-            endTime: event.endTime,
-            entryFeeTickets,
-            prizePoolUSDCents: startingAnteUSDCents,
-            participants: event.participantCount,
-            status: 'ended' as const,
-            createdAt: event.createdAt,
-            objectId: event.objectId,
-            distributionStatus,
-            rewardsDistributed: event.rewardsDistributed === true,
-            rewardConfig,
-            startingAnteUSDCents,
-            rewardToken,
-            createdBy: event.createdBy,
-            creationFeePaid: event.createdBy && event.createdBy !== this.adminWallet.getAddress() ? PLAYER_CREATION_FEE_USD_CENTS : 0,
-            creatorRewardUSDCents: 0,
-            creatorRewardPaid: false,
-            hasCustomRewards,
-            poolVaultId,
-            poolVaultBalanceRaw,
-            poolVaultCoinTypeId,
-          };
-        });
-      };
-
       const pastResult = await platformEventsClient.getPastEvents(limit);
-      const pastList: Tournament[] = pastResult.success && Array.isArray(pastResult.events)
-        ? mapToTournaments(pastResult.events)
-        : [];
-
-      pastList.sort((a, b) => b.endTime - a.endTime);
-      const capped = pastList.slice(0, limit);
-      PlatformLogger.info('🏆 [TOURNAMENT GET PAST] Retrieved past tournaments via platform', {
-        count: capped.length,
+      if (pastResult.success && Array.isArray(pastResult.events)) {
+        for (const tournament of await this.mapStationEventsToTournaments(pastResult.events, 'ended')) {
+          if (tournament.objectId) byId.set(tournament.objectId, { ...tournament, status: 'ended' });
+        }
+      } else if (!pastResult.success) {
+        PlatformLogger.warn('Station past table unavailable', { error: pastResult.error, appId });
+      }
+    } catch (error) {
+      PlatformLogger.error('Error reading Station past table', {
+        error: error instanceof Error ? error.message : 'Unknown error',
         appId,
       });
-      return capped;
+    }
+
+    // Ended events stay on the open list until the lifecycle cycle advances them to pending.
+    // Include those so a missing or failing past table does not hide them.
+    try {
+      const live = await this.getActiveTournaments(false);
+      const now = Date.now();
+      for (const tournament of live) {
+        const end = Number(tournament.endTime);
+        if (!tournament.objectId || !Number.isFinite(end) || end <= 0 || now <= end) continue;
+        if (!byId.has(tournament.objectId)) {
+          byId.set(tournament.objectId, { ...tournament, status: 'ended' });
+        }
+      }
     } catch (error) {
-      PlatformLogger.error('Error getting past tournaments', {
+      if (byId.size === 0) throw error;
+      PlatformLogger.warn('Live tournament list unavailable while building past tournaments', {
         error: error instanceof Error ? error.message : 'Unknown error',
       });
-      throw error;
     }
+
+    const pastList = Array.from(byId.values()).sort((a, b) => Number(b.endTime) - Number(a.endTime));
+    const capped = pastList.slice(0, limit);
+    PlatformLogger.info('🏆 [TOURNAMENT GET PAST] Retrieved past tournaments via platform', {
+      count: capped.length,
+      fromPastTable: byId.size,
+      appId,
+    });
+    return capped;
   }
 
   /**
-   * Move tournament (Station event) to past via platform Channel.
-   * Uses station-move-event-to-past; no game-built tx.
+   * Raw reward-token amount to deposit for this entry, plus the vault coin type and admin cap.
+   * Entry must include these on the same transaction as the ticket spend.
    */
-  async moveTournamentToPast(tournamentId: number): Promise<{
-    success: boolean;
-    error?: string;
-  }> {
-    try {
-      const corridorAdminCapId = getCorridorAdminCapabilityObjectIdFromEnv();
-      if (!corridorAdminCapId?.startsWith('0x')) {
-        return {
-          success: false,
-          error: 'Corridor admin capability not configured (required for station-move-event-to-past)',
-        };
-      }
-
-      const activeTournaments = await this.getActiveTournaments(true);
-      const pastTournaments = await this.getPastTournaments(1000);
-      const allTournaments = [...activeTournaments, ...pastTournaments];
-
-      const tournament = allTournaments.find((t: any) => t.tournamentId === tournamentId);
-      if (!tournament || !tournament.objectId) {
-        return {
-          success: false,
-          error: `Tournament ${tournamentId} not found`,
-        };
-      }
-
-      const buildRes = await buildBatchViaChannel(
-        {
-          operations: [
-            {
-              operationId: 'station-move-event-to-past',
-              params: {
-                eventId: tournament.objectId,
-                corridorAdminCapId,
-              },
-            },
-          ],
-        },
-        { corridorAdminCapabilityObjectId: corridorAdminCapId }
-      );
-
-      if (!buildRes.success || !buildRes.transactions?.length) {
-        const err = buildRes.errors?.[0] ?? buildRes.error ?? 'Channel station-move-event-to-past failed';
-        PlatformLogger.error('🏆 [TOURNAMENT SERVICE] Failed to build move-to-past tx', { tournamentId, error: err });
-        return { success: false, error: err };
-      }
-
-      const adminWallet = getAdminWalletService();
-      const txBase64 = buildRes.transactions[0];
-      const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(txBase64, 'base64'));
-      const execRes = await platformTxClient.executeSigned(
-        { transactionBytesBase64: txBase64, signature: signed.signature },
-        { corridorAdminCapabilityObjectId: corridorAdminCapId }
-      );
-
-      if (!execRes.success) {
-        PlatformLogger.error('🏆 [TOURNAMENT SERVICE] Failed to move tournament to past', {
-          tournamentId,
-          error: execRes.error,
-        });
-        return { success: false, error: execRes.error ?? 'Execute failed' };
-      }
-
-      this.clearActiveTournamentsCache();
-      PlatformLogger.info('🏆 [TOURNAMENT SERVICE] Tournament moved to past via Channel', {
-        tournamentId,
-        digest: execRes.digest,
-      });
-      return { success: true };
-    } catch (error) {
-      PlatformLogger.error('🏆 [TOURNAMENT SERVICE] Error moving tournament to past', {
-        tournamentId,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      });
+  async entryPoolDepositParams(
+    tournament: Tournament,
+    tickets: Array<{ valuePaidUsdCents: number }>,
+    entryFeeTickets: number
+  ): Promise<
+    | { success: true; poolDepositAmountRaw: string; poolDepositCoinTypeId: string; corridorAdminCapId: string }
+    | { success: false; error: string }
+  > {
+    if (!tournament.poolVaultId?.startsWith('0x')) {
+      return { success: false, error: 'Tournament has no pool vault. Entry was not submitted.' };
+    }
+    if (!tournament.poolVaultCoinTypeId?.includes('::')) {
+      return { success: false, error: 'Tournament vault has no reward coin type. Entry was not submitted.' };
+    }
+    if (!tournament.rewardToken) {
+      return { success: false, error: 'Tournament has no reward token. Entry was not submitted.' };
+    }
+    const corridorAdminCapId = getCorridorAdminCapabilityObjectIdFromEnv();
+    if (!corridorAdminCapId?.startsWith('0x')) {
+      return { success: false, error: 'Corridor admin capability is not configured. Entry was not submitted.' };
+    }
+    const fromTickets = tickets.reduce((sum, ticket) => sum + (Number(ticket.valuePaidUsdCents) || 0), 0);
+    const feeCount = Math.max(1, Math.floor(entryFeeTickets));
+    const fallbackCents = (tournament.ticketValueUSDCents ?? 100) * feeCount;
+    const totalCents = fromTickets > 0 ? fromTickets : fallbackCents;
+    if (!(totalCents > 0)) {
+      return { success: false, error: 'Ticket value is zero, so the prize pool cannot be funded. Entry was not submitted.' };
+    }
+    const conversion = await priceConverter.convertUSDToToken(totalCents / 100, tournament.rewardToken);
+    if (!conversion.success || !conversion.tokenAmount || !(BigInt(conversion.tokenAmount) > 0n)) {
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
+        error: conversion.error || 'Could not convert the ticket value into the reward token. Entry was not submitted.',
       };
     }
+    return {
+      success: true,
+      poolDepositAmountRaw: conversion.tokenAmount,
+      poolDepositCoinTypeId: tournament.poolVaultCoinTypeId,
+      corridorAdminCapId,
+    };
   }
 
   /**
@@ -1224,31 +1436,50 @@ export class TournamentService {
   async enterTournamentForPlayer(
     playerAddress: string,
     tournamentObjectId: string,
-    ticketId: number,
+    _ticketId?: number,
     appId?: string,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; transactionDigest?: string; error?: string }> {
     try {
+      const tournamentResult = await this.getTournament(tournamentObjectId);
+      const entryFeeTickets = Math.max(1, Math.floor(tournamentResult.tournament?.entryFeeTickets || 1));
+      const { availableTickets, readPlayerTickets } = await import('@/lib/services/platform/reservoir/ticket-units');
+      const ticketRead = await readPlayerTickets(playerAddress, options);
+      if (!ticketRead.success) {
+        return { success: false, error: ticketRead.error || 'Failed to read tickets' };
+      }
+      const ticketsToSpend = availableTickets(ticketRead.tickets).slice(0, entryFeeTickets);
+      if (ticketsToSpend.length < entryFeeTickets) {
+        return {
+          success: false,
+          error: `Need ${entryFeeTickets} ticket${entryFeeTickets === 1 ? '' : 's'}. This wallet has ${availableTickets(ticketRead.tickets).length}.`,
+        };
+      }
       PlatformLogger.info('🏆 [TOURNAMENT ENTRY] Starting tournament entry via platform backend API', {
         playerAddress,
         tournamentObjectId,
-        ticketId,
+        entryFeeTickets,
+        unitIds: ticketsToSpend.map((t) => t.unitId),
         appId: appId || this.config.server.appId,
       });
 
-      // Ticket value comes from Reservoir (by ticket ID). Fetch before enter — the ticket is consumed on enter.
-      let ticketValueCents = 100;
-      const ticketUnitsRes = await platformGamePassClient.getAvailableTicketUnits(playerAddress, options);
-      if (ticketUnitsRes.success && Array.isArray(ticketUnitsRes.tickets)) {
-        const ticket = ticketUnitsRes.tickets.find((u) => u.ticketId === ticketId);
-        if (ticket != null && typeof ticket.valuePaidUsdCents === 'number' && ticket.valuePaidUsdCents >= 0) {
-          ticketValueCents = ticket.valuePaidUsdCents;
-        }
+      if (!tournamentResult.success || !tournamentResult.tournament) {
+        return { success: false, error: tournamentResult.error || 'Tournament not found' };
+      }
+      const poolDeposit = await this.entryPoolDepositParams(tournamentResult.tournament, ticketsToSpend, entryFeeTickets);
+      if (!poolDeposit.success) {
+        return { success: false, error: poolDeposit.error };
       }
 
-      // Enter tournament via platform backend API (SaaS pattern)
       const result = await platformTournamentClient.enterTournament(
-        { tournamentObjectId, playerAddress, ticketId },
+        {
+          tournamentObjectId,
+          playerAddress,
+          unitIds: ticketsToSpend.map((t) => t.unitId),
+          poolDepositAmountRaw: poolDeposit.poolDepositAmountRaw,
+          poolDepositCoinTypeId: poolDeposit.poolDepositCoinTypeId,
+          corridorAdminCapId: poolDeposit.corridorAdminCapId,
+        },
         options
       );
 
@@ -1256,7 +1487,7 @@ export class TournamentService {
         PlatformLogger.error('🏆 [TOURNAMENT ENTRY] Failed to enter tournament', {
           playerAddress,
           tournamentObjectId,
-          ticketId,
+          entryFeeTickets,
           error: result.error,
         });
         return {
@@ -1265,78 +1496,10 @@ export class TournamentService {
         };
       }
 
-      // Add ticket value (from Reservoir) to the vault and record on-chain per participant.
-      const tournamentResult = await this.getTournament(tournamentObjectId);
-      if (tournamentResult.success && tournamentResult.tournament?.poolVaultId && tournamentResult.tournament.poolVaultCoinTypeId && tournamentResult.tournament.rewardToken) {
-        const t = tournamentResult.tournament;
-        // Use tournament default if we didn't find the ticket (e.g. race or missing metadata).
-        const cents = ticketValueCents !== 100 ? ticketValueCents : (t.ticketValueUSDCents ?? 100);
-        const totalCents = cents * t.entryFeeTickets;
-        const usdDollars = totalCents / 100;
-        const conversion = await priceConverter.convertUSDToToken(usdDollars, t.rewardToken ?? 'SUI');
-        const corridorAdminCapId = (options as CallPlatformBackendOptions)?.corridorAdminCapabilityObjectId ?? getCorridorAdminCapabilityObjectIdFromEnv();
-        if (conversion.success && conversion.tokenAmount && BigInt(conversion.tokenAmount) > 0n && corridorAdminCapId?.startsWith('0x')) {
-          try {
-            const { buildBatchViaChannel, platformTxClient } = await import('@/lib/services/platform/client/platform-client');
-            const addToPoolBuild = await buildBatchViaChannel(
-              {
-                operations: [
-                  {
-                    operationId: 'events-add-to-pool',
-                    params: {
-                      eventId: tournamentObjectId,
-                      amountRaw: conversion.tokenAmount,
-                      coinTypeId: t.poolVaultCoinTypeId,
-                      senderAddress: this.adminWallet.getAddress(),
-                      participantAddress: playerAddress,
-                      corridorAdminCapId,
-                    },
-                  },
-                ],
-              },
-              options
-            );
-            if (addToPoolBuild.success && addToPoolBuild.transactions?.[0]) {
-              const txBase64 = addToPoolBuild.transactions[0];
-              const txBytes = Buffer.from(txBase64, 'base64');
-              const signed = await this.adminWallet.getKeypair().signTransaction(txBytes);
-              const execRes = await platformTxClient.executeSigned(
-                { transactionBytesBase64: txBase64, signature: signed.signature },
-                options
-              );
-              if (execRes.success) {
-                PlatformLogger.info('🏆 [TOURNAMENT ENTRY] Ticket value added to pool', {
-                  tournamentObjectId,
-                  amountRaw: conversion.tokenAmount,
-                  digest: execRes.digest,
-                });
-              } else {
-                PlatformLogger.warn('🏆 [TOURNAMENT ENTRY] Add to pool failed (entry still succeeded)', {
-                  tournamentObjectId,
-                  error: execRes.error,
-                });
-              }
-            } else {
-              PlatformLogger.warn('🏆 [TOURNAMENT ENTRY] Add to pool build failed (entry still succeeded)', {
-                tournamentObjectId,
-                error: addToPoolBuild.errors?.[0] ?? addToPoolBuild.error,
-              });
-            }
-          } catch (poolErr) {
-            PlatformLogger.warn('🏆 [TOURNAMENT ENTRY] Add to pool error (entry still succeeded)', {
-              tournamentObjectId,
-              error: poolErr instanceof Error ? poolErr.message : String(poolErr),
-            });
-          }
-        } else if (!corridorAdminCapId?.startsWith('0x')) {
-          PlatformLogger.warn('🏆 [TOURNAMENT ENTRY] Skipping add-to-pool: corridor admin cap not configured');
-        }
-      }
-
       PlatformLogger.info('🏆 [TOURNAMENT ENTRY] Tournament entry successful', {
         playerAddress,
         tournamentObjectId,
-        ticketId,
+        entryFeeTickets,
         transactionDigest: result.digest,
       });
 
@@ -1348,7 +1511,6 @@ export class TournamentService {
       PlatformLogger.error('🏆 [TOURNAMENT ENTRY] Exception during tournament entry', {
         playerAddress,
         tournamentObjectId,
-        ticketId,
         error: error instanceof Error ? error.message : 'Unknown error',
         stack: error instanceof Error ? error.stack : undefined,
       });
@@ -1365,8 +1527,9 @@ export class TournamentService {
    */
   async getTournamentLeaderboard(
     tournamentObjectId: string,
-    limit: number = 100
-  ): Promise<{ success: boolean; leaderboard?: LeaderboardEntry[]; error?: string }> {
+    limit: number = 100,
+    viewerAddress?: string
+  ): Promise<{ success: boolean; leaderboard?: LeaderboardEntry[]; viewer?: LeaderboardEntry | null; error?: string }> {
     try {
       PlatformLogger.info('🏆 [LEADERBOARD SERVICE] Starting leaderboard fetch via platform service', {
         tournamentObjectId,
@@ -1422,28 +1585,15 @@ export class TournamentService {
               continue;
             }
 
-            // Extract category value based on tournament category
-            let categoryValue = 0;
-            const categoryMap: Record<string, keyof typeof submissionData> = {
-              'totalCoins': 'coins',
-              'longestStreak': 'longestCoinStreak',
-              'highestScore': 'score',
-              'longestDistance': 'distance',
-              'mostBosses': 'bossesDefeated',
-              'mostEnemies': 'enemiesDefeated',
-            };
-
-            const valueKey = categoryMap[tournamentCategory];
-            if (valueKey && submissionData[valueKey] !== undefined) {
-              categoryValue = Number(submissionData[valueKey]) || 0;
-            } else if (submissionData.value !== undefined) {
-              // Regatta submit-score always includes `value` (category value). Some clients omit the
-              // denormalized fields (score/distance/coins/...) and only send `value`.
-              categoryValue = Number(submissionData.value) || 0;
-            }
+            const categoryValue = this.categoryValueFromSubmission(
+              submissionData as Record<string, unknown>,
+              tournamentCategory
+            );
 
             const playerName = typeof submissionData.playerName === 'string' ? submissionData.playerName : '';
-            const existing = submissionMap.get(submission.participant.toLowerCase());
+            const participantKey = this.normalizePlayerAddress(submission.participant);
+            if (!participantKey) continue;
+            const existing = submissionMap.get(participantKey);
 
             // Debug: log the first few submissions so we can confirm on-chain payload shape.
             if (submissionMap.size < 3) {
@@ -1451,7 +1601,6 @@ export class TournamentService {
                 tournamentObjectId,
                 participant: submission.participant,
                 tournamentCategory,
-                valueKey,
                 categoryValue,
                 raw: {
                   value: (submissionData as any).value,
@@ -1468,9 +1617,19 @@ export class TournamentService {
 
             // Keep the best submission (highest value for this category)
             if (!existing || categoryValue > existing.value) {
-              submissionMap.set(submission.participant.toLowerCase(), {
+              submissionMap.set(participantKey, {
                 value: categoryValue,
                 playerName,
+                submission: submissionData,
+                submittedAt: submission.submittedAt ?? 0,
+              });
+            } else if (
+              categoryValue === existing.value &&
+              this.tieBreakSubmissions(tournamentCategory, existing.submission || {}, submissionData) > 0
+            ) {
+              submissionMap.set(participantKey, {
+                value: categoryValue,
+                playerName: playerName || existing.playerName,
                 submission: submissionData,
                 submittedAt: submission.submittedAt ?? 0,
               });
@@ -1498,15 +1657,19 @@ export class TournamentService {
             if (b.value !== a.value) return b.value - a.value;
             return this.tieBreakSubmissions(tournamentCategory, a.submission || {}, b.submission || {});
           });
-        const leaderboardEntries: LeaderboardEntry[] = withSubmission
+        const rankedEntries: LeaderboardEntry[] = withSubmission
           .map((entry, index) => ({
             rank: index + 1,
             playerAddress: entry.playerAddress,
             playerName: entry.playerName,
             value: entry.value,
             displayValue: entry.displayValue,
-          }))
-          .slice(0, limit);
+          }));
+        const viewerKey = viewerAddress ? this.normalizePlayerAddress(viewerAddress) : '';
+        const viewer = viewerKey
+          ? rankedEntries.find((entry) => this.normalizePlayerAddress(entry.playerAddress) === viewerKey) ?? null
+          : null;
+        const leaderboardEntries = rankedEntries.slice(0, limit);
 
         PlatformLogger.info('🏆 [LEADERBOARD SERVICE] Leaderboard built from event submissions', {
           tournamentObjectId,
@@ -1517,6 +1680,7 @@ export class TournamentService {
         return {
           success: true,
           leaderboard: leaderboardEntries,
+          viewer,
         };
       }
 
@@ -1661,9 +1825,12 @@ export class TournamentService {
   ): Promise<{
     success: boolean;
     digest?: string;
+    tournamentObjectId?: string;
     appCreationFeeUsdCents?: number;
     error?: string;
   }> {
+    const durationError = tournamentDurationError(config.startTime, config.endTime);
+    if (durationError) return { success: false, error: durationError };
     const appCapId = getCorridorCapabilityObjectIdFromEnv();
     if (!appCapId?.startsWith('0x')) {
       return { success: false, error: 'Application CorridorCap not configured (CORRIDOR_CAPABILITY_OBJECT_ID_*).' };
@@ -1674,14 +1841,17 @@ export class TournamentService {
       // token is always MEWS in game-created flow.
       const anteToken: PaymentToken = 'MEWS';
       const anteUSD = config.startingAnteUSDCents / 100;
-      const tokenConversion = await priceConverter.convertUSDToToken(anteUSD, anteToken);
-      if (!tokenConversion.success || !tokenConversion.tokenAmount) {
-        return {
-          success: false,
-          error: tokenConversion.error || 'Failed to convert ante USD to token amount',
-        };
+      let startingAnteAmountRaw = '0';
+      if (anteUSD > 0) {
+        const tokenConversion = await priceConverter.convertUSDToToken(anteUSD, anteToken);
+        if (!tokenConversion.success || !tokenConversion.tokenAmount) {
+          return {
+            success: false,
+            error: tokenConversion.error || 'Failed to convert ante USD to token amount',
+          };
+        }
+        startingAnteAmountRaw = tokenConversion.tokenAmount;
       }
-      const startingAnteAmountRaw = tokenConversion.tokenAmount;
 
       let rewardConfigForPlatform: {
         rewardDepth: number;
@@ -1726,6 +1896,7 @@ export class TournamentService {
       // and create_glacier_vault_by_cap. Do not send corridorAdminCapabilityObjectId here to avoid TypeMismatch
       // on arg 0 (admin-cap path still fails despite cap type matching package; by_cap works with same signer).
       const createOpParams = {
+        gracePeriodMs: (await getTournamentSettings()).gracePeriodMs,
         senderAddress,
         corridorCapabilityObjectId: appCapId,
         name: config.name.trim(),
@@ -1739,6 +1910,17 @@ export class TournamentService {
         startingAnteAmountRaw,
         rewardToken,
         rewardConfig: rewardConfigForPlatform,
+        rankingConfig: this.rankingConfigForCreate(),
+        rules: await this.payoutRulesForCreate(),
+        submissionWritePolicy: 'replace',
+        tieBreaks: this.tieBreaksForCategory(config.category),
+        config: {
+          category: categoryNumber,
+          categoryLabel: config.category,
+          entryFeeTickets: config.entryFeeTickets,
+          ticketValueUSDCents: 100,
+          submissionWritePolicy: 'replace',
+        },
         createdBy: paymentConfig.playerAddress,
         competitionType: 'all-vs-all',
         participationMode: 'individual',
@@ -1808,6 +1990,50 @@ export class TournamentService {
           appCreationFeeUsdCents,
         };
       }
+      const playerEventId = createdStationEventObjectId(execRes.objectChanges);
+      if (!playerEventId) {
+        return {
+          success: false,
+          error: `Tournament transaction succeeded (${execRes.digest ?? 'no digest'}) but the event object id was not in the result.`,
+          digest: execRes.digest,
+          appCreationFeeUsdCents,
+        };
+      }
+      const playerGraceMs = (await getTournamentSettings()).gracePeriodMs;
+      const pool = await attachEventPoolVault({
+        eventObjectId: playerEventId,
+        senderAddress,
+        keypair: this.adminWallet.getKeypair(),
+        endTime: config.endTime,
+        gracePeriodMs: playerGraceMs,
+        label: `tournament-${config.name.trim().slice(0, 32)}`,
+        startingAnteAmountRaw,
+        vaultCoinTypeId: this.config.token?.mewsTokenTypeId?.trim(),
+      });
+      if (!pool.success) {
+        return {
+          success: false,
+          tournamentObjectId: playerEventId,
+          error: pool.error ?? 'Tournament was created but the prize vault could not be bound.',
+          digest: execRes.digest,
+          appCreationFeeUsdCents,
+        };
+      }
+      const custody = await attachUniqueCustodyVault({
+        eventObjectId: playerEventId,
+        label: config.name.trim().slice(0, 64) || 'tournament-custody',
+        senderAddress,
+        keypair: this.adminWallet.getKeypair(),
+      });
+      if (!custody.success) {
+        return {
+          success: false,
+          tournamentObjectId: playerEventId,
+          error: custody.error ?? 'Tournament was created but the unique-item vault could not be bound.',
+          digest: execRes.digest,
+          appCreationFeeUsdCents,
+        };
+      }
       PlatformLogger.info('🏆 [TOURNAMENT CREATE] Tournament created via channel', {
         digest: execRes.digest,
         createdBy: paymentConfig.playerAddress,
@@ -1816,6 +2042,7 @@ export class TournamentService {
       return {
         success: true,
         digest: execRes.digest,
+        tournamentObjectId: playerEventId,
         appCreationFeeUsdCents,
       };
     } catch (error) {
@@ -1838,6 +2065,11 @@ export class TournamentService {
     playerAddress: string
   ): Promise<{ success: boolean; rank?: number | null; value?: number; totalParticipants?: number; error?: string }> {
     try {
+      const { readTournamentRank, rememberTournamentBoard } = await import('@/lib/cache/tournament-board-store');
+      const storedRank = readTournamentRank(tournamentObjectId, playerAddress);
+      if (storedRank) {
+        return { success: true, ...storedRank };
+      }
       // First, verify player is a participant
       const participationCheck = await this.isPlayerParticipant(tournamentObjectId, playerAddress);
       
@@ -1873,8 +2105,12 @@ export class TournamentService {
       }
 
       const leaderboard = leaderboardResult.leaderboard;
+      rememberTournamentBoard(
+        tournamentObjectId,
+        leaderboard.map((entry) => ({ playerAddress: entry.playerAddress, value: entry.value }))
+      );
       const playerEntry = leaderboard.find(
-        entry => entry.playerAddress.toLowerCase() === playerAddress.toLowerCase()
+        entry => this.normalizePlayerAddress(entry.playerAddress) === this.normalizePlayerAddress(playerAddress)
       );
 
       // Total participants from platform event (game gets data only from platform)

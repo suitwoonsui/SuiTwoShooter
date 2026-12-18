@@ -26,8 +26,8 @@
   border: min(0.3vw, 0.4vh) solid #FFD700;
   border-radius: min(2vh, 2.5vw);
   padding: min(2.5vh, 3vw);
-  width: 90vw;
-  height: min(90vh, 90vw);
+  width: min(92vw, 56em);
+  height: auto;
   max-height: min(90vh, 90vw);
   overflow-y: auto;
   box-shadow: 0 0 min(5vh, 6vw) rgba(255, 215, 0, 0.5);
@@ -60,6 +60,7 @@
   color: #ffffff;
   font-size: min(4vw, 4.5vh);
   font-weight: 600;
+  min-width: 0;
 }
 
 .tournament-creation-close {
@@ -81,7 +82,6 @@
 .tournament-creation-close:hover {
   background: rgba(255, 215, 0, 0.15);
   border-color: #FFD700;
-  transform: translateY(min(-0.3vh, -0.4vw));
 }
 
 /* Progress Bar */
@@ -165,10 +165,25 @@
   color: #FFD700;
 }
 
+.progress-step.is-clickable {
+  cursor: pointer;
+}
+
+.progress-step.is-clickable:hover .progress-step-number {
+  background: rgba(255, 215, 0, 0.28);
+}
+
 /* Step Content */
 .tournament-creation-step-content {
   min-height: min(40vh, 50vw);
   margin-bottom: min(2.5vh, 3vw);
+}
+
+.tournament-creation-step > label {
+  color: #ffffff;
+  display: block;
+  margin: 0.8em 0 0.35em;
+  font-weight: 500;
 }
 
 .tournament-creation-step h3 {
@@ -298,8 +313,7 @@ select.tournament-creation-input option:hover,
 .tournament-creation-category-card:hover {
   border-color: #FFD700;
   background: rgba(255, 255, 255, 0.1);
-  transform: translateY(min(-0.3vh, -0.4vw));
-  box-shadow: 0 min(0.4vh, 0.5vw) min(0.8vh, 1vw) rgba(255, 215, 0, 0.2);
+  box-shadow: 0 0 min(0.8vh, 1vw) rgba(255, 215, 0, 0.2);
 }
 
 .tournament-creation-category-card.selected {
@@ -371,7 +385,6 @@ select.tournament-creation-input option:hover,
 .reward-choice-card:hover {
   border-color: #FFD700;
   background: rgba(255, 255, 255, 0.1);
-  transform: translateY(min(-0.3vh, -0.4vw));
 }
 
 .reward-choice-card.selected {
@@ -418,10 +431,52 @@ select.tournament-creation-input option:hover,
   font-size: min(1.4vw, 1.7vh);
 }
 
+.pool-dist-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75em;
+}
+
+.pool-dist-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25em;
+  color: #ccc;
+  font-size: 0.9em;
+}
+
 .pool-dist-input {
-  width: min(8vh, 10vw);
-  display: inline-block;
-  margin-right: min(1vh, 1.2vw);
+  width: 5.5em;
+  display: block;
+  margin-right: 0;
+}
+
+.tournament-creation-hint.is-invalid {
+  color: #ff8a8a;
+}
+
+.tournament-creation-section + .tournament-creation-section {
+  margin-top: 1.5em;
+  padding-top: 1.25em;
+  border-top: 1px solid rgba(255, 215, 0, 0.25);
+}
+
+.tournament-running-total {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75em 1.25em;
+  align-items: baseline;
+  margin-top: 1.25em;
+  padding: 0.85em 1em;
+  border: 1px solid rgba(255, 215, 0, 0.45);
+  border-radius: 0.7em;
+  background: rgba(255, 215, 0, 0.08);
+  color: #f3e6b8;
+}
+
+.tournament-running-total strong {
+  margin-left: auto;
+  color: #ffd700;
 }
 
 .rank-rewards {
@@ -491,7 +546,6 @@ select.tournament-creation-input option:hover,
 .add-item-btn:hover {
   background: rgba(255, 215, 0, 0.25);
   border-color: #FFD700;
-  transform: translateY(min(-0.15vh, -0.2vw));
 }
 
 .reward-cost-display {
@@ -602,8 +656,7 @@ select.tournament-creation-input option:hover,
 
 .tournament-creation-btn.primary:hover {
   background: rgba(255, 215, 0, 0.25);
-  transform: translateY(-2px);
-  box-shadow: 0 min(0.4vh, 0.5vw) min(0.8vh, 1vw) rgba(255, 215, 0, 0.3);
+  box-shadow: 0 0 min(0.8vh, 1vw) rgba(255, 215, 0, 0.3);
 }
 
 .tournament-creation-btn.secondary {
@@ -756,7 +809,6 @@ select.tournament-creation-input option:hover,
 .item-selector-close:hover {
   background: rgba(255, 215, 0, 0.15);
   border-color: #FFD700;
-  transform: translateY(min(-0.3vh, -0.4vw));
 }
 
 .item-selector-body {

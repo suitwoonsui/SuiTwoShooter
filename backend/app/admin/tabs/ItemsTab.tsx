@@ -90,7 +90,11 @@ function CategoryAddItemCard({
 }
 
 export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddress, styles }: ItemsTabProps) {
-  const [activeSection, setActiveSection] = useState<'inventory' | 'catalog' | 'stockroom' | 'merge-recipes'>('inventory');
+  const [activeSection, setActiveSection] = useState<'inventory' | 'catalog' | 'credits-tickets' | 'stockroom' | 'merge-recipes'>('inventory');
+  const [initCreditsLoading, setInitCreditsLoading] = useState(false);
+  const [initCreditsResult, setInitCreditsResult] = useState<{ success: boolean; message?: string; error?: string } | null>(null);
+  const [initTicketsLoading, setInitTicketsLoading] = useState(false);
+  const [initTicketsResult, setInitTicketsResult] = useState<{ success: boolean; message?: string; error?: string } | null>(null);
   const [manageOperation, setManageOperation] = useState<'add' | 'remove'>('add');
   
   // Add items state
@@ -152,9 +156,7 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
   // Check if wallet has inventory
   const checkWalletExists = async (address: string): Promise<boolean> => {
     try {
-      // Include contract selection in the API call
-      const contractParam = contractSelection;
-      const response = await fetch(getApiUrl(`api/inventory/${address}?contract=${contractParam}&debug=1`));
+      const response = await fetch(getApiUrl(`api/inventory/${address}?debug=1`));
       const data = await response.json();
       return response.ok && data.success;
     } catch {
@@ -170,9 +172,7 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
     }));
     
     try {
-      // Include contract selection in the API call
-      const contractParam = contractSelection;
-      const response = await fetch(getApiUrl(`api/inventory/${address}?contract=${contractParam}&debug=1`));
+      const response = await fetch(getApiUrl(`api/inventory/${address}?debug=1`));
       const data = await response.json();
 
       if (response.ok && data.success) {
@@ -204,9 +204,6 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
     }
   };
 
-  // Contract selection (new or old)
-  const [contractSelection, setContractSelection] = useState<'new' | 'old'>('new');
-
   // Wallet discovery hook
   const walletDiscovery = useWalletDiscovery({
     isAdminWalletConnected,
@@ -214,7 +211,6 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
     adminAddress,
     discoveryType: 'inventory',
     checkWalletExists,
-    contract: contractSelection,
     onWalletsDiscovered: (wallets) => {
       // Initialize all discovered wallets in state if not present
       setWalletInventories(prev => {
@@ -251,16 +247,6 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
   
   // Filter wallets based on search term (use hook's filteredWallets)
   const effectiveFilteredWallets = walletDiscovery.filteredWallets;
-
-  // Refresh all inventories when contract selection changes
-  useEffect(() => {
-    if (effectiveDiscoveredWallets.length > 0) {
-      // Refresh inventory for all discovered wallets when contract selection changes
-      effectiveDiscoveredWallets.forEach(address => {
-        refreshWalletInventory(address);
-      });
-    }
-  }, [contractSelection]); // Only depend on contractSelection
 
   // Helper functions
   const addItem = (itemList: Item[], setItemList: (items: Item[]) => void) => {
@@ -310,9 +296,7 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
     
     for (const address of effectiveDiscoveredWallets) {
       try {
-        // Include contract selection in the API call
-        const contractParam = contractSelection;
-        const response = await fetch(getApiUrl(`api/inventory/${address}?contract=${contractParam}`));
+      const response = await fetch(getApiUrl(`api/inventory/${address}`));
         const data = await response.json();
         
         if (response.ok && data.success) {
@@ -460,9 +444,7 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
     setRemovePlayerAddress(targetAddress);
 
     try {
-      // Include contract selection in the API call
-      const contractParam = contractSelection;
-      const response = await fetch(getApiUrl(`api/inventory/${targetAddress}?contract=${contractParam}`));
+      const response = await fetch(getApiUrl(`api/inventory/${targetAddress}`));
       const data = await response.json();
 
       if (response.ok && data.success) {
@@ -802,11 +784,12 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
   };
 
   // Load catalog
-  const loadCatalog = async () => {
+  const loadCatalog = async (opts?: { refresh?: boolean }) => {
     setCatalogLoading(true);
     setCatalogError(null);
     try {
-      const response = await fetch(getApiUrl('api/store/admin/catalog'));
+      const qs = opts?.refresh ? '?refresh=1' : '';
+      const response = await fetch(getApiUrl('api/store/admin/catalog') + qs);
       const data = await response.json();
       if (response.ok && data.success) {
         setCatalog(data.catalog || {});
@@ -1041,6 +1024,58 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
     }
   };
 
+  const handleInitializeCredits = async () => {
+    if (!isAdminWalletConnected || !connectedAddress) return;
+    setInitCreditsLoading(true);
+    setInitCreditsResult(null);
+    try {
+      const response = await fetch(getApiUrl('api/game-config/admin/initialize/credits'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adminWalletAddress: connectedAddress,
+          includePricing: false,
+        }),
+      });
+      const data = await response.json();
+      if (data.success) {
+        setInitCreditsResult({ success: true, message: data.message });
+      } else {
+        setInitCreditsResult({ success: false, error: data.error || 'Initialize failed' });
+      }
+    } catch (err: unknown) {
+      setInitCreditsResult({ success: false, error: err instanceof Error ? err.message : 'Initialize failed' });
+    } finally {
+      setInitCreditsLoading(false);
+    }
+  };
+
+  const handleInitializeTickets = async () => {
+    if (!isAdminWalletConnected || !connectedAddress) return;
+    setInitTicketsLoading(true);
+    setInitTicketsResult(null);
+    try {
+      const response = await fetch(getApiUrl('api/game-config/admin/initialize/ticket-bundles'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adminWalletAddress: connectedAddress,
+          includePricing: false,
+        }),
+      });
+      const data = await response.json();
+      if (data.success) {
+        setInitTicketsResult({ success: true, message: data.message });
+      } else {
+        setInitTicketsResult({ success: false, error: data.error || 'Initialize failed' });
+      }
+    } catch (err: unknown) {
+      setInitTicketsResult({ success: false, error: err instanceof Error ? err.message : 'Initialize failed' });
+    } finally {
+      setInitTicketsLoading(false);
+    }
+  };
+
   // Delete level
   const deleteLevel = async (itemId: string, level: number) => {
     if (!confirm(`Are you sure you want to remove Level ${level} from "${getCatalogItem(itemId)?.name || itemId}"?`)) {
@@ -1109,6 +1144,23 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
           }}
         >
           🛍️ Catalog Management
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('credits-tickets')}
+          style={{
+            padding: '0.75rem 1.5rem',
+            backgroundColor: activeSection === 'credits-tickets' ? styles.buttonPrimary : styles.bgSecondary,
+            color: activeSection === 'credits-tickets' ? 'white' : styles.text,
+            border: 'none',
+            borderBottom: activeSection === 'credits-tickets' ? `3px solid ${styles.buttonPrimary}` : '3px solid transparent',
+            borderRadius: '4px 4px 0 0',
+            cursor: 'pointer',
+            fontWeight: 'bold',
+            fontSize: '1rem',
+          }}
+        >
+          💳 Credits & Tickets
         </button>
         <button
           type="button"
@@ -1181,7 +1233,7 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
                 </button>
                 <button
                   type="button"
-                  onClick={loadCatalog}
+                  onClick={() => loadCatalog({ refresh: true })}
                   disabled={catalogLoading}
                   style={{
                     padding: '0.5rem 1rem',
@@ -2128,9 +2180,6 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
           discoveredWalletsCount={effectiveDiscoveredWallets.length}
           discoveryError={walletDiscovery.discoveryError}
           emptyListHint="Enter a wallet address above and click Search to manage that wallet's inventory (add or remove items)."
-          contractSelection={contractSelection}
-          setContractSelection={setContractSelection}
-          contractSelectionEnvVar="OLD_PREMIUM_STORE_OBJECT_ID_TESTNET"
           badgeContent={pendingChanges.length > 0 ? (
             <span className="admin-badge admin-badge-primary">
               {pendingChanges.length} change{pendingChanges.length !== 1 ? 's' : ''} pending
@@ -3085,6 +3134,90 @@ export function ItemsTab({ isAdminWalletConnected, connectedAddress, adminAddres
       )}
         </div>
         </>
+      )}
+
+      {/* Credits & Tickets — catalog definitions plus default Stockroom listings. Prices stay on the Stockroom tabs. */}
+      {activeSection === 'credits-tickets' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+          <div className="admin-section">
+            <div className="admin-section-header">
+              <h2 className="admin-section-title">💳 Credits & Tickets</h2>
+            </div>
+            <p style={{ color: styles.textSecondary, marginBottom: '1rem', fontSize: '0.9rem' }}>
+              Credits are one fungible catalog item. Tickets are unique catalog units. Initialize writes the catalog definition and the default Stockroom listings and packs. Change prices on the Stockroom Credits and Tickets tabs.
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '1rem' }}>
+              <div style={{ padding: '1rem', background: styles.bgSecondary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
+                <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>Credits</div>
+                <p style={{ color: styles.textSecondary, fontSize: '0.9rem', marginTop: 0 }}>
+                  Catalog item <code>credits</code>, a base listing, and the default credit packs.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleInitializeCredits}
+                  disabled={initCreditsLoading || !isAdminWalletConnected}
+                  style={{
+                    padding: '0.5rem 1rem',
+                    backgroundColor: initCreditsLoading || !isAdminWalletConnected ? styles.buttonDisabled : '#2E7D32',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: '4px',
+                    cursor: initCreditsLoading || !isAdminWalletConnected ? 'not-allowed' : 'pointer',
+                    fontWeight: 'bold',
+                  }}
+                >
+                  {initCreditsLoading ? 'Initializing...' : 'Initialize (defaults)'}
+                </button>
+                {initCreditsResult && (
+                  <div style={{
+                    marginTop: '0.75rem',
+                    padding: '0.5rem 0.75rem',
+                    background: initCreditsResult.success ? styles.bgSuccess : styles.bgError,
+                    color: initCreditsResult.success ? styles.textSuccess : styles.textError,
+                    borderRadius: '4px',
+                    fontSize: '0.9rem',
+                  }}>
+                    {initCreditsResult.success ? `✅ ${initCreditsResult.message}` : `❌ ${initCreditsResult.error}`}
+                  </div>
+                )}
+              </div>
+              <div style={{ padding: '1rem', background: styles.bgSecondary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
+                <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>Tickets</div>
+                <p style={{ color: styles.textSecondary, fontSize: '0.9rem', marginTop: 0 }}>
+                  Catalog item <code>tickets</code>, a base listing, and the default ticket packs.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleInitializeTickets}
+                  disabled={initTicketsLoading || !isAdminWalletConnected}
+                  style={{
+                    padding: '0.5rem 1rem',
+                    backgroundColor: initTicketsLoading || !isAdminWalletConnected ? styles.buttonDisabled : '#2E7D32',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: '4px',
+                    cursor: initTicketsLoading || !isAdminWalletConnected ? 'not-allowed' : 'pointer',
+                    fontWeight: 'bold',
+                  }}
+                >
+                  {initTicketsLoading ? 'Initializing...' : 'Initialize (defaults)'}
+                </button>
+                {initTicketsResult && (
+                  <div style={{
+                    marginTop: '0.75rem',
+                    padding: '0.5rem 0.75rem',
+                    background: initTicketsResult.success ? styles.bgSuccess : styles.bgError,
+                    color: initTicketsResult.success ? styles.textSuccess : styles.textError,
+                    borderRadius: '4px',
+                    fontSize: '0.9rem',
+                  }}>
+                    {initTicketsResult.success ? `✅ ${initTicketsResult.message}` : `❌ ${initTicketsResult.error}`}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Stockroom Section */}

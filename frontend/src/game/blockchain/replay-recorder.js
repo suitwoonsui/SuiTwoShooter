@@ -35,6 +35,10 @@ function recordBossKill(tier) {
   events.push({ type: 'boss_kill', tier: t });
 }
 
+function recordStreakBreak() {
+  events.push({ type: 'streak_break' });
+}
+
 function getReplay() {
   return { version: REPLAY_VERSION, events: events.slice() };
 }
@@ -46,6 +50,7 @@ const ReplayRecorder = {
   recordEnemyKill,
   recordBossHit,
   recordBossKill,
+  recordStreakBreak,
   getReplay,
   REPLAY_VERSION,
 };

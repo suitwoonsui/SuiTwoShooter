@@ -1,5 +1,6 @@
 // ==========================================
-// Admin API: Retry platform distribution for a tournament (Phase 4)
+// Admin API: Clear platform distribution failure for a tournament
+// Resets retryCount to 0 and sets state to SCHEDULED so the lifecycle cycle retries it.
 // ==========================================
 
 import { NextRequest } from 'next/server';
@@ -7,7 +8,10 @@ import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { getTournamentService } from '@/lib/services/tournament/core/tournament-service';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { platformEventsClient } from '@/lib/services/platform/client/platform-client';
+import {
+  platformEventsClient,
+  buildPlatformCallOptions,
+} from '@/lib/services/platform/client/platform-client';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -26,8 +30,9 @@ export const POST = withApiHandler(
     );
     const adminWalletService = getAdminWalletService();
     const expectedAdmin = adminWalletService.getAddress().toLowerCase();
-    const providedAdmin = body?.adminWalletAddress?.toLowerCase();
-    if (!providedAdmin || providedAdmin !== expectedAdmin) {
+    const providedAdmin = (body?.adminWalletAddress ?? '').toLowerCase();
+    // Prefer connected wallet match; if omitted, allow server admin clear from admin UI.
+    if (providedAdmin && providedAdmin !== expectedAdmin) {
       throw new Error('Unauthorized. adminWalletAddress must match the game admin.');
     }
 
@@ -46,16 +51,31 @@ export const POST = withApiHandler(
       throw new Error('Tournament has no event object ID');
     }
 
-    const retryResult = await platformEventsClient.retryDistribution(objectId);
+    const retryResult = await platformEventsClient.retryDistribution(objectId, buildPlatformCallOptions());
     if (!retryResult.success) {
-      throw new Error(retryResult.error ?? 'Retry failed');
+      throw new Error(retryResult.error ?? 'Clear failed');
     }
+
+    const distribution = (retryResult.distribution ?? null) as {
+      state?: string;
+      retryCount?: number;
+      lastError?: string;
+      updatedAt?: number;
+    } | null;
 
     return {
       success: true,
       tournamentId,
-      message: 'Distribution queued for retry.',
-      distribution: retryResult.distribution,
+      eventObjectId: objectId,
+      message: 'Distribution failure cleared; retry count reset to 0 and queued for the next lifecycle cycle.',
+      distribution: distribution
+        ? {
+            state: distribution.state ?? 'SCHEDULED',
+            retryCount: distribution.retryCount ?? 0,
+            lastError: distribution.lastError,
+            updatedAt: distribution.updatedAt,
+          }
+        : { state: 'SCHEDULED', retryCount: 0 },
     };
   }
 );

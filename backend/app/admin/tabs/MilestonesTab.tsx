@@ -70,8 +70,6 @@ export function MilestonesTab({ isAdminWalletConnected, connectedAddress, adminA
 
   // User management state
   const [activeTab, setActiveTab] = useState<'definitions' | 'users'>('definitions');
-  // Contract selection (new or old)
-  const [contractSelection, setContractSelection] = useState<'new' | 'old'>('new');
   const [walletUserData, setWalletUserData] = useState<Record<string, {
     data: {
       stats?: any;
@@ -129,9 +127,7 @@ export function MilestonesTab({ isAdminWalletConnected, connectedAddress, adminA
 
     try {
       const timestamp = Date.now();
-      // Include contract parameter if viewing old contract
-      const contractParam = contractSelection === 'old' ? '&contract=old' : '';
-      const response = await fetch(getApiUrl(`api/admin/milestones/users/${address}?clearCache=true&_t=${timestamp}${contractParam}`));
+      const response = await fetch(getApiUrl(`api/admin/milestones/users/${address}?clearCache=true&_t=${timestamp}`));
       
       if (!response.ok) {
         const errorData = await response.json();
@@ -183,7 +179,6 @@ export function MilestonesTab({ isAdminWalletConnected, connectedAddress, adminA
     adminAddress,
     discoveryType: 'milestones',
     checkWalletExists,
-    contract: contractSelection,
     onWalletsDiscovered: () => {
       setWalletUserData({});
     },
@@ -1242,9 +1237,6 @@ export function MilestonesTab({ isAdminWalletConnected, connectedAddress, adminA
             searchingWallet={walletDiscovery.searchingWallet}
             discoveringWallets={walletDiscovery.discoveringWallets}
             discoveredWalletsCount={effectiveDiscoveredWallets.length}
-            contractSelection={contractSelection}
-            setContractSelection={setContractSelection}
-            contractSelectionEnvVar="OLD_ACHIEVEMENT_REGISTRY_OBJECT_ID_TESTNET"
           />
 
           <WalletList

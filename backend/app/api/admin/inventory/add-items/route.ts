@@ -8,12 +8,9 @@ import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import {
-  buildBatchViaChannel,
-  platformTxClient,
-  buildPlatformCallOptions,
-  getCorridorAdminCapabilityObjectIdFromEnv,
-} from '@/lib/services/platform/client/platform-client';
+import { buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import { executeAppFungibleChange } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { holdingsUnitKey } from '@/lib/services/store/catalog/item-id';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -38,42 +35,28 @@ export const POST = withApiHandler(async (request: NextRequest) => {
     throw new Error('Unauthorized. adminWalletAddress must match the game admin.');
   }
 
-  const corridorAdminCapId = getCorridorAdminCapabilityObjectIdFromEnv();
-  if (!corridorAdminCapId?.startsWith('0x')) {
-    throw new Error('Add inventory items requires CorridorAdminCap. Set CORRIDOR_ADMIN_CAP_OBJECT_ID (or _TESTNET/_MAINNET) in game backend config/contracts.<network>.json.');
-  }
-
   const platformOptions = buildPlatformCallOptions(request, body, { adminWalletAddress: adminWallet.getAddress() });
-
-  const build = await buildBatchViaChannel(
-    {
-      operations: [{
-        operationId: 'inventory-add-items',
-        params: {
-          playerAddress: body.playerAddress,
-          items: body.items,
-          senderAddress: adminWallet.getAddress(),
-          corridorAdminCapId: corridorAdminCapId,
-        },
-      }],
-    },
-    platformOptions
-  );
-
-  if (!build.success || !build.transactions?.length) {
-    throw new Error(build.errors?.[0] ?? build.error ?? 'Channel build failed');
+  let digest: string | undefined;
+  for (const [index, item] of body.items.entries()) {
+    const itemId = typeof item.itemId === 'string' ? item.itemId.trim() : '';
+    if (!itemId || !Number.isInteger(item.quantity) || item.quantity <= 0) {
+      throw new Error('Each item needs an itemId and a positive quantity.');
+    }
+    const result = await executeAppFungibleChange({
+      playerAddress: body.playerAddress,
+      unitKey: holdingsUnitKey(itemId, item.level),
+      amount: item.quantity,
+      direction: 'fund',
+      actionRef: `admin-add-item:${itemId}:l${item.level}:${Date.now()}:${index}`,
+      options: platformOptions,
+    });
+    if (!result.success) throw new Error(result.error || 'Failed to add items');
+    digest = result.digest;
   }
-
-  const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(build.transactions[0], 'base64'));
-  const execResult = await platformTxClient.executeSigned(
-    { transactionBytesBase64: build.transactions[0], signature: signed.signature },
-    platformOptions
-  );
-  if (!execResult.success) throw new Error(execResult.error || 'Transaction failed');
 
   return {
     success: true,
-    digest: execResult.digest,
+    digest,
     playerAddress: body.playerAddress,
     items: body.items,
   };

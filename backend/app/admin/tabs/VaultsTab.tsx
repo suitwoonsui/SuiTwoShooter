@@ -1,6 +1,6 @@
 // ==========================================
 // Admin Page - Vaults Tab
-// List vaults, select contract (current / old / enter), release vaults ready to be released.
+// List current vaults and release vaults that are ready.
 // ==========================================
 
 'use client';
@@ -8,7 +8,6 @@
 import { useState, useEffect } from 'react';
 import { AdminStyles } from '../types';
 import { getApiUrl } from '../utils/get-api-url';
-import { ContractSelectionVaultUI, VaultContractSelection } from '../components/ContractSelectionVaultUI';
 import { CopyableAddress } from '../components/CopyableAddress';
 
 interface VaultListItem {
@@ -22,8 +21,9 @@ interface VaultListItem {
   depositDeadlineMs?: number;
   eventObjectId?: string;
   eventName?: string;
+  eventStatus?: 'upcoming' | 'active' | 'ended' | 'cancelled';
   balances?: Array<{ coinTypeId: string; balanceRaw: string }>;
-  /** From platform: 'current' | 'legacy'. Used to filter list by contract selection. */
+  /** From platform: 'current' | 'legacy'. Legacy rows are hidden. */
   source?: 'current' | 'legacy';
 }
 
@@ -38,9 +38,6 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
   const [vaults, setVaults] = useState<VaultListItem[]>([]);
   const [loadingVaults, setLoadingVaults] = useState(false);
   const [vaultListError, setVaultListError] = useState<string | null>(null);
-
-  const [contractSelection, setContractSelection] = useState<VaultContractSelection>('current');
-  const [customCapId, setCustomCapId] = useState('');
 
   const [eventLookupId, setEventLookupId] = useState('');
   const [eventLookupResult, setEventLookupResult] = useState<{
@@ -60,6 +57,9 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
     balances: Array<{ coinTypeId: string; balanceRaw: string }>;
     coinTypeId?: string;
     balanceRaw?: string;
+    unlockAtMs?: number;
+    released?: boolean;
+    eventObjectId?: string;
   } | null>(null);
   const [loadingManualVault, setLoadingManualVault] = useState(false);
   const [manualVaultError, setManualVaultError] = useState<string | null>(null);
@@ -163,6 +163,12 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
         balances,
         coinTypeId: data.coinTypeId ?? first?.coinTypeId,
         balanceRaw: data.balanceRaw ?? first?.balanceRaw,
+        unlockAtMs: typeof data.unlockAtMs === 'number' ? data.unlockAtMs : undefined,
+        released: Boolean(data.released),
+        eventObjectId:
+          eventLookupResult?.poolVaultId && eventLookupResult.poolVaultId.toLowerCase() === id.toLowerCase()
+            ? eventLookupResult.eventObjectId
+            : undefined,
       });
     } catch (e) {
       setManualVaultError(e instanceof Error ? e.message : 'Failed to load vault');
@@ -171,11 +177,7 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
     }
   };
 
-  const displayedVaults = (() => {
-    if (contractSelection === 'current') return vaults.filter((v) => (v.source ?? 'current') === 'current');
-    if (contractSelection === 'old') return vaults.filter((v) => v.source === 'legacy');
-    return vaults;
-  })();
+  const displayedVaults = vaults.filter((v) => (v.source ?? 'current') !== 'legacy');
   const selectedVault = selectedVaultId
     ? displayedVaults.find((v) => v.vaultId === selectedVaultId) ?? (manualVaultDetails?.vaultId === selectedVaultId ? manualVaultDetails : null)
     : null;
@@ -352,24 +354,18 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
       setReleaseResult({ success: false, error: releaseBlockedReason ?? 'Close is blocked by policy.' });
       return;
     }
-    if (contractSelection === 'custom' && !customCapId.trim().startsWith('0x')) {
-      setReleaseResult({ success: false, error: 'Enter a valid Corridor Admin Cap object ID when using "Enter a contract".' });
-      return;
-    }
-
     setReleasing(true);
     setReleaseResult(null);
     try {
       const res = await fetch(getApiUrl(`api/admin/vaults/${encodeURIComponent(vaultId)}/release-vault-empty`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contractSelection,
-          customCorridorAdminCapId: contractSelection === 'custom' ? customCapId.trim() : undefined,
+          body: JSON.stringify({
           adminWalletAddress: adminAddress,
           buildOnly,
           senderAddress: adminAddress,
           coinTypeId: closeEmptyCoinTypeId.trim() || '0x2::sui::SUI',
+          ...(linkedEventObjectId(vaultId) ? { eventObjectId: linkedEventObjectId(vaultId) } : {}),
         }),
       });
       const data = await res.json();
@@ -395,9 +391,31 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
     if (v.released) return 'Vault already released.';
     const unlockAt = typeof v.unlockAtMs === 'number' ? v.unlockAtMs : undefined;
     if (unlockAt != null && nowMs < unlockAt) return 'Vault is still locked (unlockAtMs not reached).';
-    const status = (v as any).eventStatus as string | undefined;
+    const status = v.eventStatus;
     if (v.eventObjectId && (status === 'upcoming' || status === 'active')) return `Linked event is ${status}.`;
     return null;
+  };
+
+  const linkedEventObjectId = (vaultId: string): string | undefined => {
+    const listed = displayedVaults.find((v) => v.vaultId.toLowerCase() === vaultId.toLowerCase());
+    if (listed?.eventObjectId?.startsWith('0x')) return listed.eventObjectId;
+    if (
+      selectedVault &&
+      'eventObjectId' in selectedVault &&
+      selectedVault.vaultId.toLowerCase() === vaultId.toLowerCase() &&
+      typeof selectedVault.eventObjectId === 'string' &&
+      selectedVault.eventObjectId.startsWith('0x')
+    ) {
+      return selectedVault.eventObjectId;
+    }
+    if (
+      eventLookupResult?.poolVaultId &&
+      eventLookupResult.poolVaultId.toLowerCase() === vaultId.toLowerCase() &&
+      eventLookupResult.eventObjectId.startsWith('0x')
+    ) {
+      return eventLookupResult.eventObjectId;
+    }
+    return undefined;
   };
 
   const handleRelease = async () => {
@@ -418,11 +436,6 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
       setReleaseResult({ success: false, error: releaseRowsValidation.errors[0] ?? 'Invalid release inputs.' });
       return;
     }
-    if (contractSelection === 'custom' && !customCapId.trim().startsWith('0x')) {
-      setReleaseResult({ success: false, error: 'Enter a valid Corridor Admin Cap object ID when using "Enter a contract".' });
-      return;
-    }
-
     setReleasing(true);
     setReleaseResult(null);
     try {
@@ -453,14 +466,13 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contractSelection,
-            customCorridorAdminCapId: contractSelection === 'custom' ? customCapId.trim() : undefined,
             adminWalletAddress: adminAddress,
             buildOnly,
             senderAddress: adminAddress,
             recipients,
             amounts,
             coinTypeId,
+            ...(linkedEventObjectId(vaultId) ? { eventObjectId: linkedEventObjectId(vaultId) } : {}),
           }),
         });
         const data = await res.json();
@@ -496,16 +508,8 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
     <div style={{ padding: '1rem 0' }}>
       <h2 style={{ color: styles.heading, marginTop: 0 }}>Vault release</h2>
       <p style={{ color: styles.textSecondary, marginBottom: '1.5rem' }}>
-        Release vaults that are ready to be released (e.g. not attached to events or on old contracts). Choose which contract (Corridor Admin Cap) to use, then build or execute release.
+        Release vaults that are ready using the current Corridor Admin Cap.
       </p>
-
-      <ContractSelectionVaultUI
-        styles={styles}
-        contractSelection={contractSelection}
-        setContractSelection={setContractSelection}
-        customCapId={customCapId}
-        setCustomCapId={setCustomCapId}
-      />
 
       <div style={{ marginBottom: '1.5rem', padding: '1rem', backgroundColor: styles.bgSecondary, borderRadius: '8px', border: `1px solid ${styles.border}` }}>
         <h3 style={{ color: styles.text, marginTop: 0 }}>Lookup vault by tournament/event</h3>
@@ -581,10 +585,7 @@ export function VaultsTab({ isAdminWalletConnected, connectedAddress, adminAddre
           <p style={{ color: styles.textError }}>{vaultListError}</p>
         ) : (
           <p style={{ color: styles.textSecondary, fontSize: '0.9rem' }}>
-            {contractSelection === 'current' && 'Showing vaults from the current contract only. '}
-            {contractSelection === 'old' && 'Showing vaults from the old contract only. '}
-            {contractSelection === 'custom' && 'Showing all vaults. '}
-            To load a single vault by ID, use &quot;Load vault by ID&quot; below.
+            Showing current vaults. To load a single vault by ID, use &quot;Load vault by ID&quot; below.
           </p>
         )}
         {!loadingVaults && displayedVaults.length > 0 && (

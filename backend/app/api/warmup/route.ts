@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler } from '@/lib/api/api-handler';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
-import { buildPlatformCallOptions, getPlatformBackendUrl } from '@/lib/services/platform/client/platform-client';
+import { buildPlatformCallOptions, getPlatformApiKeyForCall, getPlatformBackendUrl } from '@/lib/services/platform/client/platform-client';
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000000000000000000000000000';
 
@@ -16,6 +16,25 @@ type PlatformWarmupItem = {
   method?: 'GET' | 'POST';
 };
 
+const GAME_WARMUP_CONCURRENCY = 3;
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(concurrency, 1), items.length || 1) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      out[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
 /**
  * Server warmup fan-out endpoint.
  *
@@ -25,7 +44,8 @@ type PlatformWarmupItem = {
  * Query params:
  * - `dummyAddress` (optional): address used for player-scoped warm routes. Defaults to zero address.
  * - `limit` (optional): leaderboard warm limit (default 10).
- * - `platform` (optional): when `1`, also trigger a **batched cache priming** on the Platform backend via POST /api/harbor.
+ * - `platform` (optional): when `1`, also POST /api/harbor. Not required; platform instrumentation
+ *   owns module-route compile. Escape hatch only.
  */
 export const GET = withApiHandler(
   async (request: NextRequest) => {
@@ -40,10 +60,10 @@ export const GET = withApiHandler(
     const startedAt = Date.now();
 
     const warmUrls = [
-      // Single fan-out bootstrap: store + tournaments + milestones + leaderboard + game config.
-      `${origin}/api/menu/bootstrap?source=${encodeURIComponent(source)}`,
+      // Shared slices are filled at process start. Bootstrap joins that fill.
+      // This warmup only compiles routes, so it does not request menu bootstrap.
 
-      // Legacy/config endpoints used by clients and other processes (not covered by menu/bootstrap).
+      // Wallet connect config. Not part of the shared menu copy.
       `${origin}/api/config?source=${encodeURIComponent(source)}`,
 
       // Player-scoped routes (use dummy address to warm compilation + platform proxy paths).
@@ -51,7 +71,7 @@ export const GET = withApiHandler(
       `${origin}/api/menu/player-warm?address=${encodeURIComponent(dummyAddress)}&source=${encodeURIComponent(source)}`,
       `${origin}/api/stats/${encodeURIComponent(dummyAddress)}?source=${encodeURIComponent(source)}`,
       `${origin}/api/badges/${encodeURIComponent(dummyAddress)}?source=${encodeURIComponent(source)}`,
-      `${origin}/api/reservoir/${encodeURIComponent(dummyAddress)}?source=${encodeURIComponent(source)}&contract=new`,
+      `${origin}/api/reservoir/wallet-holdings?playerAddress=${encodeURIComponent(dummyAddress)}&source=${encodeURIComponent(source)}`,
       // Inventory is served via /api/inventory/[address] (platform proxy). Keep old /api/store/inventory out of warmups.
       `${origin}/api/inventory/${encodeURIComponent(dummyAddress)}?source=${encodeURIComponent(source)}`,
       `${origin}/api/tournaments/my-tournaments?playerAddress=${encodeURIComponent(dummyAddress)}&source=${encodeURIComponent(source)}`,
@@ -60,26 +80,20 @@ export const GET = withApiHandler(
       `${origin}/api/tournaments/enter?source=${encodeURIComponent(source)}`,
     ];
 
-    // Best-effort: do not fail warmup if any one route errors.
-    const results = await Promise.allSettled(
-      warmUrls.map(async (u) => {
-        try {
-          const r = await fetch(u, { method: 'GET' });
-          return { ok: r.ok, status: r.status, url: u };
-        } catch (e) {
-          return { ok: false, status: 0, url: u, error: e instanceof Error ? e.message : String(e) };
-        }
-      })
-    );
+    // Best-effort: do not fail warmup if any one route errors. Bound concurrency so live
+    // admin/player requests can interleave instead of waiting behind a 10-wide compile stampede.
+    const settled = await mapWithConcurrency(warmUrls, GAME_WARMUP_CONCURRENCY, async (u) => {
+      try {
+        const r = await fetch(u, { method: 'GET' });
+        // Dummy-address / compile-only probes: 404/405 still warm the route.
+        const ok = r.ok || r.status === 404 || r.status === 405;
+        return { ok, status: r.status, url: u };
+      } catch (e) {
+        return { ok: false, status: 0, url: u, error: e instanceof Error ? e.message : String(e) };
+      }
+    });
 
-    const settled = results.map((r) =>
-      r.status === 'fulfilled'
-        ? r.value
-        : { ok: false, status: 0, url: 'unknown', error: r.reason instanceof Error ? r.reason.message : String(r.reason) }
-    );
-
-    // Optional: also warm the Platform backend using an inline warm manifest (no on-chain/Aquifer dependency).
-    // This keeps Platform generic: the connecting app decides what to warm and sends it in one request.
+    // Optional escape hatch: connecting apps are not required to POST Harbor.
     let platformWarm: { attempted: boolean; ok?: boolean; status?: number; url?: string; error?: string } = { attempted: false };
     if (warmPlatform) {
       const platformBase = getPlatformBackendUrl();
@@ -91,17 +105,18 @@ export const GET = withApiHandler(
           { path: '/api/helm' },
           { path: '/api/gauge' },
           { path: '/api/stockroom/offers' },
-          { path: '/api/provisions/catalog' },
+          { path: '/api/provisions/catalog', query: { scope: 'app' } },
           // Hydroscope read surfaces
-          { path: '/api/hydroscope/leaderboard', query: { limit: Math.min(limit, 200) } },
+          {
+            path: '/api/hydroscope/leaderboard',
+            query: { limit: Math.min(limit, 200), scope: 'app', statKey: 'bestScore' },
+          },
           // Player-scoped warm paths (dummy address primes compile + cache code paths)
-          { path: `/api/hydroscope/${dummyAddress}` },
-          { path: `/api/badges/${dummyAddress}` },
-          { path: `/api/reservoir/${dummyAddress}`, query: { contract: 'new' } },
-          { path: `/api/reservoir/holdings/${dummyAddress}`, query: { contract: 'new' } },
+          { path: `/api/hydroscope/${dummyAddress}`, query: { scope: 'app' } },
+          { path: `/api/insignia/${dummyAddress}` },
+          { path: '/api/reservoir/wallet-holdings', query: { playerAddress: dummyAddress } },
           // Tournament fee/config surfaces (used in entry builders)
           { path: '/api/regatta/event-fee' },
-          { path: '/api/regatta/tournament-fee' },
           { path: '/api/regatta/vault-fee' },
           { path: '/api/regatta/gas-payment-address' },
           { path: '/api/regatta/default-sustain-config' },
@@ -113,15 +128,17 @@ export const GET = withApiHandler(
           const platformOpts = buildPlatformCallOptions(request);
           const corridorCap = (platformOpts as any)?.corridorCapabilityObjectId as string | undefined;
           const adminCap = (platformOpts as any)?.corridorAdminCapabilityObjectId as string | undefined;
+          const apiKey = getPlatformApiKeyForCall({ apiKeyScope: 'app' });
           const r = await fetch(warmUrl.toString(), {
             method: 'POST',
-            // Pass Corridor identity so Platform can resolve per-tenant/per-app request context.
+            // Pass Corridor identity + app-scoped API key so Platform harbor fan-out can auth terminal/store routes.
             // buildPlatformCallOptions falls back to env config when the incoming request has no Corridor headers
             // (e.g. server startup warmup).
             headers: {
               'Content-Type': 'application/json',
               ...(corridorCap ? { 'X-Corridor-Capability-Object-Id': corridorCap } : {}),
               ...(adminCap ? { 'X-Corridor-Admin-Capability-Object-Id': adminCap } : {}),
+              ...(apiKey ? { 'X-API-Key': apiKey } : {}),
             },
             body: JSON.stringify({ source: `game_${source}`, warmups: platformWarmups }),
           });

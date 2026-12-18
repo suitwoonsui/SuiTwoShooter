@@ -34,6 +34,20 @@ if (typeof window !== 'undefined') {
   window.TOURNAMENT_CATEGORIES = TOURNAMENT_CATEGORIES;
 }
 
+function setTournamentCreateFill(fill) {
+  const next = fill === 'gold' ? 'gold' : 'green';
+  try { sessionStorage.setItem('tournamentCreateFill', next); } catch (_) {}
+  const btn = document.getElementById('tournamentCreateBtn');
+  if (btn) {
+    btn.classList.toggle('is-gold', next === 'gold');
+    btn.classList.toggle('is-green', next === 'green');
+  }
+  const goldTab = document.getElementById('tournamentCreateFillGold');
+  const greenTab = document.getElementById('tournamentCreateFillGreen');
+  if (goldTab) goldTab.classList.toggle('is-selected', next === 'gold');
+  if (greenTab) greenTab.classList.toggle('is-selected', next === 'green');
+}
+
 /**
  * Show tournament modal
  */
@@ -92,48 +106,54 @@ async function showTournaments() {
   const tournamentContent = document.createElement('div');
   tournamentContent.className = 'tournament';
   
+  const tournamentHeaderActions = `
+          <div class="tournament-tickets-display" id="tournamentTicketsDisplay">
+            <span class="menu-ticket-icon" aria-hidden="true">${typeof storeIconForId === 'function' ? storeIconForId('tickets') : '🎫'}</span>
+            <span class="tournament-tickets-value" id="tournamentTicketsValue">--</span>
+          </div>
+          ${typeof window.renderWalletConnectionSection === 'function' ? window.renderWalletConnectionSection() : ''}
+  `;
+
   tournamentContent.innerHTML = `
-    <!-- Tournament Header -->
     <div class="tournament-header">
-      <h2>🏆 Tournaments</h2>
-      <!-- Wallet Connection Section -->
-      <div class="tournament-wallet-section" id="tournamentWalletSection">
-        <div class="tournament-wallet-connect" id="tournamentWalletConnect" style="display: none;">
-          <button class="menu-btn primary" onclick="connectWalletForTournaments()">
-            <span class="btn-icon">🔗</span> Connect Wallet
-          </button>
+      ${window.roomHeaderHtml({
+        className: 'tournament-header-row',
+        gold: true,
+        title: 'Tournaments',
+        actionsClass: 'tournament-header-tools',
+        actionsHtml: tournamentHeaderActions
+      })}
+      <div class="tournament-host">
+        <div class="tournament-create-switch" role="group" aria-label="Create button color">
+          <button type="button" id="tournamentCreateFillGold" onclick="setTournamentCreateFill('gold')">Gold</button>
+          <button type="button" id="tournamentCreateFillGreen" onclick="setTournamentCreateFill('green')">Green</button>
         </div>
-        <div class="tournament-wallet-connected" id="tournamentWalletConnected" style="display: none;">
-          <div class="tournament-wallet-info">
-            <span class="tournament-wallet-address" id="tournamentWalletAddress"></span>
-            <button class="menu-btn small" onclick="disconnectWalletForTournaments()" title="Disconnect">
-              <span class="btn-icon">✕</span>
-            </button>
+        <div class="tournament-host-row">
+          <div class="tournament-host-copy">
+            <span class="tournament-host-title">Host a tournament</span>
+            <span class="tournament-host-note">Players enter with tickets.</span>
           </div>
-          <div class="tournament-tickets-display" id="tournamentTicketsDisplay" style="display: none;">
-            <span class="tournament-tickets-label">🎫 Tickets:</span>
-            <span class="tournament-tickets-value" id="tournamentTicketsValue">0</span>
-          </div>
+          <p class="tournament-host-pitch">Bring players in. The more who enter, the more you earn.</p>
+          <button type="button" class="tournament-create-btn" id="tournamentCreateBtn">Create Tournament</button>
         </div>
       </div>
-    </div>
-    
-    <!-- Tournament Tabs -->
-    <div class="tournament-tabs" id="tournamentTabs">
-      <button class="tournament-tab active" onclick="switchTournamentTab('active')" id="tournamentTabActive">Active</button>
-      <button class="tournament-tab" onclick="switchTournamentTab('my')" id="tournamentTabMy">My Tournaments</button>
-      <button class="tournament-tab" onclick="switchTournamentTab('past')" id="tournamentTabPast">Past</button>
+      <div class="tournament-tabs" id="tournamentTabs">
+        <button class="tournament-tab active" onclick="switchTournamentTab('live')" id="tournamentTabLive">Live</button>
+        <button class="tournament-tab" onclick="switchTournamentTab('upcoming')" id="tournamentTabUpcoming">Upcoming</button>
+        <button class="tournament-tab" onclick="switchTournamentTab('entered')" id="tournamentTabEntered">Entered</button>
+        <button class="tournament-tab" onclick="switchTournamentTab('hosting')" id="tournamentTabHosting">Hosting</button>
+        <button class="tournament-tab" onclick="switchTournamentTab('past')" id="tournamentTabPast">Past</button>
+      </div>
+      <div id="tournamentActiveFilter" hidden>
+        <button type="button" class="tournament-filter-btn active" data-status="active">Live</button>
+        <button type="button" class="tournament-filter-btn" data-status="upcoming">Upcoming</button>
+      </div>
     </div>
     
     <div class="tournament-main-split">
       <div class="tournament-main-column">
         <!-- Active Tournaments Tab Content -->
         <div class="tournament-tab-content active" id="tournamentTabContentActive">
-          <div class="tournament-active-filter" id="tournamentActiveFilter">
-            <button type="button" class="tournament-filter-btn active" data-status="all" aria-pressed="true">All</button>
-            <button type="button" class="tournament-filter-btn" data-status="upcoming" aria-pressed="false">Upcoming</button>
-            <button type="button" class="tournament-filter-btn" data-status="active" aria-pressed="false">Active</button>
-          </div>
           <div class="tournament-loading" id="tournamentLoadingActive">
             <p>Loading tournaments...</p>
           </div>
@@ -148,13 +168,23 @@ async function showTournaments() {
         <!-- My Tournaments Tab Content -->
         <div class="tournament-tab-content" id="tournamentTabContentMy" style="display: none;">
           <div class="tournament-loading" id="tournamentLoadingMy">
-            <p>Loading your tournaments...</p>
+            <p>Loading tournaments you entered...</p>
           </div>
           <div class="tournament-list" id="tournamentListMy" style="display: none;">
-            <!-- Tournament cards will be added here -->
           </div>
           <div class="tournament-empty" id="tournamentEmptyMy" style="display: none;">
             <p>You haven't entered any tournaments yet.</p>
+          </div>
+        </div>
+
+        <div class="tournament-tab-content" id="tournamentTabContentHosting" style="display: none;">
+          <div class="tournament-loading" id="tournamentLoadingHosting">
+            <p>Loading tournaments you created...</p>
+          </div>
+          <div class="tournament-list" id="tournamentListHosting" style="display: none;">
+          </div>
+          <div class="tournament-empty" id="tournamentEmptyHosting" style="display: none;">
+            <p>You have not created a tournament yet.</p>
           </div>
         </div>
         
@@ -175,7 +205,7 @@ async function showTournaments() {
         <div class="tournament-details-sticky">
           <h3 class="tournament-details-heading">Details</h3>
           <div id="tournamentDetailsPanel" class="tournament-details-panel-inner">
-            <p class="tournament-details-placeholder">Select a tournament to see details.</p>
+            <p class="tournament-details-placeholder">No tournaments right now.</p>
           </div>
         </div>
       </aside>
@@ -186,33 +216,14 @@ async function showTournaments() {
       <button class="menu-btn" id="tournamentRefreshBtn" onclick="refreshTournaments()">
         <span class="btn-icon">🔄</span> Refresh
       </button>
-      <button class="menu-btn primary" id="tournamentCreateBtn" onclick="handleCreateTournamentClick()" style="background: #4CAF50;">
-        <span class="btn-icon">➕</span> Create Tournament
-      </button>
-      <button class="menu-btn primary" onclick="hideTournaments()">
-        <span class="btn-icon">←</span> Back to Menu
+      <button class="menu-btn" onclick="hideTournaments()">
+        Main Menu
       </button>
     </div>
   `;
   
   tournamentModal.appendChild(tournamentContent);
   viewportContainer.appendChild(tournamentModal);
-
-  // Filter buttons (All / Upcoming / Active) for the Active tab
-  const filterContainer = document.getElementById('tournamentActiveFilter');
-  if (filterContainer) {
-    filterContainer.addEventListener('click', function(e) {
-      const btn = e.target && e.target.closest('.tournament-filter-btn');
-      if (!btn) return;
-      filterContainer.querySelectorAll('.tournament-filter-btn').forEach(function(b) {
-        b.classList.remove('active');
-        b.setAttribute('aria-pressed', 'false');
-      });
-      btn.classList.add('active');
-      btn.setAttribute('aria-pressed', 'true');
-      loadActiveTournaments();
-    });
-  }
 
   // Attach event listener to Create Tournament button as fallback
   const createBtn = document.getElementById('tournamentCreateBtn');
@@ -223,6 +234,9 @@ async function showTournaments() {
       handleCreateTournamentClick();
     });
   }
+  let savedCreateFill = 'green';
+  try { savedCreateFill = sessionStorage.getItem('tournamentCreateFill') || 'green'; } catch (_) {}
+  setTournamentCreateFill(savedCreateFill);
   
   // Update wallet connection UI
   updateTournamentWalletUI();
@@ -237,7 +251,7 @@ async function showTournaments() {
 
   // Load active tournaments (shared menu-panel loading overlay)
   if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Loading tournaments... Please wait');
+    MenuPanelLoading.show('Opening tournaments.');
   }
   try {
     await loadActiveTournaments();
@@ -277,41 +291,18 @@ if (typeof window !== 'undefined') {
  * Update wallet connection UI in tournament modal
  */
 function updateTournamentWalletUI() {
-  const walletConnectEl = document.getElementById('tournamentWalletConnect');
-  const walletConnectedEl = document.getElementById('tournamentWalletConnected');
-  const walletAddressEl = document.getElementById('tournamentWalletAddress');
   const ticketsDisplayEl = document.getElementById('tournamentTicketsDisplay');
   const ticketsValueEl = document.getElementById('tournamentTicketsValue');
-  
-  if (!walletConnectEl || !walletConnectedEl || !walletAddressEl) {
-    return;
-  }
-  
-  // Get wallet address
   const walletAddress = getWalletAddressForTournaments();
-  
+  if (typeof WalletService !== 'undefined' && WalletService.updateWalletUI) {
+    WalletService.updateWalletUI(walletAddress || null);
+  }
+
   if (walletAddress) {
-    // Wallet connected
-    walletConnectEl.style.display = 'none';
-    walletConnectedEl.style.display = 'block';
-    
-    // Format and display address
-    if (window.walletAPIInstance && typeof window.walletAPIInstance.formatAddress === 'function') {
-      walletAddressEl.textContent = window.walletAPIInstance.formatAddress(walletAddress);
-    } else {
-      // Fallback: show first 6 and last 4 characters
-      walletAddressEl.textContent = `${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`;
-    }
-    
-    // Load and display ticket count
     loadTournamentTicketCount(walletAddress);
   } else {
-    // Wallet not connected
-    walletConnectEl.style.display = 'block';
-    walletConnectedEl.style.display = 'none';
-    if (ticketsDisplayEl) {
-      ticketsDisplayEl.style.display = 'none';
-    }
+    if (ticketsDisplayEl) ticketsDisplayEl.style.display = 'flex';
+    if (ticketsValueEl) ticketsValueEl.textContent = '--';
   }
 }
 
@@ -360,17 +351,13 @@ async function loadTournamentTicketCount(walletAddress) {
     if (ticketCount !== null && ticketCount !== undefined) {
       ticketsValueEl.textContent = ticketCount.toLocaleString();
       ticketsDisplayEl.style.display = 'flex';
-    } else {
-      ticketsDisplayEl.style.display = 'none';
     }
   } catch (error) {
     log.error('TOURNAMENT MODAL', 'Error loading ticket count', error);
-    // Don't hide the display on error - show 0 or keep previous value
-    // This prevents flickering when rate limited
-    if (ticketsValueEl) {
+    if (ticketsValueEl && ticketsValueEl.textContent === '--') {
       ticketsValueEl.textContent = '0';
     }
-    ticketsDisplayEl.style.display = 'none';
+    if (ticketsDisplayEl) ticketsDisplayEl.style.display = 'flex';
   }
 }
 
@@ -413,40 +400,46 @@ function disconnectWalletForTournaments() {
  */
 function switchTournamentTab(tabName) {
   log.debug('TOURNAMENT MODAL', `Switching to tab: ${tabName}`);
-  
-  // Update tab buttons
-  const tabs = ['active', 'my', 'past'];
-  tabs.forEach(tab => {
-    const tabBtn = document.getElementById(`tournamentTab${tab.charAt(0).toUpperCase() + tab.slice(1)}`);
-    const tabContent = document.getElementById(`tournamentTabContent${tab.charAt(0).toUpperCase() + tab.slice(1)}`);
-    
-    if (tabBtn) {
-      if (tab === tabName) {
-        tabBtn.classList.add('active');
-      } else {
-        tabBtn.classList.remove('active');
-      }
-    }
-    
-    if (tabContent) {
-      if (tab === tabName) {
-        tabContent.style.display = 'block';
-        tabContent.classList.add('active');
-      } else {
-        tabContent.style.display = 'none';
-        tabContent.classList.remove('active');
-      }
-    }
+  const requested = String(tabName || 'live').toLowerCase();
+  const tab = requested === 'active' ? 'live' : (requested === 'my' ? 'entered' : requested);
+  const contentName = (tab === 'live' || tab === 'upcoming')
+    ? 'active'
+    : (tab === 'entered' ? 'my' : tab);
+  const contentId = {
+    active: 'tournamentTabContentActive',
+    my: 'tournamentTabContentMy',
+    hosting: 'tournamentTabContentHosting',
+    past: 'tournamentTabContentPast',
+  };
+
+  ['live', 'upcoming', 'entered', 'hosting', 'past'].forEach((name) => {
+    const tabBtn = document.getElementById(`tournamentTab${name.charAt(0).toUpperCase()}${name.slice(1)}`);
+    if (tabBtn) tabBtn.classList.toggle('active', name === tab);
   });
-  
+
+  Object.keys(contentId).forEach((name) => {
+    const tabContent = document.getElementById(contentId[name]);
+    if (!tabContent) return;
+    const on = name === contentName;
+    tabContent.style.display = on ? 'block' : 'none';
+    tabContent.classList.toggle('active', on);
+  });
+
+  document.querySelectorAll('#tournamentActiveFilter .tournament-filter-btn').forEach((btn) => {
+    const status = btn.getAttribute('data-status');
+    const on = (tab === 'upcoming' && status === 'upcoming') || (tab !== 'upcoming' && status === 'active');
+    btn.classList.toggle('active', on);
+  });
+
   clearTournamentDetailsPanel();
 
-  // Load data for selected tab
-  if (tabName === 'active') {
+  if (tab === 'live' || tab === 'upcoming') {
     loadActiveTournaments();
-  } else if (tabName === 'my') {
+  } else if (tab === 'entered') {
     loadMyTournaments();
-  } else if (tabName === 'past') {
+  } else if (tab === 'hosting') {
+    loadHostingTournaments();
+  } else if (tab === 'past') {
     loadPastTournaments();
   }
 }
@@ -521,13 +514,29 @@ function getCachedTicketCountForTournamentUI(walletAddress) {
   return null;
 }
 
+function coerceEpochMs(value) {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Play window comes from start and end. Chain table status stays "upcoming" until a later move, which hid Enter. */
+function withTimeDerivedStatus(tournament, now) {
+  if (!tournament || typeof tournament !== 'object') return tournament;
+  const startTime = coerceEpochMs(tournament.startTime);
+  const endTime = coerceEpochMs(tournament.endTime);
+  if (startTime == null || endTime == null) return tournament;
+  const at = typeof now === 'number' ? now : Date.now();
+  const status = at < startTime ? 'upcoming' : at <= endTime ? 'active' : 'ended';
+  if (tournament.status === status && tournament.startTime === startTime && tournament.endTime === endTime) {
+    return tournament;
+  }
+  return Object.assign({}, tournament, { startTime: startTime, endTime: endTime, status: status });
+}
+
 function applyTimeDerivedStatus(tournaments, now) {
-  (tournaments || []).forEach(function (t) {
-    if (t && typeof t.startTime === 'number' && typeof t.endTime === 'number') {
-      if (now < t.startTime) t.status = 'upcoming';
-      else if (now <= t.endTime) t.status = 'active';
-      else t.status = 'ended';
-    }
+  (tournaments || []).forEach(function (t, index) {
+    const next = withTimeDerivedStatus(t, now);
+    if (next && next !== t) tournaments[index] = next;
   });
 }
 
@@ -591,6 +600,7 @@ async function loadActiveTournaments() {
       if (statusParam === 'upcoming') emptyMsgPf = 'No upcoming tournaments.';
       else if (statusParam === 'active') emptyMsgPf = 'No active tournaments right now.';
       emptyEl.innerHTML = '<p>' + emptyMsgPf + '</p>';
+      finishTournamentList(listEl, emptyEl);
       return;
     }
     listEl.innerHTML = '';
@@ -607,7 +617,8 @@ async function loadActiveTournaments() {
       var card = createTournamentCard(tournament, ticketCount);
       listEl.appendChild(card);
     });
-    listEl.style.display = 'grid';
+    listEl.style.display = 'flex';
+    finishTournamentList(listEl, emptyEl);
     updateTournamentWalletUI();
     return;
   }
@@ -643,6 +654,7 @@ async function loadActiveTournaments() {
       if (statusParam === 'upcoming') emptyMsg = 'No upcoming tournaments.';
       else if (statusParam === 'active') emptyMsg = 'No active tournaments right now.';
       emptyEl.innerHTML = '<p>' + emptyMsg + '</p>';
+      finishTournamentList(listEl, emptyEl);
       return;
     }
 
@@ -666,6 +678,7 @@ async function loadActiveTournaments() {
       if (statusParam === 'upcoming') emptyMsg2 = 'No upcoming tournaments.';
       else if (statusParam === 'active') emptyMsg2 = 'No active tournaments right now.';
       emptyEl.innerHTML = '<p>' + emptyMsg2 + '</p>';
+      finishTournamentList(listEl, emptyEl);
       return;
     }
 
@@ -675,7 +688,8 @@ async function loadActiveTournaments() {
       listEl.appendChild(card);
     });
 
-    listEl.style.display = 'grid';
+    listEl.style.display = 'flex';
+    finishTournamentList(listEl, emptyEl);
 
     updateTournamentWalletUI();
   } catch (error) {
@@ -683,6 +697,7 @@ async function loadActiveTournaments() {
     loadingEl.style.display = 'none';
     emptyEl.style.display = 'block';
     emptyEl.innerHTML = '<p>Error loading tournaments: ' + error.message + '</p>';
+    finishTournamentList(listEl, emptyEl);
   }
 }
 
@@ -711,6 +726,7 @@ async function loadMyTournaments() {
     loadingEl.style.display = 'none';
     emptyEl.style.display = 'block';
     emptyEl.innerHTML = '<p>Please connect your wallet to view your tournaments.</p>';
+    finishTournamentList(listEl, emptyEl);
     return;
   }
 
@@ -738,6 +754,7 @@ async function loadMyTournaments() {
       emptyEl.style.display = 'block';
       emptyEl.innerHTML = '<p>You haven\'t entered any tournaments yet.</p>';
       updateTournamentWalletUI();
+      finishTournamentList(listEl, emptyEl);
       return;
     }
     listEl.innerHTML = '';
@@ -745,7 +762,8 @@ async function loadMyTournaments() {
       var card = createTournamentCard(tournament, ticketCount);
       listEl.appendChild(card);
     });
-    listEl.style.display = 'grid';
+    listEl.style.display = 'flex';
+    finishTournamentList(listEl, emptyEl);
     updateTournamentWalletUI();
     return;
   }
@@ -763,7 +781,24 @@ async function loadMyTournaments() {
 
     loadingEl.style.display = 'none';
 
-    if (!result.success || !result.tournaments || result.tournaments.length === 0) {
+    if (!result.success) {
+      if (typeof window !== 'undefined') {
+        window.__prefetchedMyTournaments = {
+          success: false,
+          tournaments: [],
+          address: walletAddress,
+          at: Date.now(),
+          error: result.error || 'Could not load entered tournaments',
+        };
+      }
+      emptyEl.style.display = 'block';
+      emptyEl.innerHTML = '<p>Could not load the tournaments you entered.</p>';
+      updateTournamentWalletUI();
+      finishTournamentList(listEl, emptyEl);
+      return;
+    }
+
+    if (!result.tournaments || result.tournaments.length === 0) {
       if (typeof window !== 'undefined') {
         window.__prefetchedMyTournaments = {
           success: true,
@@ -776,6 +811,7 @@ async function loadMyTournaments() {
       emptyEl.style.display = 'block';
       emptyEl.innerHTML = '<p>You haven\'t entered any tournaments yet.</p>';
       updateTournamentWalletUI();
+      finishTournamentList(listEl, emptyEl);
       return;
     }
 
@@ -795,7 +831,8 @@ async function loadMyTournaments() {
       listEl.appendChild(card);
     });
 
-    listEl.style.display = 'grid';
+    listEl.style.display = 'flex';
+    finishTournamentList(listEl, emptyEl);
 
     updateTournamentWalletUI();
   } catch (error) {
@@ -803,6 +840,78 @@ async function loadMyTournaments() {
     loadingEl.style.display = 'none';
     emptyEl.style.display = 'block';
     emptyEl.innerHTML = `<p>Error loading your tournaments: ${error.message}</p>`;
+    finishTournamentList(listEl, emptyEl);
+  }
+}
+
+/**
+ * Tournaments this wallet created. Live, upcoming, and past, matched on createdBy.
+ */
+async function loadHostingTournaments() {
+  log.debug('TOURNAMENT MODAL', 'Loading hosted tournaments');
+
+  const loadingEl = document.getElementById('tournamentLoadingHosting');
+  const listEl = document.getElementById('tournamentListHosting');
+  const emptyEl = document.getElementById('tournamentEmptyHosting');
+  if (!loadingEl || !listEl || !emptyEl) return;
+
+  loadingEl.style.display = 'block';
+  listEl.style.display = 'none';
+  emptyEl.style.display = 'none';
+
+  const walletAddress = getWalletAddressForTournaments();
+  if (!walletAddress) {
+    loadingEl.style.display = 'none';
+    emptyEl.style.display = 'block';
+    emptyEl.innerHTML = '<p>Connect a wallet to see tournaments you created.</p>';
+    finishTournamentList(listEl, emptyEl);
+    return;
+  }
+
+  const API_BASE_URL = getTournamentApiBaseUrl();
+  try {
+    const [liveResponse, pastResponse] = await Promise.all([
+      fetch(`${API_BASE_URL}/tournaments`),
+      fetch(`${API_BASE_URL}/tournaments/past?limit=100`),
+    ]);
+    if (!liveResponse.ok) {
+      throw new Error('Failed to load tournaments: ' + liveResponse.status);
+    }
+    const liveResult = await liveResponse.json();
+    const pastResult = pastResponse.ok ? await pastResponse.json() : { tournaments: [] };
+    const creator = String(walletAddress).toLowerCase();
+    const byId = new Map();
+    [].concat(liveResult.tournaments || [], pastResult.tournaments || []).forEach(function (tournament) {
+      if (!tournament || !tournament.objectId) return;
+      if (String(tournament.createdBy || '').toLowerCase() !== creator) return;
+      byId.set(tournament.objectId, tournament);
+    });
+    const hosted = Array.from(byId.values());
+    applyTimeDerivedStatus(hosted, Date.now());
+    hosted.sort(function (a, b) { return (b.startTime || 0) - (a.startTime || 0); });
+
+    loadingEl.style.display = 'none';
+    if (!hosted.length) {
+      emptyEl.style.display = 'block';
+      emptyEl.innerHTML = '<p>You have not created a tournament yet.</p>';
+      finishTournamentList(listEl, emptyEl);
+      return;
+    }
+
+    const ticketCount = getCachedTicketCountForTournamentUI(walletAddress);
+    listEl.innerHTML = '';
+    hosted.forEach(function (tournament) {
+      listEl.appendChild(createTournamentCard(tournament, ticketCount));
+    });
+    listEl.style.display = 'flex';
+    finishTournamentList(listEl, emptyEl);
+    updateTournamentWalletUI();
+  } catch (error) {
+    log.error('TOURNAMENT MODAL', 'Error loading hosted tournaments', error);
+    loadingEl.style.display = 'none';
+    emptyEl.style.display = 'block';
+    emptyEl.innerHTML = '<p>Error loading tournaments you created: ' + error.message + '</p>';
+    finishTournamentList(listEl, emptyEl);
   }
 }
 
@@ -838,16 +947,15 @@ async function loadPastTournaments() {
     const activeUrl = `${API_BASE_URL}/tournaments`;
     
     const [pastResponse, activeResponse] = await Promise.all([
-      fetch(pastUrl),
+      fetch(pastUrl).catch(() => null),
       fetch(activeUrl).catch(() => null),
     ]);
-    
-    if (!pastResponse.ok) {
-      throw new Error(`Failed to load past tournaments: ${pastResponse.status}`);
-    }
-    
-    const pastResult = await pastResponse.json();
+
+    const pastResult = pastResponse && pastResponse.ok ? await pastResponse.json() : { tournaments: [] };
     const activeResult = activeResponse && activeResponse.ok ? await activeResponse.json() : null;
+    if ((!pastResponse || !pastResponse.ok) && !activeResult) {
+      throw new Error(`Failed to load past tournaments: ${pastResponse ? pastResponse.status : 'network'}`);
+    }
     
     loadingEl.style.display = 'none';
     
@@ -886,6 +994,8 @@ async function loadPastTournaments() {
     
     if (!endedTournaments.length) {
       emptyEl.style.display = 'block';
+      emptyEl.innerHTML = '<p>No past tournaments.</p>';
+      finishTournamentList(listEl, emptyEl);
       if (walletAddress && window.PlayerInventoryCache?.refreshAfterRewardBackground) {
         window.PlayerInventoryCache.refreshAfterRewardBackground(walletAddress);
       }
@@ -898,7 +1008,8 @@ async function loadPastTournaments() {
       listEl.appendChild(card);
     });
     
-    listEl.style.display = 'grid';
+    listEl.style.display = 'flex';
+    finishTournamentList(listEl, emptyEl);
     
     // Update wallet UI after loading tournaments (in case ticket count changed)
     if (walletAddress) {
@@ -912,6 +1023,7 @@ async function loadPastTournaments() {
     loadingEl.style.display = 'none';
     emptyEl.style.display = 'block';
     emptyEl.innerHTML = `<p>Error loading past tournaments: ${error.message}</p>`;
+    finishTournamentList(listEl, emptyEl);
   }
 }
 
@@ -934,13 +1046,14 @@ function formatDateTime(timestamp) {
  * Format time remaining or time until start
  */
 function formatTimeRemaining(tournament) {
+  tournament = withTimeDerivedStatus(tournament) || tournament;
   const now = Date.now();
   const startTime = tournament.startTime;
   const endTime = tournament.endTime;
   
   if (tournament.status === 'upcoming') {
     const timeUntilStart = startTime - now;
-    if (timeUntilStart < 0) return 'Starting soon...';
+    if (timeUntilStart < 0) return 'Live';
     
     const days = Math.floor(timeUntilStart / (1000 * 60 * 60 * 24));
     const hours = Math.floor((timeUntilStart % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
@@ -1019,49 +1132,55 @@ function getItemDisplayNameForTournamentReward(itemId) {
   return TOURNAMENT_ITEM_NAME_MAP[itemId] || itemId;
 }
 
-function renderTournamentRewardsSectionHTML(tournament) {
-  let rewardConfig = tournament.rewardConfig;
-  const isDefault = !rewardConfig || !rewardConfig.itemRewards || Object.keys(rewardConfig.itemRewards).length === 0;
-  if (isDefault) {
-    rewardConfig = getDefaultRewardConfigForTournamentDisplay();
-  }
-  if (!rewardConfig || !rewardConfig.itemRewards || Object.keys(rewardConfig.itemRewards).length === 0) {
-    return '';
-  }
-  return `
-      <div class="tournament-rewards-section">
-        <div class="tournament-rewards-header">
-          <span class="tournament-rewards-label">🎁 Rewards</span>
-          ${isDefault ? '<span class="tournament-rewards-default-badge">Default</span>' : '<span class="tournament-rewards-custom-badge">Custom</span>'}
-        </div>
-        <div class="tournament-rewards-list">
-          ${Object.entries(rewardConfig.itemRewards)
-            .sort(([rankA], [rankB]) => Number(rankA) - Number(rankB))
-            .map(([rank, items]) => `
-              <div class="tournament-reward-row">
-                <span class="tournament-reward-rank-label">#${rank}</span>
-                <div class="tournament-reward-items">
-                  ${Array.isArray(items) ? items.map((item) => `
-                    <span class="tournament-reward-item" title="${getItemDisplayNameForTournamentReward(item.itemId)} Level ${item.level} x${item.quantity}">
-                      <span class="tournament-reward-item-name">${getItemDisplayNameForTournamentReward(item.itemId)}</span>
-                      ${item.level ? `<span class="tournament-reward-item-level">Lv${item.level}</span>` : ''}
-                      ${item.quantity > 1 ? `<span class="tournament-reward-item-quantity">×${item.quantity}</span>` : ''}
-                    </span>
-                  `).join('') : ''}
-                </div>
-              </div>
-            `).join('')}
-        </div>
-        ${rewardConfig.rewardDepth ? `
-          <div class="tournament-rewards-info">
-            <span class="tournament-rewards-info-text">
-              Top ${rewardConfig.rewardDepth} players receive item rewards
-              ${rewardConfig.poolDepth ? ` • Top ${rewardConfig.poolDepth} players receive token rewards` : ''}
-            </span>
-          </div>
-        ` : ''}
-      </div>
-    `;
+function resolveTournamentRewardDisplay(tournament) {
+  const stored = tournament && tournament.rewardConfig;
+  const hasItems = !!(stored && stored.itemRewards && Object.keys(stored.itemRewards).length > 0);
+  const isDefault = !(tournament && tournament.hasCustomRewards === true);
+  const rewardConfig = hasItems ? stored : getDefaultRewardConfigForTournamentDisplay();
+  return { rewardConfig, isDefault };
+}
+
+function itemsForTournamentRank(rewardConfig, rank) {
+  if (!rewardConfig || !rewardConfig.itemRewards) return [];
+  const depth = Number(rewardConfig.rewardDepth) || 10;
+  if (rank < 1 || rank > depth) return [];
+  const items = rewardConfig.itemRewards[rank] || rewardConfig.itemRewards[String(rank)];
+  return Array.isArray(items) ? items : [];
+}
+
+function tokenUsdCentsForTournamentRank(tournament, rewardConfig, isDefault, rank, rowCount) {
+  if (!rewardConfig) return 0;
+  const poolDepth = Number(rewardConfig.poolDepth) || 0;
+  if (rank < 1 || rank > poolDepth) return 0;
+  const prize = Number(tournament && tournament.prizePoolUSDCents) || 0;
+  if (prize <= 0) return 0;
+  const participants = Number(tournament && tournament.participants);
+  const count = Number.isFinite(participants) && participants > 0 ? participants : rowCount;
+  const poolShare = isDefault ? (count <= 10 ? 0.25 : 0.5) : 0.5;
+  const pool = Math.floor(prize * poolShare);
+  const dist = Array.isArray(rewardConfig.poolDistribution) && rewardConfig.poolDistribution.length
+    ? rewardConfig.poolDistribution
+    : [50, 30, 20];
+  const pct = Number(dist[rank - 1]) || 0;
+  return Math.floor(pool * (pct / 100));
+}
+
+function renderTournamentRankRewardHTML(tournament, rank, rowCount) {
+  const { rewardConfig, isDefault } = resolveTournamentRewardDisplay(tournament);
+  const cents = tokenUsdCentsForTournamentRank(tournament, rewardConfig, isDefault, rank, rowCount);
+  const items = itemsForTournamentRank(rewardConfig, rank);
+  if (cents <= 0 && items.length === 0) return '';
+  const amount = cents > 0
+    ? `<span class="tournament-leaderboard-reward-amount">$${(cents / 100).toFixed(2)}</span>`
+    : '';
+  const itemHtml = items.map((item) => `
+    <span class="tournament-reward-item" title="${getItemDisplayNameForTournamentReward(item.itemId)} Level ${item.level || ''} x${item.quantity}">
+      <span class="tournament-reward-item-name">${getItemDisplayNameForTournamentReward(item.itemId)}</span>
+      ${item.level ? `<span class="tournament-reward-item-level">Lv${item.level}</span>` : ''}
+      ${item.quantity > 1 ? `<span class="tournament-reward-item-quantity">×${item.quantity}</span>` : ''}
+    </span>
+  `).join('');
+  return `<div class="tournament-leaderboard-reward-body">${amount}${itemHtml ? `<div class="tournament-reward-items">${itemHtml}</div>` : ''}</div>`;
 }
 
 function formatScoreForTournamentCategory(value, category) {
@@ -1084,8 +1203,9 @@ function formatScoreForTournamentCategory(value, category) {
  * Markup for the details column (≈1/3) when a tournament card is selected.
  */
 function buildTournamentDetailsPanelHTML(tournament, playerTicketCount = null) {
+  tournament = withTimeDerivedStatus(tournament) || tournament;
   const category = TOURNAMENT_CATEGORIES[tournament.category] || TOURNAMENT_CATEGORIES.highestScore;
-  const prizePoolUSD = (tournament.prizePoolUSDCents / 100).toFixed(2);
+  const prizePoolUSD = (Number(tournament.prizePoolUSDCents || 0) / 100).toFixed(2);
   const timeInfo = formatTimeRemaining(tournament);
   const playerData = tournament.playerData || null;
   // Defense-in-depth: hide enter button if endTime has passed even if status is stale.
@@ -1109,115 +1229,61 @@ function buildTournamentDetailsPanelHTML(tournament, playerTicketCount = null) {
           ? ticketCountForCalc >= Number(tournament.entryFeeTickets || 0)
           : null);
 
+  const endLabel = tournament.status === 'ended' ? 'Ended' : 'Ends';
+  const ticketMark = typeof storeIconForId === 'function' ? storeIconForId('tickets') : '🎫';
+
   return `
     <div class="tournament-details-card">
       <div class="tournament-card-header">
         <div class="tournament-card-title">
           <h3>${category.icon} ${tournament.name}</h3>
-          <span class="tournament-id">#${tournament.tournamentId}</span>
         </div>
         <span class="tournament-status tournament-status-${tournament.status}">${tournament.status.charAt(0).toUpperCase() + tournament.status.slice(1)}</span>
       </div>
-      <div class="tournament-card-body">
-        <div class="tournament-info">
-          <div class="tournament-info-row">
-            <div class="tournament-info-item">
-              <span class="tournament-info-label">Category:</span>
-              <span class="tournament-info-value">${category.icon} ${category.name}</span>
-            </div>
-            <div class="tournament-info-item">
-              <span class="tournament-info-label">Entry Fee:</span>
-              <span class="tournament-info-value">${tournament.entryFeeTickets} ticket${tournament.entryFeeTickets !== 1 ? 's' : ''}</span>
-            </div>
-          </div>
-          <div class="tournament-info-row">
-            <div class="tournament-info-item">
-              <span class="tournament-info-label">Prize Pool:</span>
-              <span class="tournament-info-value prize-pool">$${prizePoolUSD}</span>
-            </div>
-            <div class="tournament-info-item">
-              <span class="tournament-info-label">Participants:</span>
-              <span class="tournament-info-value">${tournament.participants}</span>
-            </div>
-          </div>
-          ${playerData ? `
-            <div class="tournament-player-info">
-              <div class="tournament-player-header">
-                <span class="tournament-player-label">👤 Your Status</span>
-              </div>
-              <div class="tournament-player-row">
-                <div class="tournament-player-item">
-                  <span class="tournament-player-label-small">Tickets:</span>
-                  <span class="tournament-player-value ${playerData.hasEnoughTickets ? 'tournament-player-value-success' : 'tournament-player-value-warning'}">
-                    ${playerTicketCount !== null ? playerTicketCount : '?'} / ${tournament.entryFeeTickets}
-                  </span>
-                </div>
-                ${playerData.hasEntered ? `
-                  <div class="tournament-player-item">
-                    <span class="tournament-player-label-small">Rank:</span>
-                    <span class="tournament-player-value tournament-player-value-rank">
-                      ${playerData.rank ? `#${playerData.rank}` : 'Unranked'} / ${playerData.totalParticipants}
-                    </span>
-                  </div>
-                  <div class="tournament-player-item">
-                    <span class="tournament-player-label-small">Score:</span>
-                    <span class="tournament-player-value tournament-player-value-score">
-                      ${formatScoreForTournamentCategory(playerData.score, tournament.category)}
-                    </span>
-                  </div>
-                ` : `
-                  <div class="tournament-player-item">
-                    <span class="tournament-player-label-small">Status:</span>
-                    <span class="tournament-player-value tournament-player-value-not-entered">Not Entered</span>
-                  </div>
-                `}
-              </div>
-            </div>
-          ` : ''}
-          <div class="tournament-time-info">
-            <div class="tournament-time-item">
-              <span class="tournament-time-label">Starts:</span>
-              <span class="tournament-time-value">${formatDateTime(tournament.startTime)}</span>
-            </div>
-            <div class="tournament-time-item">
-              <span class="tournament-time-label">${tournament.status === 'upcoming' ? 'Ends:' : tournament.status === 'active' ? 'Ends:' : 'Ended:'}</span>
-              <span class="tournament-time-value">${formatDateTime(tournament.endTime)}</span>
-            </div>
-            ${timeInfo ? `
-              <div class="tournament-time-remaining">
-                <span class="tournament-time-remaining-label">${tournament.status === 'upcoming' ? '⏰' : tournament.status === 'active' ? '⏳' : ''}</span>
-                <span class="tournament-time-remaining-value">${timeInfo}</span>
-              </div>
-            ` : ''}
-          </div>
-          ${renderTournamentRewardsSectionHTML(tournament)}
-        </div>
-        <div class="tournament-actions-card">
-          <button type="button" class="menu-btn" onclick="viewTournamentLeaderboard('${tournament.objectId}')">
-            <span class="btn-icon">🏆</span> View Leaderboard
-          </button>
-          ${canEnterTournament ? `
-            ${hasEnoughTicketsDerived === false ? `
-              <button type="button" class="menu-btn primary" onclick="openTicketShop()" title="Purchase tournament tickets">
-                <span class="btn-icon">🛒</span> Purchase Ticket
+      <div class="tournament-actions-card">
+        ${canEnterTournament ? `
+          ${hasEnoughTicketsDerived === false ? `
+            <button type="button" class="menu-btn primary" onclick="openTicketShop()" title="Purchase tournament tickets">
+              Get tickets
+            </button>
+          ` : `
+            <button type="button" class="menu-btn primary"
+                    onclick="prepareTournamentThenOpenStore('${tournament.objectId}')"
+                    title="Opens the tournament loadout. Tap Start game there to play.">
+              <span class="menu-ticket-icon" aria-hidden="true">${ticketMark}</span> ${hasEnteredDerived ? 'Play again' : 'Enter'}
+            </button>
+            <div class="tournament-dev-tools">
+              <button type="button" class="menu-btn secondary tournament-test-btn"
+                      onclick="startTournamentGameTest('${tournament.objectId}')"
+                      title="Start tournament game in test mode (bypasses balance requirement)">
+                <span class="btn-icon">🧪</span> Test
               </button>
-            ` : `
-              <div class="tournament-action-buttons">
-                <button type="button" class="menu-btn primary"
-                        onclick="prepareTournamentThenOpenStore('${tournament.objectId}')"
-                        title="Opens the gold tournament loadout (inventory, items, bundles). Tap Start game there to play; or use main menu Start Game if you returned to the menu first.">
-                  <span class="btn-icon">🎫</span> ${hasEnteredDerived ? 'Play Again' : 'Enter Tournament'}
-                </button>
-                <button type="button" class="menu-btn secondary tournament-test-btn"
-                        onclick="startTournamentGameTest('${tournament.objectId}')"
-                        title="Start tournament game in test mode (bypasses balance requirement)">
-                  <span class="btn-icon">🧪</span> Test
-                </button>
-              </div>
-            `}
-          ` : ''}
-        </div>
+            </div>
+          `}
+        ` : ''}
+        <button type="button" class="menu-btn" onclick="viewTournamentLeaderboard('${tournament.objectId}')">
+          <span class="btn-icon">🏆</span> Leaderboard
+        </button>
       </div>
+      <div class="tournament-detail-facts">
+        <div>
+          <span>Prize</span>
+          <strong class="prize-pool">$${prizePoolUSD}</strong>
+        </div>
+        <div>
+          <span>Tickets</span>
+          <strong class="tournament-fee-value"><span class="menu-ticket-icon" aria-hidden="true">${ticketMark}</span> ${tournament.entryFeeTickets}</strong>
+        </div>
+        <div>
+          <span>${endLabel}</span>
+          <strong>${formatDateTime(tournament.endTime)}</strong>
+        </div>
+        ${timeInfo ? `<div><span></span><strong>${timeInfo}</strong></div>` : ''}
+      </div>
+      <p class="tournament-detail-quiet">${category.icon} ${category.name} · #${tournament.tournamentId}${tournament.participants != null ? ` · ${tournament.participants} players` : ''}</p>
+      ${playerData && playerData.hasEntered ? `
+        <p class="tournament-detail-quiet">Rank ${playerData.rank ? '#' + playerData.rank : 'unranked'}${playerData.totalParticipants ? ' / ' + playerData.totalParticipants : ''} · ${formatScoreForTournamentCategory(playerData.score, tournament.category)}</p>
+      ` : ''}
     </div>
   `;
 }
@@ -1225,7 +1291,7 @@ function buildTournamentDetailsPanelHTML(tournament, playerTicketCount = null) {
 function clearTournamentDetailsPanel() {
   const panel = document.getElementById('tournamentDetailsPanel');
   if (!panel) return;
-  panel.innerHTML = '<p class="tournament-details-placeholder">Select a tournament to see details.</p>';
+  panel.innerHTML = '<p class="tournament-details-placeholder">No tournaments right now.</p>';
   document.querySelectorAll('.tournament-card.tournament-card-details-selected').forEach(function (c) {
     c.classList.remove('tournament-card-details-selected');
   });
@@ -1341,14 +1407,28 @@ async function refreshTournamentEntryStateSWR(tournamentObjectId, playerAddress,
   } catch (_) {}
 }
 
+function finishTournamentList(listEl, emptyEl) {
+  const panel = document.getElementById('tournamentDetailsPanel');
+  const hasCards = !!(listEl && listEl.style.display !== 'none' && listEl.children.length > 0);
+  if (!hasCards) {
+    const msg = emptyEl && emptyEl.textContent ? emptyEl.textContent.trim() : 'No tournaments right now.';
+    if (panel) panel.innerHTML = '<p class="tournament-details-placeholder">' + msg + '</p>';
+    return;
+  }
+  if (listEl.querySelector('.tournament-card-details-selected')) return;
+  const view = listEl.querySelector('.tournament-card-condensed-view');
+  if (view) view.click();
+}
+
 /**
  * Create tournament card element
  */
 function createTournamentCard(tournament, playerTicketCount = null) {
   const category = TOURNAMENT_CATEGORIES[tournament.category] || TOURNAMENT_CATEGORIES.highestScore;
-  const prizePoolUSD = (tournament.prizePoolUSDCents / 100).toFixed(2);
+  const prizePoolUSD = (Number(tournament.prizePoolUSDCents || 0) / 100).toFixed(2);
   const playerData = tournament.playerData || null;
 
+  const ticketMark = typeof storeIconForId === 'function' ? storeIconForId('tickets') : '🎫';
   const card = document.createElement('div');
   card.className = 'tournament-card tournament-card-condensed';
   card.setAttribute('data-tournament-id', tournament.objectId);
@@ -1363,14 +1443,8 @@ function createTournamentCard(tournament, playerTicketCount = null) {
       </div>
       <div class="tournament-card-condensed-info">
         <div class="tournament-card-condensed-prize">$${prizePoolUSD}</div>
-        <div class="tournament-card-condensed-stats">
-          <div class="tournament-card-condensed-participants">${tournament.participants} players</div>
-          ${playerData && playerData.hasEntered ? `
-            <div class="tournament-card-condensed-rank">Rank: #${playerData.rank || '?'}</div>
-          ` : ''}
-        </div>
+        <div class="tournament-card-fee"><span class="menu-ticket-icon" aria-hidden="true">${ticketMark}</span> ${Number(tournament.entryFeeTickets || 0)}</div>
       </div>
-      <div class="tournament-card-expand-hint">Click for details</div>
     </div>
   `;
 
@@ -1402,7 +1476,9 @@ async function viewTournamentLeaderboard(tournamentObjectId) {
     let API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : ((window.GAME_CONFIG && (window.GAME_CONFIG.GAME_BACKEND_URL || window.GAME_CONFIG.API_BASE_URL)) || 'http://localhost:3001/api');
     API_BASE_URL = (API_BASE_URL || '').replace(/\/?$/, '');
     if (API_BASE_URL && !/\/api$/.test(API_BASE_URL)) API_BASE_URL = API_BASE_URL + '/api';
-    const url = `${API_BASE_URL}/tournaments/${tournamentObjectId}/leaderboard?limit=100`;
+    const walletAddress = getWalletAddressForTournaments();
+    const playerQuery = walletAddress ? `&playerAddress=${encodeURIComponent(walletAddress)}` : '';
+    const url = `${API_BASE_URL}/tournaments/${tournamentObjectId}/leaderboard?limit=100${playerQuery}`;
     console.log('🏆 [FRONTEND] Fetching leaderboard from URL', { url });
     
     const response = await fetch(url);
@@ -1447,7 +1523,7 @@ async function viewTournamentLeaderboard(tournamentObjectId) {
       return;
     }
     
-    showTournamentLeaderboardModal(result.tournament, result.leaderboard || []);
+    showTournamentLeaderboardModal(result.tournament, result.leaderboard || [], result.viewer || null);
     
     console.log('🏆 [FRONTEND] Leaderboard modal displayed', {
       tournamentObjectId,
@@ -1468,7 +1544,7 @@ async function viewTournamentLeaderboard(tournamentObjectId) {
 /**
  * Show tournament leaderboard modal
  */
-function showTournamentLeaderboardModal(tournament, leaderboard) {
+function showTournamentLeaderboardModal(tournament, leaderboard, viewer) {
   const viewportContainer = document.querySelector('.viewport-container');
   if (!viewportContainer) {
     log.error('TOURNAMENT MODAL', 'Viewport container not found');
@@ -1504,39 +1580,66 @@ function showTournamentLeaderboardModal(tournament, leaderboard) {
     }
   }
   
+  const phase = withTimeDerivedStatus(tournament) || tournament;
+  const emptyMessage = phase.status === 'ended'
+    ? 'No scores were submitted.'
+    : 'No scores yet. Be the first to submit a score!';
+
+  const walletAddress = getWalletAddressForTournaments();
+  const walletKey = walletAddress ? String(walletAddress).toLowerCase() : '';
+  function formatLeaderboardPlayer(entry) {
+    const address = entry.playerAddress || '';
+    const formattedAddress = address.length > 10
+      ? `${address.slice(0, 6)}...${address.slice(-4)}`
+      : address;
+    const playerName = entry.playerName && entry.playerName.trim() !== ''
+      ? entry.playerName.trim()
+      : '';
+    return playerName
+      ? `<span class="tournament-leaderboard-name">${playerName}</span><span class="tournament-leaderboard-separator"> • </span><span class="tournament-leaderboard-address-small">${formattedAddress}</span>`
+      : formattedAddress;
+  }
+  const yourEntry = viewer && viewer.playerAddress
+    ? viewer
+    : (walletKey
+      ? leaderboard.find((entry) => String(entry.playerAddress || '').toLowerCase() === walletKey)
+      : null);
+  const yourRankHtml = yourEntry ? `
+    <div class="tournament-leaderboard-your-rank">
+      <div class="tournament-leaderboard-your-rank-label">Your Rank</div>
+      <div class="tournament-leaderboard-your-rank-row">
+        <span class="tournament-leaderboard-rank">#${yourEntry.rank}</span>
+        <span class="tournament-leaderboard-address">${formatLeaderboardPlayer(yourEntry)}</span>
+        <span class="tournament-leaderboard-score">${yourEntry.displayValue || formatScoreForLeaderboard(yourEntry.value, tournament.category)} <span class="tournament-leaderboard-your-rank-stat">${category.name}</span></span>
+      </div>
+    </div>
+  ` : '';
+
   // Format leaderboard entries
   const leaderboardRows = leaderboard.length > 0
     ? leaderboard.map((entry, index) => {
         const rank = entry.rank || (index + 1);
         const displayValue = entry.displayValue || formatScoreForLeaderboard(entry.value, tournament.category);
-        const address = entry.playerAddress || '';
-        const formattedAddress = address.length > 10 
-          ? `${address.slice(0, 6)}...${address.slice(-4)}`
-          : address;
-        const playerName = entry.playerName && entry.playerName.trim() !== '' 
-          ? entry.playerName.trim() 
-          : '';
-        
+        const isYou = walletKey && String(entry.playerAddress || '').toLowerCase() === walletKey;
         return `
-          <tr class="tournament-leaderboard-row">
+          <tr class="tournament-leaderboard-row${isYou ? ' tournament-leaderboard-row-you' : ''}">
             <td class="tournament-leaderboard-rank">#${rank}</td>
-            <td class="tournament-leaderboard-address">
-              ${playerName ? `<span class="tournament-leaderboard-name">${playerName}</span><span class="tournament-leaderboard-separator"> • </span><span class="tournament-leaderboard-address-small">${formattedAddress}</span>` : formattedAddress}
-            </td>
+            <td class="tournament-leaderboard-address">${formatLeaderboardPlayer(entry)}</td>
             <td class="tournament-leaderboard-score">${displayValue}</td>
+            <td class="tournament-leaderboard-reward">${renderTournamentRankRewardHTML(tournament, rank, leaderboard.length)}</td>
           </tr>
         `;
       }).join('')
-    : '<tr><td colspan="3" class="tournament-leaderboard-empty">No scores yet. Be the first to submit a score!</td></tr>';
+    : `<tr><td colspan="4" class="tournament-leaderboard-empty">${emptyMessage}</td></tr>`;
   
   modal.innerHTML = `
     <div class="tournament-leaderboard-content">
-      <div class="tournament-leaderboard-header">
-        <h2>🏆 ${tournament.name}</h2>
-        <button class="tournament-leaderboard-close" onclick="closeTournamentLeaderboard()">
-          <span>✕</span>
-        </button>
-      </div>
+      ${window.roomHeaderHtml({
+        className: 'tournament-leaderboard-header',
+        gold: true,
+        title: `🏆 ${tournament.name}`,
+        back: { label: 'Back to Tournaments', onclick: 'closeTournamentLeaderboard()' }
+      })}
       
       <div class="tournament-leaderboard-info">
         <div class="tournament-leaderboard-info-item">
@@ -1549,10 +1652,11 @@ function showTournamentLeaderboardModal(tournament, leaderboard) {
         </div>
         <div class="tournament-leaderboard-info-item">
           <span class="tournament-leaderboard-info-label">Prize Pool:</span>
-          <span class="tournament-leaderboard-info-value">$${(tournament.prizePoolUSDCents / 100).toFixed(2)}</span>
+          <span class="tournament-leaderboard-info-value">$${(Number(tournament.prizePoolUSDCents || 0) / 100).toFixed(2)}</span>
         </div>
       </div>
       
+      ${yourRankHtml}
       <div class="tournament-leaderboard-table-container">
         <table class="tournament-leaderboard-table">
           <thead>
@@ -1560,6 +1664,7 @@ function showTournamentLeaderboardModal(tournament, leaderboard) {
               <th class="tournament-leaderboard-th-rank">Rank</th>
               <th class="tournament-leaderboard-th-address">Player</th>
               <th class="tournament-leaderboard-th-score">${category.name}</th>
+              <th class="tournament-leaderboard-th-reward">Rewards</th>
             </tr>
           </thead>
           <tbody>
@@ -1568,11 +1673,6 @@ function showTournamentLeaderboardModal(tournament, leaderboard) {
         </table>
       </div>
       
-      <div class="tournament-leaderboard-actions">
-        <button class="menu-btn" onclick="closeTournamentLeaderboard()">
-          <span class="btn-icon">←</span> Close
-        </button>
-      </div>
     </div>
   `;
   
@@ -1628,6 +1728,69 @@ function openTicketShop() {
 }
 
 /**
+ * Resolve a tournament object from list prefetch (no network).
+ */
+function findPrefetchedTournamentByObjectId(tournamentObjectId) {
+  const id = String(tournamentObjectId || '');
+  if (!id) return null;
+  const lists = [
+    window.__prefetchedTournaments,
+    window.__prefetchedMyTournaments,
+  ];
+  for (let i = 0; i < lists.length; i++) {
+    const pf = lists[i];
+    if (!pf || !Array.isArray(pf.tournaments)) continue;
+    const hit = pf.tournaments.find(function (t) {
+      return t && String(t.objectId) === id;
+    });
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Ticket count for enter gate: warm GamePass / display cache first, then GamePassService TTL, then network.
+ * @returns {Promise<number|null>}
+ */
+async function resolveTicketCountForEnterGate(walletAddress) {
+  let ticketCount = getCachedTicketCountForTournamentUI(walletAddress);
+  if (typeof ticketCount === 'number' && Number.isFinite(ticketCount)) {
+    log.debug('TOURNAMENT MODAL', 'Enter gate tickets from warm cache', { ticketCount });
+    return ticketCount;
+  }
+  if (window.GamePassService && typeof window.GamePassService.getGamePassStatus === 'function') {
+    try {
+      const status = await window.GamePassService.getGamePassStatus(walletAddress, false);
+      if (status && status.success && typeof status.ticketCount === 'number') {
+        log.debug('TOURNAMENT MODAL', 'Enter gate tickets from GamePassService', {
+          ticketCount: status.ticketCount,
+        });
+        return status.ticketCount;
+      }
+    } catch (e) {
+      log.warn('TOURNAMENT MODAL', 'GamePassService ticket check failed', e);
+    }
+  }
+  const gamePassBase =
+    (window.GAME_CONFIG?.getBackendUrl && window.GAME_CONFIG.getBackendUrl('/api/reservoir/')) ||
+    (window.GameApi
+      ? window.GameApi.getBaseUrl()
+      : window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
+  try {
+    const gamePassResponse = await fetch(`${gamePassBase}/reservoir/${walletAddress}?contract=new`);
+    if (gamePassResponse.ok) {
+      const gamePassResult = await gamePassResponse.json();
+      if (gamePassResult.success && typeof gamePassResult.ticketCount === 'number') {
+        return gamePassResult.ticketCount;
+      }
+    }
+  } catch (e) {
+    log.error('TOURNAMENT MODAL', 'Ticket check network failed', e);
+  }
+  return null;
+}
+
+/**
  * Simplified tournament flow: verify ticket count, remember tournament, open tournament-entry loadout
  * (Inventory + Items + Bundles + payment; no Game Pass or Tournament Tickets tabs).
  * Ticket is consumed when the player taps Start game (same path as main-menu Start Game).
@@ -1652,48 +1815,67 @@ async function prepareTournamentThenOpenStore(tournamentObjectId) {
     return;
   }
 
+  // Immediate feedback: disable Enter controls + show loading before any network.
+  const enterButtons = document.querySelectorAll(
+    '.tournament-actions-card .menu-btn.primary, .tournament-list .menu-btn.primary'
+  );
+  enterButtons.forEach(function (btn) {
+    btn.disabled = true;
+  });
+
+  const loadingId = 'tournamentPrepareLoadingModal';
+  if (typeof showLoadingModal === 'function') {
+    showLoadingModal('Checking your tickets.', loadingId);
+  }
+
+  const reenableEnterButtons = function () {
+    enterButtons.forEach(function (btn) {
+      btn.disabled = false;
+    });
+  };
+
   try {
     const API_BASE_URL = window.GameApi
       ? window.GameApi.getBaseUrl()
       : window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api';
 
-    const tournamentResponse = await fetch(`${API_BASE_URL}/tournaments/${tournamentObjectId}`);
-    if (!tournamentResponse.ok) {
-      throw new Error('Failed to load tournament details');
+    let tournament = findPrefetchedTournamentByObjectId(tournamentObjectId);
+    if (tournament) {
+      log.debug('TOURNAMENT MODAL', 'Using prefetched tournament for enter prep', {
+        tournamentObjectId,
+      });
+    } else {
+      const tournamentResponse = await fetch(`${API_BASE_URL}/tournaments/${tournamentObjectId}`);
+      if (!tournamentResponse.ok) {
+        throw new Error('Failed to load tournament details');
+      }
+      const tournamentResult = await tournamentResponse.json();
+      if (!tournamentResult.success || !tournamentResult.tournament) {
+        throw new Error('Tournament not found');
+      }
+      tournament = tournamentResult.tournament;
     }
-    const tournamentResult = await tournamentResponse.json();
-    if (!tournamentResult.success || !tournamentResult.tournament) {
-      throw new Error('Tournament not found');
-    }
-    const tournament = tournamentResult.tournament;
+
+    tournament = withTimeDerivedStatus(tournament, Date.now());
 
     const now = Date.now();
     const gracePeriodEnd = tournament.endTime + 60 * 60 * 1000;
     if (now > gracePeriodEnd) {
+      if (typeof hideLoadingModal === 'function') hideLoadingModal(loadingId);
+      reenableEnterButtons();
       alert('This tournament has ended. Score submission is no longer available.');
       return;
     }
 
-    const gamePassBase =
-      (window.GAME_CONFIG?.getBackendUrl && window.GAME_CONFIG.getBackendUrl('/api/reservoir/')) ||
-      (window.GameApi
-        ? window.GameApi.getBaseUrl()
-        : window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
-    let hasTickets = false;
-    try {
-      const gamePassResponse = await fetch(`${gamePassBase}/reservoir/${walletAddress}?contract=new`);
-      if (gamePassResponse.ok) {
-        const gamePassResult = await gamePassResponse.json();
-        hasTickets =
-          gamePassResult.success && (gamePassResult.ticketCount ?? 0) >= (tournament.entryFeeTickets ?? 1);
-      }
-    } catch (e) {
-      log.error('TOURNAMENT MODAL', 'Ticket check failed', e);
-    }
+    const ticketCount = await resolveTicketCountForEnterGate(walletAddress);
+    const need = tournament.entryFeeTickets ?? 1;
+    const hasTickets = typeof ticketCount === 'number' && ticketCount >= need;
     if (!hasTickets) {
+      if (typeof hideLoadingModal === 'function') hideLoadingModal(loadingId);
+      reenableEnterButtons();
       alert(
-        `You need at least ${tournament.entryFeeTickets ?? 1} tournament ticket${
-          (tournament.entryFeeTickets ?? 1) !== 1 ? 's' : ''
+        `You need at least ${need} tournament ticket${
+          need !== 1 ? 's' : ''
         } to enter. Use Purchase Ticket or the Store Tickets tab, then try again.`
       );
       return;
@@ -1711,6 +1893,7 @@ async function prepareTournamentThenOpenStore(tournamentObjectId) {
       });
     }
 
+    if (typeof hideLoadingModal === 'function') hideLoadingModal(loadingId);
     hideTournaments();
 
     if (typeof showStore === 'function') {
@@ -1718,11 +1901,14 @@ async function prepareTournamentThenOpenStore(tournamentObjectId) {
     } else if (typeof StoreService !== 'undefined' && StoreService.show) {
       await StoreService.show('tournament-entry');
     } else {
+      reenableEnterButtons();
       alert(
         'Loadout screen could not be opened.\n\nUse the main menu Store to manage inventory, then try entering the tournament again.'
       );
     }
   } catch (error) {
+    if (typeof hideLoadingModal === 'function') hideLoadingModal(loadingId);
+    reenableEnterButtons();
     log.error('TOURNAMENT MODAL', 'prepareTournamentThenOpenStore failed', error);
     alert(`Could not prepare tournament: ${error.message || 'Unknown error'}`);
   }
@@ -2229,6 +2415,7 @@ window.viewTournamentDetails = viewTournamentDetails;
 window.startTournamentGame = startTournamentGame;
 window.startTournamentGameTest = startTournamentGameTest;
 window.prepareTournamentThenOpenStore = prepareTournamentThenOpenStore;
+window.resolveTicketCountForEnterGate = resolveTicketCountForEnterGate;
 window.openTicketShop = openTicketShop;
 window.selectTournamentForGame = selectTournamentForGame;
 window.cancelTournamentSelection = cancelTournamentSelection;

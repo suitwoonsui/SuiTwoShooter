@@ -1,6 +1,6 @@
 // ==========================================
 // Game Admin API - Vault close (empty vault)
-// Proxies to platform POST /api/glacier/[vaultId]/release-vault-empty with contract selection (current / old / custom cap).
+// Builds Channel glacier-release-event-pool-empty for a tournament pool, or glacier-release-vault-empty for a vault with no event.
 // ==========================================
 
 import { NextRequest } from 'next/server';
@@ -10,8 +10,9 @@ import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-
 import {
   callPlatformBackend,
   buildPlatformCallOptions,
+  buildBatchViaChannel,
+  platformTxClient,
   getCorridorAdminCapabilityObjectIdFromEnv,
-  getOldCorridorAdminCapabilityObjectIdFromEnv,
 } from '@/lib/services/platform/client/platform-client';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 
@@ -19,45 +20,24 @@ export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
 }
 
-type ContractSelection = 'current' | 'old' | 'custom';
-
 type ReleaseEmptyBody = {
-  contractSelection?: ContractSelection;
-  customCorridorAdminCapId?: string;
   adminWalletAddress?: string;
   buildOnly?: boolean;
   senderAddress?: string;
   coinTypeId?: string;
+  /** Station event that owns this pool. Present for tournament vaults. */
+  eventObjectId?: string;
   signedTransactionBlock?: string;
   signature?: string;
 };
 
-function resolveCorridorAdminCapId(selection: ContractSelection, customCapId?: string): { capId: string; error?: string } {
-  if (selection === 'custom') {
-    const id = (customCapId ?? '').trim();
-    if (!id || !id.startsWith('0x')) {
-      return { capId: '', error: 'Enter a valid Corridor Admin Cap object ID (0x...) when using "Enter a contract".' };
-    }
-    return { capId: id };
-  }
-
+function currentCorridorAdminCapId(): { capId: string; error?: string } {
   const currentCap = getCorridorAdminCapabilityObjectIdFromEnv();
-  if (selection === 'old') {
-    const oldCap = getOldCorridorAdminCapabilityObjectIdFromEnv();
-    if (oldCap && oldCap.startsWith('0x')) return { capId: oldCap };
-    if (currentCap && currentCap.startsWith('0x')) return { capId: currentCap };
-    return {
-      capId: '',
-      error:
-        'Close (old contract) requires a CorridorAdminCap. Set CORRIDOR_ADMIN_CAP_OBJECT_ID (or OLD_CORRIDOR_ADMIN_CAP_OBJECT_ID_*) in game backend config/contracts.<network>.json.',
-    };
-  }
-
   if (!currentCap || !currentCap.startsWith('0x')) {
     return {
       capId: '',
       error:
-        'CORRIDOR_ADMIN_CAP_OBJECT_ID (or _TESTNET / _MAINNET) is not set. Set it in config/contracts.<network>.json to use the current contract.',
+        'CORRIDOR_ADMIN_CAP_OBJECT_ID (or _TESTNET / _MAINNET) is not set. Set it in config/contracts.<network>.json.',
     };
   }
   return { capId: currentCap };
@@ -73,10 +53,9 @@ export const POST = withApiHandler(
     if (!vaultId?.startsWith('0x')) return { success: false, error: 'Invalid vault ID' };
 
     const body = await getRequestBody<ReleaseEmptyBody>(request).catch((): ReleaseEmptyBody => ({}));
-    const contractSelection: ContractSelection = body.contractSelection ?? 'current';
-    const { capId, error: capError } = resolveCorridorAdminCapId(contractSelection, body.customCorridorAdminCapId);
+    const { capId, error: capError } = currentCorridorAdminCapId();
     if (capError) {
-      PlatformLogger.warn('[VAULTS] release-vault-empty cap resolution failed', { contractSelection, error: capError });
+      PlatformLogger.warn('[VAULTS] release-vault-empty cap resolution failed', { error: capError });
       return { success: false, error: capError };
     }
 
@@ -87,15 +66,17 @@ export const POST = withApiHandler(
       return { success: false, error: 'Unauthorized. adminWalletAddress must match the game admin wallet.' };
     }
 
-    const platformUrl = `api/glacier/${encodeURIComponent(vaultId)}/release-vault-empty`;
     const baseOptions = buildPlatformCallOptions(request, body, { corridorAdminCapabilityObjectId: capId });
+    const eventObjectId = body.eventObjectId?.trim() ?? '';
 
     if (body.signedTransactionBlock?.trim() && body.signature?.trim()) {
-      return await callPlatformBackend<{ success: boolean; digest?: string; message?: string; error?: string }>(platformUrl, {
-        method: 'POST',
-        body: JSON.stringify({ signedTransactionBlock: body.signedTransactionBlock.trim(), signature: body.signature.trim() }),
-        ...baseOptions,
-      });
+      return await platformTxClient.executeSigned(
+        {
+          transactionBytesBase64: body.signedTransactionBlock.trim(),
+          signature: body.signature.trim(),
+        },
+        baseOptions
+      );
     }
 
     const senderAddress = (body.senderAddress ?? body.adminWalletAddress ?? adminWalletService.getAddress()).trim();
@@ -124,20 +105,32 @@ export const POST = withApiHandler(
       coinTypeIdSuffix: coinTypeId.slice(-24),
     });
 
-    const buildResult = await callPlatformBackend<{
-      success: boolean;
-      transactionBytesBase64?: string;
-      transaction?: string;
-      message?: string;
-      error?: string;
-    }>(platformUrl, {
-      method: 'POST',
-      body: JSON.stringify({ senderAddress, coinTypeId, corridorAdminCapabilityObjectId: capId }),
-      ...baseOptions,
-    });
-    if (!buildResult.success) return { success: false, error: buildResult.error ?? 'Failed to build close-empty-vault transaction' };
+    const eventPool = eventObjectId.startsWith('0x');
+    const buildResult = await buildBatchViaChannel(
+      {
+        operations: [
+          {
+            operationId: eventPool ? 'glacier-release-event-pool-empty' : 'glacier-release-vault-empty',
+            params: {
+              vaultId,
+              coinTypeId,
+              corridorAdminCapId: capId,
+              senderAddress,
+              ...(eventPool ? { eventObjectId } : {}),
+            },
+          },
+        ],
+      },
+      baseOptions
+    );
+    if (!buildResult.success || !buildResult.transactions?.[0]) {
+      return {
+        success: false,
+        error: buildResult.error ?? buildResult.errors?.join('; ') ?? 'Failed to build close-empty-vault transaction',
+      };
+    }
 
-    const txBase64 = buildResult.transactionBytesBase64 ?? buildResult.transaction;
+    const txBase64 = buildResult.transactions[0];
     if (body.buildOnly) {
       return {
         success: true,
@@ -146,13 +139,12 @@ export const POST = withApiHandler(
       };
     }
 
-    const txBytes = Buffer.from(txBase64 ?? '', 'base64');
+    const txBytes = Buffer.from(txBase64, 'base64');
     const signed = await adminWalletService.getKeypair().signTransaction(txBytes);
-    return await callPlatformBackend<{ success: boolean; digest?: string; message?: string; error?: string }>(platformUrl, {
-      method: 'POST',
-      body: JSON.stringify({ signedTransactionBlock: txBase64, signature: signed.signature }),
-      ...baseOptions,
-    });
+    return await platformTxClient.executeSigned(
+      { transactionBytesBase64: txBase64, signature: signed.signature },
+      baseOptions
+    );
   }
 );
 

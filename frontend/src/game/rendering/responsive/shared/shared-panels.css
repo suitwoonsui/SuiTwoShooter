@@ -842,6 +842,11 @@
   flex-shrink: 0; /* Prevent footer from shrinking */
 }
 
+.leaderboard-actions .menu-btn {
+  flex: 0 1 auto;
+  width: auto;
+}
+
 /* ========================================== */
 /* STORE MODAL STYLES */
 /* ========================================== */
@@ -858,8 +863,8 @@
   border: min(0.3vw, 0.4vh) solid #4DA2FF;
   border-radius: min(2vh, 2.5vw);
   padding: min(2.5vh, 3vw);
-  width: 90vw;
-  width: 90svw; /* Prefer safe viewport width on mobile */
+  width: min(92vw, 62em);
+  width: min(92svw, 62em);
   height: min(90vh, 90vw);
   max-height: min(90vh, 90vw);
   box-sizing: border-box;
@@ -931,6 +936,17 @@
 .store-modal.store-modal--tournament-entry .inventory-subtitle {
   color: rgba(255, 235, 180, 0.9);
 }
+
+.store-modal.store-modal--tournament-entry .store-footer {
+  border-top-color: rgba(255, 215, 0, 0.35);
+}
+
+.store-modal.store-modal--tournament-entry .loadout-strip-slot--on {
+  border-color: rgba(255, 215, 0, 0.9);
+  background: rgba(255, 215, 0, 0.14);
+  box-shadow: 0 0 min(1.1vh, 1.3vw) rgba(255, 215, 0, 0.35);
+}
+
 
 .store-modal.store-modal--tournament-entry .inventory-item-type-card {
   background: rgba(255, 215, 0, 0.05);
@@ -1031,27 +1047,78 @@
 }
 
 /* Store Header */
-.store-header {
+.store-header,
+.room-header {
   display: grid;
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
   column-gap: min(1vh, 1.5vw);
-  padding-bottom: min(1.5vh, 2vw);
+  padding-bottom: min(0.7vh, 0.9vw);
   border-bottom: min(0.2vw, 0.3vh) solid rgba(77, 162, 255, 0.3);
   flex-shrink: 0;
+  width: 100%;
+  box-sizing: border-box;
 }
 
-.store-header-spacer {
+.store-header-badge {
   grid-column: 1;
+  justify-self: start;
+  align-self: center;
   min-width: 0;
+  display: flex;
+  align-items: center;
 }
 
-.store-header-title {
+.store-modal .store-header-badge .menu-badge-display {
+  display: flex;
+  margin: 0;
+  max-width: min(240px, 100%);
+}
+
+.store-modal .menu-badge-info {
+  flex-direction: row;
+  align-items: center;
+  width: auto;
+  gap: 8px;
+  padding: 4px 12px 4px 4px;
+  border-radius: 999px;
+}
+
+.store-modal .menu-badge-info h3 {
+  margin: 0;
+  text-align: left;
+  white-space: nowrap;
+  font-size: 13px;
+  -webkit-text-fill-color: #4da2ff;
+}
+
+.store-modal .menu-badge-details,
+.store-modal .menu-badge-info .badge-upgrade-footer {
+  display: none;
+}
+
+.store-modal .menu-badge-image,
+.store-modal .menu-badge-placeholder {
+  width: 32px;
+  height: 32px;
+  margin: 0;
+}
+
+.store-modal .store-header-badge .menu-badge-display[hidden] {
+  display: none !important;
+}
+
+.store-header-title .store-badge-icon {
+  display: none !important;
+}
+
+.store-header-title,
+.room-header > .room-header-title {
   grid-column: 2;
   justify-self: center;
   text-align: center;
   color: #4DA2FF;
-  font-size: min(4vw, 4.5vh);
+  font-size: min(2.2vw, 2.6vh);
   margin: 0;
   font-weight: 600;
   display: flex;
@@ -1060,7 +1127,8 @@
   gap: min(1vw, 1.5vh);
 }
 
-.store-header-actions {
+.store-header-actions,
+.room-header-actions {
   grid-column: 3;
   justify-self: end;
   display: flex;
@@ -1068,10 +1136,63 @@
   gap: min(0.8vh, 1vw);
 }
 
-.store-header-back.menu-btn {
-  padding: min(0.8vh, 1vw) min(1.6vh, 2vw);
-  font-size: min(1.45vw, 1.85vh);
+.store-header-back.menu-btn,
+.room-header-back.menu-btn {
+  padding: min(0.45vh, 0.55vw) min(1vh, 1.2vw);
+  font-size: min(1.25vw, 1.5vh);
+  line-height: 1;
   white-space: nowrap;
+  flex: 0 0 auto;
+  width: auto;
+  min-height: 0;
+}
+
+.room-header--gold {
+  border-bottom-color: rgba(255, 215, 0, 0.45);
+}
+
+.room-header.room-header--gold > .room-header-title {
+  color: #ffffff;
+  -webkit-text-fill-color: #ffffff;
+}
+
+/* Room tabs sit on the row under the title, same job as the store tabs. */
+.leaderboard-modal .room-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: min(2.8vh, 3.4vw);
+  margin: min(0.7vh, 0.9vw) 0 0;
+  border-bottom: min(0.2vw, 0.3vh) solid rgba(255, 255, 255, 0.1);
+  flex-shrink: 0;
+}
+
+.leaderboard-modal .room-tabs .milestone-tab {
+  padding: min(1vh, 1.2vw) min(2vh, 2.5vw);
+  background: transparent;
+  border: none;
+  border-bottom: min(0.2vw, 0.3vh) solid transparent;
+  border-radius: 0;
+  color: #999;
+  -webkit-text-fill-color: #999;
+  cursor: pointer;
+  font-size: min(1.6vw, 2vh);
+  font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.leaderboard-modal .room-tabs .milestone-tab:hover {
+  color: #fff;
+  -webkit-text-fill-color: #fff;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.leaderboard-modal .room-tabs .milestone-tab.active {
+  color: #4da2ff;
+  -webkit-text-fill-color: #4da2ff;
+  border-bottom-color: #4da2ff;
+  background: transparent;
 }
 
 .store-cart-purchase-btn.menu-btn {
@@ -1081,24 +1202,38 @@
   box-sizing: border-box;
 }
 
-/* Payment Token Selector */
-.store-payment-selector {
+.store-footer {
   display: flex;
   flex-direction: column;
-  align-items: stretch;
-  gap: min(1vh, 1.5vw);
-  padding: min(1.5vh, 2vw);
-  background: rgba(77, 162, 255, 0.05);
-  border-radius: min(1vh, 1.2vw);
-  border: min(0.1vh, 0.15vw) solid rgba(77, 162, 255, 0.2);
+  gap: min(0.8vh, 1vw);
   flex-shrink: 0;
+  padding-top: min(1vh, 1.2vw);
+  border-top: min(0.2vw, 0.3vh) solid rgba(77, 162, 255, 0.3);
+}
+
+/* Payment token line: one row, tokens then balance */
+.store-payment-selector {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: min(1vh, 1.2vw);
+  padding: 0;
+  background: none;
+  border: none;
+  flex-shrink: 0;
+}
+
+#storeModal[data-store-context="main-menu"][data-store-tab="inventory"] .store-payment-selector > div:first-child {
+  display: none;
 }
 
 .store-payment-selector > div:first-child {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: min(1.5vh, 2vw);
+  gap: min(0.7vh, 0.9vw);
+  min-width: 0;
 }
 
 .store-payment-selector label {
@@ -1111,8 +1246,9 @@
 
 .payment-token-buttons {
   display: flex;
-  gap: min(1vh, 1.5vw);
-  justify-content: center;
+  gap: min(0.6vh, 0.8vw);
+  justify-content: flex-start;
+  min-width: 0;
 }
 
 /* Store wallet balance display */
@@ -1141,19 +1277,19 @@
 
 .payment-token-btn {
   background: rgba(77, 162, 255, 0.1);
-  border: min(0.2vw, 0.3vh) solid #4DA2FF;
-  border-radius: min(1vh, 1.2vw);
+  border: min(0.15vw, 0.2vh) solid #4DA2FF;
+  border-radius: min(0.7vh, 0.9vw);
   color: #4DA2FF;
+  -webkit-text-fill-color: #4DA2FF;
   cursor: pointer;
-  padding: min(1vh, 1.5vw) min(2vh, 2.5vw);
-  font-size: min(1.6vw, 2vh);
-  transition: all 0.3s ease;
+  padding: min(0.45vh, 0.6vw) min(0.9vh, 1.1vw);
+  font-size: min(1.35vw, 1.6vh);
+  transition: background 0.2s ease, border-color 0.2s ease;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: min(0.8vh, 1vw);
-  flex: 1;
-  max-width: min(20vh, 25vw);
+  gap: min(0.4vh, 0.5vw);
+  flex: 0 1 auto;
 }
 
 .payment-token-btn .token-icon {
@@ -1171,28 +1307,17 @@
 
 .payment-token-btn:hover {
   background: rgba(77, 162, 255, 0.2);
-  transform: scale(1.05);
-  box-shadow: 0 0 min(1vh, 1.5vw) rgba(77, 162, 255, 0.5);
 }
 
 .payment-token-btn.active {
   background: linear-gradient(135deg, #4DA2FF, #3A7BD5);
   color: white;
+  -webkit-text-fill-color: white;
   border-color: #4DA2FF;
-  box-shadow: 0 0 min(1vh, 1.5vw) rgba(77, 162, 255, 0.7);
-}
-
-.payment-token-btn.active .token-icon {
-  background: white;
-  border-radius: 50%;
-  border: min(0.2vh, 0.25vw) solid #FFD700;
-  padding: min(0.4vh, 0.5vw);
-  width: min(3.2vh, 3.8vw);
-  height: min(3.2vh, 3.8vw);
 }
 
 .payment-token-btn:active {
-  transform: scale(0.95);
+  background: rgba(77, 162, 255, 0.28);
 }
 
 /* Store Items Container */
@@ -1331,7 +1456,6 @@
 .store-item-card:hover {
   background: rgba(77, 162, 255, 0.1);
   border-color: rgba(77, 162, 255, 0.4);
-  transform: translateY(min(-0.3vh, -0.4vw));
   box-shadow: 0 min(0.5vh, 0.6vw) min(1vh, 1.5vw) rgba(77, 162, 255, 0.2);
 }
 
@@ -1770,8 +1894,8 @@
   display: flex;
   justify-content: center;
   gap: min(1.5vh, 2vw);
-  padding-top: min(2vh, 2.5vw);
-  border-top: min(0.2vw, 0.3vh) solid rgba(77, 162, 255, 0.3);
+  padding-top: 0;
+  border-top: none;
   flex-wrap: wrap;
   flex-shrink: 0;
 }
@@ -1991,7 +2115,6 @@
 .consumption-level-btn:hover {
   background: rgba(77, 162, 255, 0.2);
   border-color: rgba(77, 162, 255, 0.5);
-  transform: translateY(min(-0.3vh, -0.4vw));
 }
 
 .consumption-level-btn.selected {
@@ -2243,63 +2366,160 @@
 }
 
 .store-wallet-connect-content {
-  background: linear-gradient(135deg, rgba(0, 0, 0, 0.95) 0%, rgba(15, 20, 25, 0.95) 100%);
+  position: relative;
+  background: linear-gradient(135deg, rgba(0, 0, 0, 1) 0%, rgba(15, 20, 25, 1) 100%);
   border: min(0.3vw, 0.4vh) solid #4DA2FF;
   border-radius: min(2vh, 2.5vw);
-  padding: min(3vh, 4vw);
-  width: 90vw;
-  width: 90svw; /* Prefer safe viewport width on mobile */
+  padding: min(2.5vh, 3vw);
+  width: min(92vw, 62em);
+  width: min(92svw, 62em);
   height: min(90vh, 90vw);
   max-height: min(90vh, 90vw);
   box-sizing: border-box;
   box-shadow: 0 0 min(5vh, 6vw) rgba(77, 162, 255, 0.5);
   display: flex;
   flex-direction: column;
-  gap: min(2vh, 2.5vw);
-  overflow-y: auto;
+  overflow: hidden;
+}
+
+.store-wallet-connect-content::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, #4DA2FF, transparent);
+  animation: pulse 2s ease-in-out infinite;
 }
 
 .store-wallet-connect-header {
   text-align: center;
   padding-bottom: min(1.5vh, 2vw);
   border-bottom: min(0.2vw, 0.3vh) solid rgba(77, 162, 255, 0.3);
+  flex-shrink: 0;
 }
 
 .store-wallet-connect-header h2 {
   color: #4DA2FF;
-  font-size: min(3.5vw, 4vh);
+  font-size: min(4vw, 4.5vh);
   margin: 0;
   font-weight: 600;
+  -webkit-text-fill-color: #4DA2FF;
 }
 
 .store-wallet-connect-body {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  gap: min(1.5vh, 2vw);
+  align-items: center;
+  justify-content: center;
+  gap: min(1.2vh, 1.4vw);
+  min-height: 0;
+  padding: min(2vh, 2.4vw);
 }
 
 .store-wallet-connect-body > p {
-  color: #ccc;
+  color: #ddd;
   font-size: min(1.8vw, 2.2vh);
   margin: 0;
   text-align: center;
+  max-width: 28em;
+  -webkit-text-fill-color: #ddd;
 }
 
 .store-wallet-connect-hint {
-  color: #888;
-  font-size: min(1.5vw, 1.8vh);
+  color: #9bb6d6;
+  font-size: min(1.45vw, 1.7vh);
   margin: 0;
   text-align: center;
-  font-style: italic;
+  max-width: 32em;
+  -webkit-text-fill-color: #9bb6d6;
 }
 
 .store-wallet-connect-actions {
   display: flex;
   justify-content: center;
+  align-items: center;
   gap: min(1.5vh, 2vw);
-  padding-top: min(1.5vh, 2vw);
+  padding-top: min(2vh, 2.5vw);
   border-top: min(0.2vw, 0.3vh) solid rgba(77, 162, 255, 0.3);
   flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.store-wallet-connect-actions .wallet-connection-section,
+.store-wallet-connect-actions .menu-btn {
+  flex: 0 1 auto;
+  min-width: min(12em, 40%);
+}
+
+.store-wallet-connect-actions .wallet-connect-btn {
+  width: 100%;
+  box-sizing: border-box;
+  padding: clamp(2px, min(0.8vh, 1vw), 6px) clamp(8px, min(2.4vh, 2.8vw), 20px);
+  border-radius: 15px;
+  font-size: clamp(10px, min(2.2vh, 2.6vw), 16px);
+  line-height: 1;
+  min-height: 0;
+  box-shadow: none;
+}
+
+/* Wallet prompt inside the store modal. The store shell stays; this fills the content area. */
+.store-wallet-gate {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: min(1.2vh, 1.4vw);
+  min-height: 0;
+  padding: min(2vh, 2.4vw);
+  text-align: center;
+}
+
+.store-wallet-gate[hidden] {
+  display: none !important;
+}
+
+.store-wallet-gate > p {
+  color: #ddd;
+  font-size: min(1.8vw, 2.2vh);
+  margin: 0;
+  max-width: 28em;
+  -webkit-text-fill-color: #ddd;
+}
+
+.store-wallet-gate .store-wallet-connect-hint {
+  color: #9bb6d6;
+  font-size: min(1.45vw, 1.7vh);
+  -webkit-text-fill-color: #9bb6d6;
+}
+
+.store-wallet-gate-actions {
+  display: flex;
+  justify-content: center;
+  margin-top: min(1vh, 1.2vw);
+}
+
+.store-wallet-gate-actions .wallet-connect-btn {
+  padding: clamp(2px, min(0.8vh, 1vw), 6px) clamp(8px, min(2.4vh, 2.8vw), 20px);
+  border-radius: 15px;
+  font-size: clamp(10px, min(2.2vh, 2.6vw), 16px);
+  line-height: 1;
+  min-height: 0;
+  box-shadow: none;
+}
+
+.store-modal--needs-wallet .store-payment-selector,
+.store-modal--needs-wallet .store-tab-content-container,
+.store-modal--needs-wallet .store-actions {
+  display: none !important;
+}
+
+.store-modal--needs-wallet .store-tabs {
+  pointer-events: none;
+  opacity: 0.45;
 }
 
 /* ========================================== */
@@ -2583,7 +2803,6 @@
 
 .tournament-tab:hover {
   background: rgba(255, 255, 255, 0.1);
-  transform: translateY(min(-0.3vh, -0.4vw));
 }
 
 .tournament-tab.active {
@@ -2694,7 +2913,6 @@
 .tournament-card-condensed:hover {
   background: rgba(255, 255, 255, 0.08);
   border-color: #FFD700;
-  transform: translateY(min(-0.3vh, -0.4vw));
   box-shadow: 0 0 min(1vh, 1.5vw) rgba(255, 215, 0, 0.2);
 }
 
@@ -3292,6 +3510,8 @@
   display: flex;
   flex-direction: column;
   gap: min(2vh, 2.5vw);
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .tournament-leaderboard-header {
@@ -3302,11 +3522,17 @@
   border-bottom: min(0.2vw, 0.3vh) solid rgba(255, 215, 0, 0.3);
 }
 
+.tournament-leaderboard-header.room-header {
+  display: grid;
+  padding-bottom: min(0.7vh, 0.9vw);
+}
+
 .tournament-leaderboard-header h2 {
   color: #ffffff;
   font-size: min(3.5vw, 4vh);
   margin: 0;
   font-weight: 600;
+  min-width: 0;
 }
 
 .tournament-leaderboard-close {
@@ -3355,6 +3581,39 @@
   font-weight: 600;
 }
 
+.tournament-leaderboard-your-rank {
+  margin: 0 min(2vh, 2.5vw) min(1.2vh, 1.5vw);
+  padding: min(1vh, 1.2vw) min(1.4vh, 1.8vw);
+  background: rgba(255, 200, 100, 0.12);
+  border: min(0.2vw, 0.3vh) solid #ffc864;
+  border-radius: min(1vh, 1.2vw);
+}
+
+.tournament-leaderboard-your-rank-label {
+  color: #ffc864;
+  font-size: min(1.3vw, 1.6vh);
+  font-weight: 600;
+  margin-bottom: min(0.4vh, 0.5vw);
+}
+
+.tournament-leaderboard-your-rank-stat {
+  color: #ffffff;
+  font-weight: 500;
+  font-size: min(1.2vw, 1.5vh);
+}
+
+.tournament-leaderboard-your-rank-row {
+  display: grid;
+  grid-template-columns: 8% 1fr auto;
+  align-items: center;
+  gap: min(1vh, 1.2vw);
+}
+
+.tournament-leaderboard-row-you {
+  background: rgba(100, 200, 255, 0.15);
+  box-shadow: inset min(0.3vw, 0.4vh) 0 0 #64c8ff;
+}
+
 .tournament-leaderboard-table-container {
   max-height: min(50vh, 60vw);
   overflow-y: auto;
@@ -3377,7 +3636,8 @@
 
 .tournament-leaderboard-th-rank,
 .tournament-leaderboard-th-address,
-.tournament-leaderboard-th-score {
+.tournament-leaderboard-th-score,
+.tournament-leaderboard-th-reward {
   padding: min(0.8vh, 1vw) min(1.5vh, 2vw);
   text-align: left;
   color: #ffffff;
@@ -3387,16 +3647,20 @@
 }
 
 .tournament-leaderboard-th-rank {
-  width: 15%;
+  width: 8%;
 }
 
 .tournament-leaderboard-th-address {
-  width: 50%;
+  width: 28%;
 }
 
 .tournament-leaderboard-th-score {
-  width: 35%;
+  width: 16%;
   text-align: right;
+}
+
+.tournament-leaderboard-th-reward {
+  width: 48%;
 }
 
 .tournament-leaderboard-row {
@@ -3414,7 +3678,8 @@
 
 .tournament-leaderboard-rank,
 .tournament-leaderboard-address,
-.tournament-leaderboard-score {
+.tournament-leaderboard-score,
+.tournament-leaderboard-reward {
   padding: min(0.8vh, 1vw) min(1.5vh, 2vw);
   color: #ffffff;
   font-size: min(1.4vw, 1.7vh);
@@ -3423,6 +3688,20 @@
 .tournament-leaderboard-rank {
   font-weight: 600;
   color: #FFC107;
+}
+
+.tournament-leaderboard-reward-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: min(0.35vh, 0.45vw);
+}
+
+.tournament-leaderboard-reward-amount {
+  color: #ffc107;
+  -webkit-text-fill-color: #ffc107;
+  font-weight: 600;
+  font-size: min(1.3vw, 1.6vh);
 }
 
 .tournament-leaderboard-address {
@@ -3558,8 +3837,7 @@
 .tournament-selection-card:hover {
   background: rgba(255, 255, 255, 0.1);
   border-color: #FFD700;
-  transform: translateY(min(-0.3vh, -0.4vw));
-  box-shadow: 0 min(0.4vh, 0.5vw) min(0.8vh, 1vw) rgba(255, 215, 0, 0.2);
+  box-shadow: 0 0 min(0.8vh, 1vw) rgba(255, 215, 0, 0.2);
 }
 
 .tournament-selection-card-header {

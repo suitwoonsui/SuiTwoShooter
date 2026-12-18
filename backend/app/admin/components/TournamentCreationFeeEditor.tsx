@@ -86,12 +86,15 @@ export function TournamentCreationFeeEditor({
             ? data.vaultCreationFeeUsdCentsEstimate
             : null
         );
+        const quoted = data.tokenPrices;
+        const sui = quoted && typeof quoted.SUI === 'number' ? quoted.SUI : 0;
         setTokenPrices(
-          data.tokenPrices &&
-            typeof data.tokenPrices.SUI === 'number' &&
-            typeof data.tokenPrices.MEWS === 'number' &&
-            typeof data.tokenPrices.USDC === 'number'
-            ? data.tokenPrices
+          sui > 0
+            ? {
+                SUI: sui,
+                MEWS: quoted && typeof quoted.MEWS === 'number' && quoted.MEWS > 0 ? quoted.MEWS : 0,
+                USDC: quoted && typeof quoted.USDC === 'number' && quoted.USDC > 0 ? quoted.USDC : 1,
+              }
             : null
         );
       } else {
@@ -222,6 +225,12 @@ export function TournamentCreationFeeEditor({
                     ? 'Not set'
                     : `$${(feeUsdCents / 100).toFixed(2)} (${feeUsdCents} cents)`}
               </div>
+              {!loading && feeUsdCents != null && feeMode === 'usd' && (
+                <div style={{ marginTop: '0.35rem', fontSize: '0.9rem', color: styles.textSecondary }}>
+                  {liveUsdToSui == null ? 'SUI estimate unavailable' : `≈ ${liveUsdToSui.toFixed(6)} SUI`}
+                  {liveUsdToMews != null ? ` | ${liveUsdToMews.toFixed(3)} MEWS` : ''}
+                </div>
+              )}
             </div>
             <button
               type="button"
@@ -303,8 +312,8 @@ export function TournamentCreationFeeEditor({
                   ${(((feeUsdCents ?? 0) / 100)).toFixed(2)}
                 </small>
                 <small style={{ color: styles.textSecondary, display: 'block', marginTop: '0.25rem' }}>
-                  Live estimate: {liveUsdToSui == null ? 'Unavailable' : `${liveUsdToSui.toFixed(6)} SUI`} |{' '}
-                  {liveUsdToMews == null ? 'Unavailable' : `${liveUsdToMews.toFixed(3)} MEWS`}
+                  Live estimate: {liveUsdToSui == null ? 'Unavailable' : `${liveUsdToSui.toFixed(6)} SUI`}
+                  {liveUsdToMews != null ? ` | ${liveUsdToMews.toFixed(3)} MEWS` : ''}
                 </small>
               </>
             ) : (
@@ -325,7 +334,7 @@ export function TournamentCreationFeeEditor({
                     }}
                   >
                     <option value="SUI">SUI</option>
-                    <option value="MEWS">MEWS</option>
+                    {(tokenPrices?.MEWS ?? 0) > 0 || feeToken === 'MEWS' ? <option value="MEWS">MEWS</option> : null}
                     <option value="USDC">USDC</option>
                   </select>
                   <input

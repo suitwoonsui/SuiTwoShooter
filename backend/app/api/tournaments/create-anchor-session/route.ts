@@ -13,79 +13,12 @@ import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger'
 import { platformAnchorClient, platformTxClient, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { getCorridorAdminCapabilityObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { parseAnchorCreatedSessionId } from '@/lib/services/anchor/claims-anchor-session';
 
 const ANCHOR_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
 const ANCHOR_SESSION_MAX_USES = 5;
 
 let anchorRegistryInitPromise: Promise<void> | null = null;
-
-function toBytes(v: [number[] | Uint8Array, string] | unknown): Uint8Array {
-  if (!v || !Array.isArray(v) || v.length < 1) return new Uint8Array(0);
-  const raw = v[0];
-  if (raw instanceof Uint8Array) return raw;
-  if (Array.isArray(raw)) return new Uint8Array(raw);
-  return new Uint8Array(0);
-}
-
-function readU64(buf: Uint8Array): number {
-  if (buf.length < 8) return 0;
-  return Number(buf[0]! | (buf[1]! << 8) | (buf[2]! << 16) | (buf[3]! << 24)) + Number(buf[4]! | (buf[5]! << 8) | (buf[6]! << 16) | (buf[7]! << 24)) * 0x1_0000_0000;
-}
-
-/** SessionCreated event type suffix (anchor package may vary). */
-const SESSION_CREATED_EVENT_TYPE = 'SessionCreated';
-
-/**
- * Parse session_id from Anchor SessionCreated event (parsedJson.session_id).
- * Used when executeTransactionBlock does not return command results.
- */
-function parseSessionIdFromEvents(events: unknown): number | null {
-  const arr = events as Array<{ type?: string; parsedJson?: Record<string, unknown> }> | undefined;
-  if (!Array.isArray(arr)) return null;
-  for (const ev of arr) {
-    if (!ev?.type?.endsWith(SESSION_CREATED_EVENT_TYPE)) continue;
-    const sessionId = ev.parsedJson?.session_id;
-    if (typeof sessionId === 'number' && Number.isInteger(sessionId) && sessionId >= 0) return sessionId;
-    if (typeof sessionId === 'string') {
-      const n = Number(sessionId);
-      if (Number.isInteger(n) && n >= 0) return n;
-    }
-  }
-  return null;
-}
-
-/**
- * Parse Anchor create_session return value (u64 session_id) from transaction result.
- * Prefer top-level results or effects.results (returnValues); fall back to SessionCreated event.
- */
-function parseSessionIdFromResult(
-  effects: unknown,
-  topLevelResults: unknown,
-  events: unknown
-): number | null {
-  const tryResults = (results: unknown): number | null => {
-    const arr = results as Array<{ returnValues?: Array<[number[] | Uint8Array, string]> }> | undefined;
-    if (!Array.isArray(arr) || arr.length === 0) return null;
-    const returnValues = arr[0]?.returnValues;
-    if (!returnValues || returnValues.length < 1) return null;
-    try {
-      const bytes = toBytes(returnValues[0]);
-      if (bytes.length >= 8) return readU64(bytes);
-      if (bytes.length >= 4) return bytes[0]! | (bytes[1]! << 8) | (bytes[2]! << 16) | (bytes[3]! << 24);
-    } catch {
-      /* ignore */
-    }
-    return null;
-  };
-  const fromTop = tryResults(topLevelResults);
-  if (fromTop != null) return fromTop;
-  if (effects && typeof effects === 'object') {
-    const e = effects as Record<string, unknown>;
-    const fromEffects = tryResults(e.results);
-    if (fromEffects != null) return fromEffects;
-  }
-  return parseSessionIdFromEvents(events);
-}
 
 async function ensureAnchorRegistryInitialized(
   platformOptions: ReturnType<typeof buildPlatformCallOptions>,
@@ -221,7 +154,7 @@ export const POST = withApiHandler(
       );
     }
 
-    const sessionId = parseSessionIdFromResult(
+    const sessionId = parseAnchorCreatedSessionId(
       execRes.effects,
       execRes.results,
       execRes.events

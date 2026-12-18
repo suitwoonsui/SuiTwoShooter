@@ -1,30 +1,34 @@
-// ==========================================
-// Admin API - Remove Tournament Ticket from Player (proxies to platform API)
-// ==========================================
+// Admin API - consume one unique tournament ticket by unit id.
 
 import { NextRequest } from 'next/server';
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
-import { platformGamePassClient } from '@/lib/services/platform/client/platform-client';
+import { platformGamePassClient, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
 
 export const POST = withApiHandler(
   async (request: NextRequest) => {
     const body = await getRequestBody<{
       playerAddress: string;
-      ticketId: number;
+      unitId?: number;
+      ticketId?: number;
       ecosystemId?: string;
     }>(request);
 
-    const { playerAddress, ticketId } = body;
+    const { playerAddress } = body;
+    const unitId = Math.floor(Number(body.unitId ?? body.ticketId));
 
     if (!playerAddress || typeof playerAddress !== 'string') {
       throw new Error('Player address is required');
     }
 
-    if (typeof ticketId !== 'number' || ticketId <= 0 || !Number.isInteger(ticketId)) {
-      throw new Error('Ticket ID must be a positive integer');
+    if (!Number.isFinite(unitId) || unitId <= 0) {
+      throw new Error('unitId (or ticketId) must be the unique ticket to remove');
     }
 
-    const result = await platformGamePassClient.adminRemoveTicket(playerAddress, ticketId);
+    const result = await platformGamePassClient.adminRemoveTicket(
+      playerAddress,
+      unitId,
+      buildPlatformCallOptions(request, body)
+    );
 
     if (!result.success) {
       throw new Error(result.error || 'Failed to remove ticket');
@@ -34,7 +38,8 @@ export const POST = withApiHandler(
       success: true,
       digest: result.digest,
       playerAddress,
-      ticketId,
+      unitId,
+      ticketId: unitId,
     };
   }
 );

@@ -5,7 +5,6 @@
 export type Tab =
   | 'items'
   | 'badges'
-  | 'insignia'
   | 'migration'
   | 'tournaments'
   | 'milestones'
@@ -14,7 +13,7 @@ export type Tab =
   | 'game-config'
   | 'vaults'
   | 'sound-test';
-export type MigrationSubType = 'inventory' | 'stats' | 'game-pass' | 'tournament' | 'milestones';
+export type MigrationSubType = 'inventory' | 'stats' | 'game-pass' | 'tournament';
 export type TournamentWizardStep = 'name' | 'category' | 'schedule' | 'entry' | 'rewards' | 'review';
 
 export interface AdminStyles {

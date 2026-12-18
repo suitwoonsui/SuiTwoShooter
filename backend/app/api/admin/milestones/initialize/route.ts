@@ -20,6 +20,7 @@ import {
   buildPlatformCallOptions,
   getCorridorCapabilityObjectIdFromEnv,
   getCorridorAdminCapabilityObjectIdFromEnv,
+  getObjectGraphWriteParams,
   getSonarClient,
   encodeDefinitionValue,
 } from '@/lib/services/platform/client/platform-client';
@@ -111,6 +112,13 @@ export const POST = withApiHandler(
       whatIsInValue: 'Structure-only: milestoneId, threshold, credits=0, items=[]. Rewards: use initialize-rewards.',
       note: 'Platform will resolve (ecosystemId, appId) from corridor cap and build set_definition to Aquifer registry.',
     });
+    const graph = getObjectGraphWriteParams();
+    if (!graph.definitionStoreObjectId?.startsWith('0x')) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'AQUIFER_DEFINITIONS_OBJECT_ID_* is required in config/contracts.<network>.json for Aquifer definition writes.'
+      );
+    }
     const build = await buildBatchViaChannel(
       {
         operations: [
@@ -121,6 +129,9 @@ export const POST = withApiHandler(
               value,
               corridorAdminCapabilityObjectId: corridorAdminCapId,
               senderAddress: signerAddress,
+              ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+              ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+              definitionStoreObjectId: graph.definitionStoreObjectId,
             },
           },
         ],

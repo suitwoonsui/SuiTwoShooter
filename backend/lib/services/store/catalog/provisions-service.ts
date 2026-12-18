@@ -8,6 +8,7 @@ import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger'
 import { platformStoreClient } from '@/lib/services/platform/client/platform-client';
 import { CATALOG_ITEM_ORDER } from '@/lib/services/store/catalog/catalog-order';
 import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
+import { provisionCategoryFromChain } from '@/lib/services/store/catalog/provision-category';
 
 export interface ItemLevel {
   level: number;
@@ -31,6 +32,43 @@ export interface ProvisionsCatalog {
 
 const NON_LEVELED_ITEM_IDS = new Set(['destroy_all', 'boss_kill_shot']);
 
+type PlatformCatalogItem = {
+  id?: string;
+  name?: string;
+  description?: string;
+  category?: unknown;
+  icon?: string;
+  levels?: Array<{ level?: number; effect?: string; description?: string }>;
+};
+
+export function mapPlatformCatalogToProvisions(
+  source: Record<string, PlatformCatalogItem | undefined>
+): ProvisionsCatalog {
+  const catalog: ProvisionsCatalog = {};
+  for (const [id, def] of Object.entries(source)) {
+    if (!def || typeof def !== 'object') continue;
+    const normalizedId = toDynamicProvisionKey(def.id ?? id);
+    const mappedLevels = (def.levels ?? []).map((l) => ({
+      level: l.level ?? 0,
+      effect: l.effect ?? '',
+      description: l.description ?? '',
+    }));
+    const levels =
+      NON_LEVELED_ITEM_IDS.has(normalizedId) && mappedLevels.length === 1 && mappedLevels[0]?.level === 1
+        ? []
+        : mappedLevels;
+    catalog[id] = {
+      id: def.id ?? id,
+      name: def.name ?? '',
+      description: def.description ?? '',
+      category: provisionCategoryFromChain(def.category),
+      icon: def.icon ?? '',
+      levels,
+    };
+  }
+  return sortCatalogByOrder(catalog);
+}
+
 /** Return a new catalog with keys in CATALOG_ITEM_ORDER; any extra items are appended. */
 export function sortCatalogByOrder(catalog: ProvisionsCatalog): ProvisionsCatalog {
   const sorted: ProvisionsCatalog = {};
@@ -48,11 +86,6 @@ export function sortCatalogByOrder(catalog: ProvisionsCatalog): ProvisionsCatalo
  * ProvisionsService - Provisions (Terminal item definitions): catalog read from platform; catalog admin via Channel (API routes use buildBatchViaChannel).
  */
 export class ProvisionsService {
-  private _catalogCache: ProvisionsCatalog | null = null;
-  private _catalogCacheTimestamp: number = 0;
-  private _catalogVersion: number = 0;
-  private readonly _catalogCacheTTL = 60000; // 1 minute
-
   constructor() {
     PlatformLogger.info('ProvisionsService initialized (platform catalog only)');
   }
@@ -71,34 +104,7 @@ export class ProvisionsService {
       if (!res.success || !res.catalog) {
         return { success: false, error: res.error || 'Platform catalog failed' };
       }
-      const catalog: ProvisionsCatalog = {};
-      const categoryMap = (s: string): 'defensive' | 'offensive' | 'tactical' | 'utility' => {
-        if (s === 'defensive' || s === 'offensive' || s === 'tactical' || s === 'utility') return s;
-        return 'utility';
-      };
-      for (const [id, def] of Object.entries(res.catalog)) {
-        const normalizedId = toDynamicProvisionKey(def.id ?? id);
-        const mappedLevels = (def.levels ?? []).map((l) => ({
-          level: l.level ?? 0,
-          effect: l.effect ?? '',
-          description: l.description ?? '',
-        }));
-        // Legacy catalogs model single-purchase items as a single "level 1".
-        // Normalize those to non-leveled items so UIs don't show "Level 1" blocks.
-        const levels =
-          NON_LEVELED_ITEM_IDS.has(normalizedId) && mappedLevels.length === 1 && mappedLevels[0]?.level === 1
-            ? []
-            : mappedLevels;
-        catalog[id] = {
-          id: def.id ?? id,
-          name: def.name ?? '',
-          description: def.description ?? '',
-          category: categoryMap(def.category ?? ''),
-          icon: def.icon ?? '',
-          levels,
-        };
-      }
-      return { success: true, catalog: sortCatalogByOrder(catalog), version: 1 };
+      return { success: true, catalog: mapPlatformCatalogToProvisions(res.catalog), version: 1 };
     } catch (e: unknown) {
       const err = e instanceof Error ? e.message : String(e);
       PlatformLogger.warn('getCatalogFromPlatform error', { error: err });
@@ -141,8 +147,9 @@ export class ProvisionsService {
    * Call this after updating the catalog to force a fresh fetch
    */
   clearCache(): void {
-    this._catalogCache = null;
-    this._catalogCacheTimestamp = 0;
+    void import('@/lib/cache/public-nonuser-data-cache')
+      .then((m) => m.invalidateStoreCatalogPublicCache())
+      .catch(() => undefined);
     PlatformLogger.info('📦 [CATALOG] Cache cleared');
   }
 

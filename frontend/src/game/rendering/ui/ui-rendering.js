@@ -23,6 +23,14 @@ function initializeHeaderElementsCache() {
   _cachedHeaderElements.status = document.getElementById('status');
 }
 
+// Compact meters for the mobile header: 5419 -> "5.4K m".
+function formatMobileDistance(meters) {
+  const n = Math.floor(Number(meters) || 0);
+  if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M m';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'K m';
+  return n + ' m';
+}
+
 // Update header stats (optimized: only updates when values change)
 function updateHeaderStats() {
   // Lazy initialization if cache is empty
@@ -31,7 +39,7 @@ function updateHeaderStats() {
   }
   
   // Update distance (only if changed)
-  const distanceValue = Math.floor(game.distance / 100);
+  const distanceValue = Math.floor(game.distance);
   if (_cachedHeaderElements.distance && distanceValue !== _previousHeaderValues.distance) {
     _cachedHeaderElements.distance.textContent = distanceValue;
     _previousHeaderValues.distance = distanceValue;
@@ -234,10 +242,10 @@ function updateGameUI() {
   }
   
   // Update integrated distance (mobile only) - only if changed
-  const distanceValue = Math.floor(game.distance / 100);
+  const distanceValue = Math.floor(game.distance);
   if (distanceValue !== _previousGameUIValues.integratedDistance) {
     if (_cachedGameUIElements.integratedDistance) {
-      _cachedGameUIElements.integratedDistance.textContent = distanceValue;
+      _cachedGameUIElements.integratedDistance.textContent = formatMobileDistance(distanceValue);
     }
     _previousGameUIValues.integratedDistance = distanceValue;
   }

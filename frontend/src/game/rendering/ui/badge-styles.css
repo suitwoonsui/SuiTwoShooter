@@ -13,9 +13,12 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 10000;
+  z-index: 10000003; /* Above the score-save card so a post-game mint window is the front layer */
   backdrop-filter: blur(5px);
   transition: opacity 0.3s ease;
+  container-type: inline-size;
+  padding: 1.25em;
+  box-sizing: border-box;
 }
 
 .badge-modal-hidden {
@@ -27,29 +30,40 @@
 }
 
 .badge-modal-content {
-  background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-  border: min(0.2vw, 0.3vh) solid #4DA2FF;
-  border-radius: min(2vh, 2.5vw);
-  padding: min(3vh, 4vw);
-  width: 90vw;
-  height: min(90vh, 90vw);
-  max-height: min(90vh, 90vw);
+  background:
+    radial-gradient(120% 70% at 50% 0%, rgba(77, 162, 255, 0.34), transparent 58%),
+    linear-gradient(180deg, #15203a 0%, #10182c 100%);
+  border: 2px solid #4da2ff;
+  border-radius: 1em;
+  padding: 1.35em 1.25em 1.15em;
+  width: min(92cqi, 26em);
+  height: auto;
+  max-height: 100%;
   overflow-y: auto;
-  box-shadow: 0 min(1.2vh, 1.5vw) min(5vh, 6vw) rgba(0, 0, 0, 0.5);
+  box-shadow:
+    0 0 2.2em rgba(77, 162, 255, 0.28),
+    0 1em 2.4em rgba(0, 0, 0, 0.5);
   position: relative;
   box-sizing: border-box;
+  container-type: inline-size;
+  font-size: clamp(0.95rem, 2.4cqi, 1.05rem);
+  text-align: center;
 }
 
 .badge-modal-header {
   text-align: center;
-  margin-bottom: min(2vh, 2.5vw);
+  margin-bottom: 0.85em;
 }
 
 .badge-modal-header h2 {
-  color: #4DA2FF;
-  font-size: min(4vw, 4.5vh);
-  margin: 0 0 min(1vh, 1.2vw) 0;
-  text-shadow: 0 0 min(1.2vh, 1.5vw) rgba(77, 162, 255, 0.5);
+  margin: 0;
+  text-align: center;
+  font-size: clamp(1.25rem, 5cqi, 1.55rem);
+  background: linear-gradient(135deg, #8ec8ff, #39ff14);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
 }
 
 .badge-modal-subtitle {
@@ -59,42 +73,98 @@
 }
 
 .badge-modal-body {
-  margin: min(2vh, 2.5vw) 0;
+  margin: 1em 0;
 }
 
-.badge-preview-container {
+.badge-offer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.9em;
+  width: 100%;
+}
+
+.badge-offer-preview {
+  width: 58%;
+  min-width: 0;
   text-align: center;
-  margin: min(2vh, 2.5vw) 0;
 }
 
-.badge-preview-image {
-  width: min(25vh, 30vw);
-  height: min(25vh, 30vw);
-  border-radius: min(1.5vh, 2vw);
-  border: min(0.3vw, 0.4vh) solid #4DA2FF;
-  box-shadow: 0 0 min(2.5vh, 3vw) rgba(77, 162, 255, 0.3);
+.badge-preview-image,
+.badge-preview-placeholder {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  border-radius: 0.8em;
+  border: 2px solid #8ec8ff;
+  box-shadow: 0 0 1.5em rgba(77, 162, 255, 0.7);
   margin: 0 auto;
+  box-sizing: border-box;
+  object-fit: contain;
 }
 
 .badge-preview-placeholder {
-  width: min(25vh, 30vw);
-  height: min(25vh, 30vw);
-  border-radius: min(1.5vh, 2vw);
-  border: min(0.3vw, 0.4vh) solid #4DA2FF;
   background: rgba(77, 162, 255, 0.1);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: min(10vh, 12vw);
-  margin: 0 auto;
+  font-size: 2.4em;
 }
 
 .badge-tier-name {
-  color: #4DA2FF;
-  font-size: min(3vw, 3.5vh);
-  font-weight: bold;
-  margin: min(1.5vh, 2vw) 0 0 0;
-  text-shadow: 0 0 min(1.2vh, 1.5vw) rgba(77, 162, 255, 0.5);
+  color: #8ec8ff;
+  font-size: 1.05em;
+  font-weight: 700;
+  margin: 0.55em 0 0 0;
+  text-align: center;
+  text-shadow: none;
+}
+
+.badge-offer-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65em;
+  width: 100%;
+  text-align: center;
+}
+
+.badge-offer-soul,
+.badge-offer-quiet,
+.badge-next-reward {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.badge-offer-soul {
+  color: #fff;
+}
+
+.badge-offer-quiet {
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 0.92em;
+}
+
+.badge-modal .badge-tier-name {
+  color: #8ec8ff;
+  -webkit-text-fill-color: #8ec8ff;
+}
+
+.badge-modal .badge-offer-quiet {
+  color: rgba(255, 255, 255, 0.62);
+  -webkit-text-fill-color: rgba(255, 255, 255, 0.62);
+}
+
+.badge-modal .badge-next-reward {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.7em 0.85em;
+  border-radius: 0.7em;
+  border: 1px solid rgba(255, 215, 0, 0.75);
+  background: rgba(255, 215, 0, 0.14);
+  color: #ffd700;
+  -webkit-text-fill-color: #ffd700;
+  font-weight: 700;
 }
 
 .badge-info-section {
@@ -183,27 +253,64 @@
 }
 
 .badge-cost-note {
-  font-size: min(1.4vw, 1.8vh);
-  color: #aaaaaa;
+  margin: 0;
+  font-size: 0.9em;
+  color: rgba(255, 255, 255, 0.62);
+  text-align: center;
 }
 
 .badge-modal-actions {
   display: flex;
-  gap: min(1.5vh, 2vw);
-  justify-content: center;
-  margin-top: min(3vh, 4vw);
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.7em;
+  margin-top: 1.6em;
+  width: 100%;
+}
+
+.badge-modal-actions .badge-btn {
+  width: 100%;
+  min-width: 0;
 }
 
 .badge-btn {
-  padding: min(1.2vh, 1.5vw) min(3vh, 4vw);
-  border: min(0.2vw, 0.3vh) solid #4DA2FF;
-  border-radius: min(1vh, 1.2vw);
-  font-size: min(1.6vw, 2vh);
-  font-weight: bold;
+  padding: 0.75em 1.2em;
+  border: 2px solid #4da2ff;
+  border-radius: 0.7em;
+  font-size: 1em;
+  font-weight: 700;
   cursor: pointer;
-  transition: all 0.3s ease;
-  min-width: min(15vh, 18vw);
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+  min-width: 0;
+}
+
+.badge-later {
+  background: none;
+  border: none;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 0.95em;
+  cursor: pointer;
+  padding: 0.2em 0.4em;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.badge-later:hover {
+  color: #fff;
+}
+
+.badge-modal .badge-btn-primary {
+  background: linear-gradient(180deg, #6eb6ff 0%, #3a86e0 100%);
+  color: #fff;
+  -webkit-text-fill-color: #fff;
+  border-color: #8ec8ff;
+  box-shadow: 0 0 1.15em rgba(77, 162, 255, 0.55);
+}
+
+.badge-modal .badge-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #8ec8ff 0%, #4da2ff 100%);
+  box-shadow: 0 0 1.4em rgba(77, 162, 255, 0.75);
+  transform: none;
 }
 
 .badge-btn-primary {
@@ -214,7 +321,6 @@
 .badge-btn-primary:hover:not(:disabled) {
   background: #3d8fef;
   box-shadow: 0 0 min(2.5vh, 3vw) rgba(77, 162, 255, 0.5);
-  transform: translateY(min(-0.3vh, -0.4vw));
 }
 
 .badge-btn-secondary {

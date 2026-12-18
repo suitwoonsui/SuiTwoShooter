@@ -21,12 +21,34 @@ function toDynamicProvisionKey(raw) {
         .toLowerCase();
 }
 
+function escapeStoreTileText(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function readStoreOwnedCount(itemId, level, hasLevels) {
+  let walletAddress = null;
+  if (typeof getWalletAddress === 'function') {
+    walletAddress = getWalletAddress();
+  } else if (window.walletAPIInstance && window.walletAPIInstance.isConnected()) {
+    walletAddress = window.walletAPIInstance.getAddress();
+  }
+  if (!walletAddress) return 0;
+  const inv = window.PlayerInventoryCache?.getFreshOrNull?.(walletAddress);
+  if (!inv) return 0;
+  const key = hasLevels ? `${itemId}_${level}` : String(itemId);
+  return Number(inv[key] || 0);
+}
+
 /**
  * Create item card element
  */
 async function createItemCard(item) {
-  const card = document.createElement('div');
-  card.className = 'store-item-card';
+  const card = document.createElement('section');
+  card.className = 'store-item-card store-item-group';
   card.setAttribute('data-item-id', item.id);
   
   // Get badge discount if available
@@ -68,7 +90,6 @@ async function createItemCard(item) {
   
   const levels = Array.isArray(item?.levels) ? item.levels : [];
   const hasLevels = levels.length > 0;
-  const hasMultipleLevels = levels.length > 1;
   
   // Build level buttons HTML
   let levelsHTML = '';
@@ -109,16 +130,6 @@ async function createItemCard(item) {
     const discountedPrice = badgeDiscount > 0 
       ? originalPrice * (1 - badgeDiscount / 100)
       : originalPrice;
-    
-    // Format USD price (show original and discounted if discount applies)
-    let usdPriceHTML = '';
-    if (badgeDiscount > 0) {
-      const originalUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`;
-      const discountedUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(discountedPrice) : `$${discountedPrice.toFixed(2)}`;
-      usdPriceHTML = `<span style="text-decoration: line-through; opacity: 0.6;">${originalUsd}</span> <span style="color: #39ff14;">${discountedUsd}</span>`;
-    } else {
-      usdPriceHTML = typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`;
-    }
     
     // Use discounted price for token conversion
     const usdPrice = discountedPrice;
@@ -189,7 +200,6 @@ async function createItemCard(item) {
       }
     }
     
-    const levelClass = hasMultipleLevels ? 'item-level-btn' : 'item-single-btn';
     const selectedClass = hasQuantity ? 'selected' : '';
     
     const offerId =
@@ -197,54 +207,56 @@ async function createItemCard(item) {
         ? window.StoreOfferUtils.resolveOfferIdForItemLevel(item.id, level)
         : null;
     const isLevelLessSingle = !hasLevels; // item has no levels array in Provisions
+    const safeOfferId = String(offerId || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const safeItemId = String(item.id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const onClick =
       (isLevelLessSingle && offerId)
-        ? `selectStoreOffer('${offerId}')`
-        : `selectStoreItem('${item.id}', ${level})`;
+        ? `selectStoreOffer('${safeOfferId}')`
+        : `selectStoreItem('${safeItemId}', ${level})`;
+
+    let wasFormatted = '';
+    if (badgeDiscount > 0 && typeof convertUsdToToken === 'function') {
+      const wasConversion = convertUsdToToken(originalPrice, paymentToken, freshPrices || undefined);
+      if (wasConversion && wasConversion.formatted) wasFormatted = wasConversion.formatted;
+    }
+
+    const owned = readStoreOwnedCount(item.id, level, hasLevels);
+    const effectTitle = escapeStoreTileText(levelData.effect || item.description || item.name || '');
+    const levelMark = hasLevels
+      ? `<span class="store-item-level store-item-level--${level}">L${level}</span>`
+      : '';
+    const ownedMark = owned > 0
+      ? `<span class="store-item-owned">×${owned}</span>`
+      : `<span class="store-item-owned" hidden></span>`;
+    const stepperHtml = hasQuantity ? storeTileStepperHtml(safeItemId, level, quantity) : '';
 
     levelsHTML += `
-      <div class="item-level-container ${selectedClass}" data-item-id="${item.id}" data-level="${level}">
-        <div class="level-button-wrapper">
-          <button class="${levelClass} ${selectedClass}" 
-                  onclick="${onClick}"
-                  data-item-id="${item.id}"
-                  data-level="${level}">
-            <div class="level-info">
-              <div class="level-name">${hasMultipleLevels ? `Level ${level}` : item.name}</div>
-              <div class="level-effect">${levelData.effect || ''}</div>
-            </div>
-            <div class="level-price">
-              <div class="price-usd">${usdPriceHTML}</div>
-              <div class="price-token">${tokenPriceDisplay} ${tokenSymbol}</div>
-              ${badgeDiscount > 0 ? `<div class="badge-discount-badge" style="font-size: 0.75rem; color: #39ff14; margin-top: 0.25rem;">Badge: ${badgeDiscount}% off</div>` : ''}
-            </div>
+      <div class="store-item-tile item-level-container ${selectedClass}" data-item-id="${escapeStoreTileText(item.id)}" data-level="${level}">
+        <div class="store-item-plate ${selectedClass}" data-item-id="${escapeStoreTileText(item.id)}" data-level="${level}">
+          <button type="button" class="store-item-hit" onclick="${onClick}" title="${effectTitle}">
+            ${levelMark}
+            ${ownedMark}
+            <span class="store-item-icon">${escapeStoreTileText(typeof storeIconForId === 'function' ? storeIconForId(item.id, item.icon) : (item.icon || '📦'))}</span>
           </button>
-          ${hasQuantity ? `
-            <button class="level-clear-btn" onclick="clearLevelSelection('${item.id}', ${level}, event)" title="Clear this level">
-              ✕
-            </button>
-          ` : ''}
+          ${stepperHtml}
         </div>
-        ${hasQuantity ? `
-          <div class="item-quantity-controls">
-            <button class="quantity-btn quantity-decrease" onclick="removeItemFromSelection('${item.id}', ${level}, event)" title="Decrease quantity">−</button>
-            <span class="quantity-display">${quantity}</span>
-            <button class="quantity-btn quantity-increase" onclick="addItemToSelection('${item.id}', ${level})" title="Increase quantity">+</button>
-          </div>
-        ` : ''}
+        <div class="store-item-caption">
+          <button type="button" class="store-item-price" onclick="${onClick}" title="${effectTitle}">
+            ${storePriceCaptionInnerHtml(
+              `${tokenPriceDisplay} ${tokenSymbol}`,
+              wasFormatted,
+              usdPrice,
+              originalPrice
+            )}
+          </button>
+        </div>
       </div>
     `;
   });
   
   card.innerHTML = `
-    <div class="item-header">
-      <div class="item-icon">${item.icon}</div>
-      <div class="item-info">
-        <h3 class="item-name">${item.name}</h3>
-        <p class="item-description">${item.description}</p>
-      </div>
-    </div>
-    <div class="item-levels">
+    <h3 class="store-item-group-label">${escapeStoreTileText(item.name)}</h3>
+    <div class="store-item-tile-row">
       ${levelsHTML}
     </div>
   `;
@@ -255,6 +267,44 @@ async function createItemCard(item) {
 /**
  * Update visual states of item cards (selected/disabled)
  */
+function storeTileStepperHtml(safeItemId, level, quantity) {
+  return `
+    <div class="item-quantity-controls store-item-stepper">
+      <button type="button" class="quantity-btn quantity-decrease" onclick="removeItemFromSelection('${safeItemId}', ${level}, event)" title="Decrease quantity">−</button>
+      <span class="quantity-display">${quantity}</span>
+      <button type="button" class="quantity-btn quantity-increase" onclick="addItemToSelection('${safeItemId}', ${level}, event)" title="Increase quantity">+</button>
+    </div>
+  `;
+}
+
+function syncStoreTileQuantity(container, itemId, level, quantity) {
+  const plate = container.querySelector('.store-item-plate');
+  const priceBtn = container.querySelector('.store-item-price');
+  const hasQuantity = quantity > 0;
+  container.classList.toggle('selected', hasQuantity);
+  if (plate) plate.classList.toggle('selected', hasQuantity);
+  if (priceBtn) priceBtn.hidden = false;
+
+  const caption = container.querySelector('.store-item-caption');
+  const stray = caption ? caption.querySelector('.item-quantity-controls') : null;
+  if (stray) stray.remove();
+  if (!plate) return;
+
+  let controls = plate.querySelector('.item-quantity-controls');
+  if (hasQuantity) {
+    const safeItemId = String(itemId || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    if (!controls) {
+      plate.insertAdjacentHTML('beforeend', storeTileStepperHtml(safeItemId, level, quantity));
+    } else {
+      const quantityDisplay = controls.querySelector('.quantity-display');
+      if (quantityDisplay) quantityDisplay.textContent = String(quantity);
+    }
+    return;
+  }
+
+  if (controls) controls.remove();
+}
+
 function updateItemCardStates() {
   const cards = document.querySelectorAll('.store-item-card');
   
@@ -262,8 +312,8 @@ function updateItemCardStates() {
     const itemId = card.getAttribute('data-item-id');
     const item = typeof getItemById === 'function' ? getItemById(itemId) : null;
     if (!item) return;
-    
-    // Get all level containers for this item
+
+    const isTileGroup = card.classList.contains('store-item-group');
     const levelContainers = card.querySelectorAll('.item-level-container');
     let hasAnySelection = false;
     
@@ -271,20 +321,22 @@ function updateItemCardStates() {
       const level = parseInt(container.getAttribute('data-level')) || 1;
       const quantity = typeof getItemQuantity === 'function' ? getItemQuantity(itemId, level) : 0;
       const hasQuantity = quantity > 0;
+      if (hasQuantity) hasAnySelection = true;
+
+      if (isTileGroup || container.classList.contains('store-item-tile')) {
+        syncStoreTileQuantity(container, itemId, level, quantity);
+        return;
+      }
       
       const button = container.querySelector('.item-level-btn, .item-single-btn');
       const quantityControls = container.querySelector('.item-quantity-controls');
+      if (!button) return;
       
-      // Update selected state
       if (hasQuantity) {
         button.classList.add('selected');
         container.classList.add('selected');
-        hasAnySelection = true;
         
-        // Show quantity controls if not already shown
         if (!quantityControls) {
-          // Recreate the level container with quantity controls
-          // This will be handled by reloading items, but for now just update display
           const levelData = typeof getItemLevelData === 'function' ? getItemLevelData(itemId, level) : null;
           if (levelData) {
             const controlsHTML = `
@@ -297,7 +349,6 @@ function updateItemCardStates() {
             container.insertAdjacentHTML('beforeend', controlsHTML);
           }
         } else {
-          // Update existing quantity display
           const quantityDisplay = quantityControls.querySelector('.quantity-display');
           if (quantityDisplay) {
             quantityDisplay.textContent = quantity;
@@ -306,26 +357,25 @@ function updateItemCardStates() {
       } else {
         button.classList.remove('selected');
         container.classList.remove('selected');
-        
-        // Remove quantity controls if they exist
-        if (quantityControls) {
-          quantityControls.remove();
-        }
+        if (quantityControls) quantityControls.remove();
       }
       
-      // No disabled state needed - users can select multiple items/levels
       button.classList.remove('disabled');
     });
+
+    if (isTileGroup) {
+      card.classList.remove('selected');
+      return;
+    }
     
-    // Update card selected state
     if (hasAnySelection) {
       card.classList.add('selected');
     } else {
       card.classList.remove('selected');
     }
     
-    // Update clear buttons for each level
     levelContainers.forEach(container => {
+      if (container.classList.contains('store-item-tile')) return;
       const level = parseInt(container.getAttribute('data-level')) || 1;
       const quantity = typeof getItemQuantity === 'function' ? getItemQuantity(itemId, level) : 0;
       const hasQuantity = quantity > 0;
@@ -334,11 +384,9 @@ function updateItemCardStates() {
       const existingClearBtn = container.querySelector('.level-clear-btn');
       
       if (hasQuantity && !existingClearBtn && levelButtonWrapper) {
-        // Add clear button
         const clearBtnHTML = `<button class="level-clear-btn" onclick="clearLevelSelection('${itemId}', ${level}, event)" title="Clear this level">✕</button>`;
         levelButtonWrapper.insertAdjacentHTML('beforeend', clearBtnHTML);
       } else if (!hasQuantity && existingClearBtn) {
-        // Remove clear button
         existingClearBtn.remove();
       }
     });

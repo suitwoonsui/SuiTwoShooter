@@ -62,6 +62,7 @@ const GamePassDisplay = {
       const ticketsEl = document.getElementById('gamePassTicketsValue');
       if (creditsEl) creditsEl.textContent = '--';
       if (ticketsEl) ticketsEl.textContent = '--';
+      this._paintMenuTickets('--');
     }
     log.debug('GAME PASS DISPLAY', 'Initialized', { appliedFromCache });
   },
@@ -88,6 +89,7 @@ const GamePassDisplay = {
     }
     creditsValueElement.textContent = hasCredits ? this._currentCredits.toLocaleString() : '--';
     ticketsValueElement.textContent = hasTickets ? this._currentTickets.toLocaleString() : '--';
+    this._paintMenuTickets(ticketsValueElement.textContent);
     log.debug('GAME PASS DISPLAY', 'Updated main menu display', { credits: this._currentCredits, tickets: this._currentTickets });
   },
 
@@ -99,17 +101,42 @@ const GamePassDisplay = {
   updateStoreDisplay(credits, tickets) {
     this._currentCredits = credits ?? 0;
     this._currentTickets = tickets ?? 0;
+    const creditText = Number(this._currentCredits).toLocaleString();
+    const ticketText = Number(this._currentTickets).toLocaleString();
 
     const displayElement = document.getElementById('storeGamePassCreditsDisplay');
     const valueElement = document.getElementById('storeGamePassCreditsValue');
-
-    if (!displayElement || !valueElement) {
-      log.debug('GAME PASS DISPLAY', 'Store display elements not found (store may not be loaded yet)');
-      return;
+    if (displayElement && valueElement) {
+      displayElement.style.display = 'block';
+      valueElement.textContent = creditText;
     }
-    displayElement.style.display = 'block';
-    valueElement.textContent = this._currentCredits.toLocaleString();
+
+    document.querySelectorAll('[id="storeGamePassBalanceCredits"]').forEach((el) => {
+      el.textContent = creditText;
+    });
+    document.querySelectorAll('[id="storeTicketsBalanceTickets"]').forEach((el) => {
+      el.textContent = ticketText;
+    });
+    const balanceHost = document.getElementById('storeGamePassBalance');
+    if (balanceHost && balanceHost.querySelector('#storeGamePassBalanceCredits')) balanceHost.hidden = false;
+
     log.debug('GAME PASS DISPLAY', 'Updated store display', { credits: this._currentCredits, tickets: this._currentTickets });
+  },
+
+  _rememberStatus(playerAddress, credits, tickets) {
+    if (!playerAddress || typeof window === 'undefined') return;
+    if (!window._preloadedGamePassStatus) window._preloadedGamePassStatus = {};
+    const prev = window._preloadedGamePassStatus[playerAddress] || {};
+    window._preloadedGamePassStatus[playerAddress] = {
+      ...prev,
+      success: true,
+      playerAddress,
+      credits,
+      gamesRemaining: credits,
+      ticketCount: tickets,
+      hasPass: credits > 0,
+      isActive: credits > 0,
+    };
   },
 
   /**
@@ -139,6 +166,7 @@ const GamePassDisplay = {
         log.info('TICKET-FLOW', 'GamePassDisplay.refresh: updating UI', { credits, tickets, playerAddress: playerAddress?.slice(0, 10) + '...' });
         if (updateMainMenu) this.updateMainMenuDisplay(credits, tickets);
         if (updateStore) this.updateStoreDisplay(credits, tickets);
+        this._rememberStatus(playerAddress, credits, tickets);
         log.debug('GAME PASS DISPLAY', 'Refreshed display', { credits, tickets });
         if (updateMainMenu && typeof GameService !== 'undefined' && GameService.updateStartButtonText) {
           GameService.updateStartButtonText(credits > 0).catch(err => {
@@ -166,10 +194,49 @@ const GamePassDisplay = {
   },
 
   /**
+   * Re-read until each granted balance is visible.
+   * A single read right after confirmation can still be the pre-purchase count.
+   * @param {{ credits?: boolean, tickets?: boolean }} [watch] Omit to wait on credits only.
+   */
+  async refreshAfterPurchase(playerAddress, watch) {
+    const addCredits = Number(watch && watch.addCredits) || 0;
+    const addTickets = Number(watch && watch.addTickets) || 0;
+    if (addCredits > 0 || addTickets > 0) {
+      const credits = (this._currentCredits ?? 0) + addCredits;
+      const tickets = (this._currentTickets ?? 0) + addTickets;
+      this.updateMainMenuDisplay(credits, tickets);
+      this.updateStoreDisplay(credits, tickets);
+      this._rememberStatus(playerAddress, credits, tickets);
+      if (window.GamePassService) {
+        window.GamePassService._statusCache = {
+          success: true,
+          playerAddress,
+          credits,
+          ticketCount: tickets,
+          gamesRemaining: credits,
+          hasPass: credits > 0,
+          isActive: credits > 0,
+        };
+        window.GamePassService._cacheTimestamp = Date.now();
+      }
+      return { ok: true, credits, tickets };
+    }
+    await this.refresh(playerAddress, true, true, false);
+    return { ok: true, credits: this._currentCredits ?? 0, tickets: this._currentTickets ?? 0 };
+  },
+
+  /**
    * Get current credits (cached value)
    */
   getCurrentCredits() {
     return this._currentCredits;
+  },
+
+  _paintMenuTickets(text) {
+    const mirror = document.getElementById('menuTournamentTicketsValue');
+    const panelMirror = document.getElementById('menuTournamentTicketsMirror');
+    if (mirror) mirror.textContent = text;
+    if (panelMirror) panelMirror.textContent = text;
   },
 
   /**
@@ -198,6 +265,7 @@ const GamePassDisplay = {
     if (ticketsValueElement) {
       ticketsValueElement.textContent = '--';
     }
+    this._paintMenuTickets('--');
 
     // Update button text to show "Start Demo" when credits are cleared
     if (typeof GameService !== 'undefined' && GameService.updateStartButtonText) {

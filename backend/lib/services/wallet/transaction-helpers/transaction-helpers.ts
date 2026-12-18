@@ -3,7 +3,6 @@
 // ==========================================
 // Execution goes through platform channel (POST /api/channel/execute). Reads/wait use getSonarClient() where used.
 
-import { SuiClient } from '@mysten/sui/client';
 import { Transaction } from '@mysten/sui/transactions';
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { getSonarClient, platformTxClient, platformSonarClient } from '@/lib/services/platform/client/platform-client';
@@ -26,51 +25,6 @@ export interface ExecuteTransactionResult {
   effects: unknown;
   events?: unknown[];
   objectChanges?: unknown[];
-}
-
-export interface EstimateGasBudgetOptions {
-  bufferPercent?: number;
-  maxBudget?: number;
-  minBudget?: number;
-  provisionalBudget?: number;
-}
-
-const DEFAULT_BUFFER = 1.2;
-const DEFAULT_MAX_BUDGET = 100_000_000;
-const DEFAULT_MIN_BUDGET = 50_000_000;
-const DEFAULT_PROVISIONAL_BUDGET = 100_000_000;
-
-export async function estimateGasBudgetFromDryRun(
-  client: SuiClient,
-  txb: Transaction,
-  options: EstimateGasBudgetOptions = {}
-): Promise<number> {
-  const bufferMult = options.bufferPercent != null ? 1 + options.bufferPercent / 100 : DEFAULT_BUFFER;
-  const maxBudget = options.maxBudget ?? DEFAULT_MAX_BUDGET;
-  const minBudget = options.minBudget ?? DEFAULT_MIN_BUDGET;
-  const provisionalBudget = options.provisionalBudget ?? DEFAULT_PROVISIONAL_BUDGET;
-
-  txb.setGasBudget(provisionalBudget);
-  try {
-    const built = await txb.build({ client });
-    const dryRunResult = await client.dryRunTransactionBlock({ transactionBlock: built });
-    const effects = dryRunResult?.effects as { gasUsed?: { computationCost?: string; storageCost?: string; storageRebate?: string }; status?: { status?: string } } | undefined;
-    if (effects?.gasUsed) {
-      const g = effects.gasUsed;
-      const computation = BigInt(g.computationCost ?? 0);
-      const storage = BigInt(g.storageCost ?? 0);
-      const rebate = BigInt(g.storageRebate ?? 0);
-      const totalMist = computation + storage - rebate;
-      const withBuffer = Math.ceil(Number(totalMist) * bufferMult);
-      const budget = Math.min(maxBudget, Math.max(minBudget, withBuffer));
-      txb.setGasBudget(budget);
-      return budget;
-    }
-  } catch {
-    // Dry run can fail; use min budget
-  }
-  txb.setGasBudget(minBudget);
-  return minBudget;
 }
 
 const KNOWN_LOCKED_COINS = [
@@ -116,7 +70,36 @@ export async function executeTransactionWithFinalization(
       })) as { data?: Array<{ coinObjectId: string; version: string; digest: string; balance: string }> };
 
       if (attempts < retries) attemptedCoins.clear();
-      if (!coins.data?.length) throw new Error('No SUI coins available for gas');
+      if (!coins.data?.length) {
+        const sonarBal = getSonarClient() as {
+          getBalance?: (i: { owner: string; coinType?: string }) => Promise<{ totalBalance?: string }>;
+          getReferenceGasPrice?: () => Promise<string | number | bigint>;
+        };
+        const bal = sonarBal.getBalance
+          ? await sonarBal.getBalance({ owner: senderAddress, coinType: '0x2::sui::SUI' })
+          : null;
+        const addressHeld = BigInt(bal?.totalBalance ?? '0');
+        const txDataEmpty = (txb as Transaction & { getData?: () => { gasData?: { budget?: string | number | bigint } } }).getData?.();
+        const rawBudgetEmpty = txDataEmpty?.gasData?.budget != null ? BigInt(txDataEmpty.gasData.budget) : null;
+        const requiredEmpty =
+          minBalanceForGas != null && BigInt(minBalanceForGas) > 0n
+            ? BigInt(minBalanceForGas)
+            : (rawBudgetEmpty != null && rawBudgetEmpty > 0n ? rawBudgetEmpty : 400_000_000n);
+        if (addressHeld < requiredEmpty) {
+          throw new Error(
+            `No SUI coins available for gas for sender ${senderAddress} (address balance ${addressHeld} MIST < ${requiredEmpty} MIST)`
+          );
+        }
+        if (typeof sonarBal.getReferenceGasPrice === 'function') {
+          txb.setGasPrice(BigInt(await sonarBal.getReferenceGasPrice()));
+        }
+        txb.setGasPayment([]);
+        txb.setGasOwner(senderAddress);
+        log.info('Using SUI address balance for gas (no Coin<SUI> objects)', {
+          addressHeldMist: addressHeld.toString(),
+          requiredMist: requiredEmpty.toString(),
+        });
+      } else {
 
       const txData = (txb as Transaction & { getData?: () => { gasData?: { budget?: string | number | bigint } } }).getData?.();
       const rawBudget = txData?.gasData?.budget != null ? BigInt(txData.gasData.budget) : null;
@@ -191,6 +174,8 @@ export async function executeTransactionWithFinalization(
       }
 
       txb.setGasPayment([gasCoinData]);
+      }
+
       const kindBytes = await (txb as Transaction & { build: (opts: { onlyTransactionKind?: boolean }) => Promise<Uint8Array> }).build({ onlyTransactionKind: true });
       const gasBudget = (txb as Transaction & { getData?: () => { gasData?: { budget?: number } } }).getData?.()?.gasData?.budget ?? 50_000_000;
       const built = await platformSonarClient.buildTransaction({

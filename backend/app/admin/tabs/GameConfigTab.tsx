@@ -1,6 +1,7 @@
 // ==========================================
 // Admin Page - Game Config Management Tab
-// Manage pack configurations, thresholds, and other game settings
+// Manage tournament creation fee, play threshold, and badge settings.
+// Credits and tickets are initialized from Inventory Management.
 // ==========================================
 
 'use client';
@@ -29,18 +30,6 @@ type StoreSku = {
   active?: boolean;
   bundleLines?: Array<{ balanceKey: string; amount: number }>;
 };
-
-function parseSkuDisplayName(sku: StoreSku, fallbackId: string): string {
-  const additionalData = typeof sku?.additionalData === 'string' ? sku.additionalData : '';
-  try {
-    const j = JSON.parse(additionalData) as { name?: string };
-    if (typeof j?.name === 'string' && j.name.trim()) return j.name.trim();
-  } catch {
-    /* ignore */
-  }
-  const desc = typeof sku?.description === 'string' ? sku.description.trim() : '';
-  return desc || fallbackId;
-}
 
 interface BadgeConfig {
   storeDiscounts: number[];
@@ -107,7 +96,7 @@ export function GameConfigTab({
   adminAddress,
   styles,
 }: GameConfigTabProps) {
-  const [activeSection, setActiveSection] = useState<'credits' | 'tournament-tickets' | 'thresholds' | 'badges'>('credits');
+  const [activeSection, setActiveSection] = useState<'tournament-tickets' | 'thresholds' | 'badges'>('tournament-tickets');
   const [config, setConfig] = useState<GameConfig | null>(null);
   const [platformDebug, setPlatformDebug] = useState<PlatformAppConfigDebug | null>(null);
   const [loading, setLoading] = useState(false);
@@ -130,15 +119,6 @@ export function GameConfigTab({
     minTokenBalanceMews: 250000, // Default: 250,000 MEWS (human-readable, will be converted to raw with 6 decimals)
   });
   const [thresholdUpdateResult, setThresholdUpdateResult] = useState<{
-    success: boolean;
-    message?: string;
-    error?: string;
-  } | null>(null);
-
-  // Tournament ticket bundles are Stockroom SKUs now (no packType UI here).
-  const [editingTicketBundle, setEditingTicketBundle] = useState<number | null>(null);
-  const [ticketBundleForm, setTicketBundleForm] = useState<any>(null);
-  const [ticketBundleUpdateResult, setTicketBundleUpdateResult] = useState<{
     success: boolean;
     message?: string;
     error?: string;
@@ -179,11 +159,7 @@ export function GameConfigTab({
     error?: string;
   } | null>(null);
 
-  // Initialize defaults (credits, ticket bundles, badges)
-  const [initCreditsLoading, setInitCreditsLoading] = useState(false);
-  const [initCreditsResult, setInitCreditsResult] = useState<{ success: boolean; message?: string; digest?: string; error?: string; viaPlatform?: boolean } | null>(null);
-  const [initTicketsLoading, setInitTicketsLoading] = useState(false);
-  const [initTicketsResult, setInitTicketsResult] = useState<{ success: boolean; message?: string; digest?: string; error?: string } | null>(null);
+  // Initialize badge defaults
   const [initBadgesLoading, setInitBadgesLoading] = useState(false);
   const [initBadgesResult, setInitBadgesResult] = useState<{ success: boolean; message?: string; digest?: string; error?: string } | null>(null);
 
@@ -192,12 +168,6 @@ export function GameConfigTab({
   const [addPackForm, setAddPackForm] = useState({ packType: 5, priceUsdCents: 500, games: 60, name: '', description: '' });
   const [addPackResult, setAddPackResult] = useState<{ success: boolean; message?: string; error?: string } | null>(null);
   const [deletePackResult, setDeletePackResult] = useState<{ success: boolean; message?: string; error?: string } | null>(null);
-
-  // Add ticket bundle
-  const [showAddTicketBundle, setShowAddTicketBundle] = useState(false);
-  const [addTicketBundleForm, setAddTicketBundleForm] = useState({ quantity: 10, priceUsdCents: 800, name: '', description: '' });
-  const [addTicketBundleResult, setAddTicketBundleResult] = useState<{ success: boolean; message?: string; error?: string } | null>(null);
-  const [deleteTicketBundleResult, setDeleteTicketBundleResult] = useState<{ success: boolean; message?: string; error?: string } | null>(null);
 
   // Load config on mount
   useEffect(() => {
@@ -211,13 +181,16 @@ export function GameConfigTab({
     setError(null);
     setOnChainConfigError(null);
     try {
-      const apiUrl = getApiUrl('api/game-config');
+      // Admin GET force-refreshes platform Helm fill (public /api/game-config can stay stale for hours).
+      const apiUrl = getApiUrl('api/game-config/admin');
       const response = await fetch(apiUrl);
       const data = await response.json();
 
       if (data.success && data.config) {
         setConfig(data.config);
         setPlatformDebug(data.platformDebug ?? null);
+        setOnChainConfigConfigured(true);
+        setOnChainConfigError(null);
         // Initialize threshold form with current value (convert from raw to human-readable)
         if (data.config.minTokenBalance !== undefined) {
           setThresholdForm({ minTokenBalanceMews: rawToMews(data.config.minTokenBalance) });
@@ -238,29 +211,8 @@ export function GameConfigTab({
       } else {
         setError(data.error || 'Failed to load config');
         setPlatformDebug(null);
-      }
-
-      // Also check whether the on-chain game config is configured (registry + admin cap)
-      // This endpoint is safe to call without auth and will return { configured: boolean }.
-      try {
-        const thresholdApiUrl = getApiUrl('api/game-config/admin/threshold');
-        const thresholdResp = await fetch(thresholdApiUrl);
-        const thresholdData = await thresholdResp.json().catch(() => null);
-        if (thresholdData && typeof thresholdData.configured === 'boolean') {
-          setOnChainConfigConfigured(thresholdData.configured);
-          if (!thresholdData.configured) {
-            setOnChainConfigError(
-              thresholdData.error ||
-                'On-chain game config is not configured (missing registry/admin capability IDs).'
-            );
-          }
-        } else {
-          // Unknown shape (older backend) – don't block UI, but don't claim it's configured either.
-          setOnChainConfigConfigured(null);
-        }
-      } catch (e: any) {
-        setOnChainConfigConfigured(null);
-        setOnChainConfigError(e?.message || 'Failed to check on-chain game config status');
+        setOnChainConfigConfigured(false);
+        setOnChainConfigError(data.error || 'Game config is not available.');
       }
     } catch (err: any) {
       setError(err.message || 'Failed to load config');
@@ -433,83 +385,6 @@ export function GameConfigTab({
     return Math.round(mews * 1_000_000);
   };
 
-  const startEditTicketBundle = (bundle: TicketBundle, index: number) => {
-    setEditingTicketBundle(index);
-    setTicketBundleForm({ ...bundle });
-    setTicketBundleUpdateResult(null);
-  };
-
-  const cancelTicketBundleEdit = () => {
-    setEditingTicketBundle(null);
-    setTicketBundleForm({
-      quantity: 1,
-      priceUsdCents: 100,
-      name: '',
-      description: '',
-    });
-    setTicketBundleUpdateResult(null);
-  };
-
-  const handleUpdateTicketBundle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canWriteOnChain) {
-      setTicketBundleUpdateResult({
-        success: false,
-        error: onChainConfigError || 'On-chain game config is not configured on this network.',
-      });
-      return;
-    }
-    if (!isAdminWalletConnected || !connectedAddress) {
-      setTicketBundleUpdateResult({
-        success: false,
-        error: 'Admin wallet must be connected',
-      });
-      return;
-    }
-
-    setLoading(true);
-    setTicketBundleUpdateResult(null);
-    setError(null);
-
-    try {
-      const apiUrl = getApiUrl('api/game-config/admin/ticket-bundle');
-      const response = await fetch(apiUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          ...ticketBundleForm,
-          ...(ticketBundleForm.packType != null && ticketBundleForm.packType >= 10 ? { packType: ticketBundleForm.packType } : {}),
-          adminWalletAddress: connectedAddress,
-        }),
-      });
-
-      const data = await response.json();
-
-      if (data.success) {
-        setTicketBundleUpdateResult({
-          success: true,
-          message: data.message || 'Ticket bundle updated successfully',
-        });
-        setEditingTicketBundle(null);
-        await loadConfig();
-      } else {
-        setTicketBundleUpdateResult({
-          success: false,
-          error: data.error || 'Failed to update ticket bundle',
-        });
-      }
-    } catch (err: any) {
-      setTicketBundleUpdateResult({
-        success: false,
-        error: err.message || 'Failed to update ticket bundle',
-      });
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleAddPack = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canWriteOnChain || !isAdminWalletConnected || !connectedAddress) {
@@ -560,61 +435,6 @@ export function GameConfigTab({
       }
     } catch (err: any) {
       setDeletePackResult({ success: false, error: err.message || 'Failed to remove pack' });
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleAddTicketBundle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canWriteOnChain || !isAdminWalletConnected || !connectedAddress) {
-      setAddTicketBundleResult({ success: false, error: 'On-chain config required and admin wallet connected.' });
-      return;
-    }
-    setLoading(true);
-    setAddTicketBundleResult(null);
-    try {
-      const res = await fetch(getApiUrl('api/game-config/admin/ticket-bundle'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...addTicketBundleForm, adminWalletAddress: connectedAddress }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        setAddTicketBundleResult({ success: true, message: data.message });
-        setShowAddTicketBundle(false);
-        setAddTicketBundleForm({ quantity: 10, priceUsdCents: 800, name: '', description: '' });
-        await loadConfig();
-      } else {
-        setAddTicketBundleResult({ success: false, error: data.error || 'Failed to add ticket bundle' });
-      }
-    } catch (err: any) {
-      setAddTicketBundleResult({ success: false, error: err.message || 'Failed to add ticket bundle' });
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDeleteTicketBundle = async (packType: number) => {
-    if (!canWriteOnChain || !isAdminWalletConnected || !connectedAddress) {
-      setDeleteTicketBundleResult({ success: false, error: 'On-chain config required and admin wallet connected.' });
-      return;
-    }
-    if (!confirm(`Remove this ticket bundle? This cannot be undone.`)) return;
-    setLoading(true);
-    setDeleteTicketBundleResult(null);
-    try {
-      const url = `${getApiUrl('api/game-config/admin/pack')}?packType=${packType}&adminWalletAddress=${encodeURIComponent(connectedAddress)}`;
-      const res = await fetch(url, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.success) {
-        setDeleteTicketBundleResult({ success: true, message: data.message });
-        await loadConfig();
-      } else {
-        setDeleteTicketBundleResult({ success: false, error: data.error || 'Failed to remove ticket bundle' });
-      }
-    } catch (err: any) {
-      setDeleteTicketBundleResult({ success: false, error: err.message || 'Failed to remove ticket bundle' });
     } finally {
       setLoading(false);
     }
@@ -804,65 +624,6 @@ export function GameConfigTab({
     }
   };
 
-  const handleInitializeCredits = async () => {
-    if (!isAdminWalletConnected || !connectedAddress) return;
-    setInitCreditsLoading(true);
-    setInitCreditsResult(null);
-    try {
-      const response = await fetch(getApiUrl('api/game-config/admin/initialize/credits'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          adminWalletAddress: connectedAddress,
-          includePricing: false,
-        }),
-      });
-      const data = await response.json();
-      if (data.success) {
-        setInitCreditsResult({
-          success: true,
-          message: data.message,
-          digest: data.digest,
-          viaPlatform: data.viaPlatform,
-        });
-        await loadConfig();
-      } else {
-        setInitCreditsResult({ success: false, error: data.error || 'Initialize failed' });
-      }
-    } catch (err: any) {
-      setInitCreditsResult({ success: false, error: err.message || 'Initialize failed' });
-    } finally {
-      setInitCreditsLoading(false);
-    }
-  };
-
-  const handleInitializeTickets = async () => {
-    if (!isAdminWalletConnected || !connectedAddress) return;
-    setInitTicketsLoading(true);
-    setInitTicketsResult(null);
-    try {
-      const response = await fetch(getApiUrl('api/game-config/admin/initialize/ticket-bundles'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          adminWalletAddress: connectedAddress,
-          includePricing: false,
-        }),
-      });
-      const data = await response.json();
-      if (data.success) {
-        setInitTicketsResult({ success: true, message: data.message, digest: data.digest });
-        await loadConfig();
-      } else {
-        setInitTicketsResult({ success: false, error: data.error || 'Initialize failed' });
-      }
-    } catch (err: any) {
-      setInitTicketsResult({ success: false, error: err.message || 'Initialize failed' });
-    } finally {
-      setInitTicketsLoading(false);
-    }
-  };
-
   const handleInitializeBadges = async () => {
     if (!isAdminWalletConnected || !connectedAddress) return;
     setInitBadgesLoading(true);
@@ -891,23 +652,6 @@ export function GameConfigTab({
     <>
       {/* Section Tabs */}
       <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '2rem', borderBottom: `2px solid ${styles.border}` }}>
-        <button
-          type="button"
-          onClick={() => setActiveSection('credits')}
-          style={{
-            padding: '0.75rem 1.5rem',
-            backgroundColor: activeSection === 'credits' ? styles.buttonPrimary : styles.bgSecondary,
-            color: activeSection === 'credits' ? 'white' : styles.text,
-            border: 'none',
-            borderBottom: activeSection === 'credits' ? `3px solid ${styles.buttonPrimary}` : '3px solid transparent',
-            borderRadius: '4px 4px 0 0',
-            cursor: 'pointer',
-            fontWeight: 'bold',
-            fontSize: '1rem',
-          }}
-        >
-          💳 Credits
-        </button>
         <button
           type="button"
           onClick={() => setActiveSection('tournament-tickets')}
@@ -989,7 +733,7 @@ export function GameConfigTab({
           >
             <strong>⚠️ Game config (v2 platform) not set up:</strong>{' '}
             {onChainConfigError ||
-              'Set PLATFORM_BACKEND_URL, ECOSYSTEM_ID, APP_ID, and APP_CAPABILITY_OBJECT_ID in .env, then run Initialize (defaults).'}
+              'Set PLATFORM_BACKEND_URL, ECOSYSTEM_ID, APP_ID, and APP_CAPABILITY_OBJECT_ID in .env. Initialize credits and tickets from Inventory Management.'}
           </div>
         )}
 
@@ -1069,95 +813,6 @@ export function GameConfigTab({
         )}
       </div>
 
-      {/* Credits Section */}
-      {activeSection === 'credits' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-
-          <div className="admin-section">
-            <div className="admin-section-header">
-              <h2 className="admin-section-title">💳 Credits Configuration</h2>
-            </div>
-            <p style={{ color: styles.textSecondary, marginBottom: '1rem', fontSize: '0.9rem' }}>
-              Credit pricing is managed in Stockroom. This screen shows a read-only preview of the Stockroom SKU map used by the game.
-            </p>
-
-            {canWriteOnChain && (
-              <div style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  onClick={handleInitializeCredits}
-                  disabled={initCreditsLoading || !isAdminWalletConnected}
-                  style={{
-                    padding: '0.5rem 1rem',
-                    backgroundColor: initCreditsLoading || !isAdminWalletConnected ? styles.buttonDisabled : '#2E7D32',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: '4px',
-                    cursor: initCreditsLoading || !isAdminWalletConnected ? 'not-allowed' : 'pointer',
-                    fontWeight: 'bold',
-                  }}
-                >
-                  {initCreditsLoading ? 'Initializing...' : 'Initialize (defaults)'}
-                </button>
-                {initCreditsResult && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    <span style={{
-                      padding: '0.5rem 0.75rem',
-                      background: initCreditsResult.success ? styles.bgSuccess : styles.bgError,
-                      color: initCreditsResult.success ? styles.textSuccess : styles.textError,
-                      borderRadius: '4px',
-                      fontSize: '0.9rem',
-                    }}>
-                      {initCreditsResult.success ? `✅ ${initCreditsResult.message}` : `❌ ${initCreditsResult.error}`}
-                    </span>
-                    {initCreditsResult.success && initCreditsResult.viaPlatform && (
-                      <span style={{ fontSize: '0.85rem', color: styles.textSecondary }}>
-                        If credit packs don&apos;t appear below: ensure <strong>ECOSYSTEM_ID</strong> and <strong>APP_ID</strong> in the game backend <code>.env</code> exactly match the <code>--ecosystem-id</code> and <code>--app-id</code> used when you ran <code>register-and-mint-app-admin-cap.js</code> (the App Capability stores those; writes use the cap&apos;s identity).
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Credit pack editing removed: pricing is managed in Stockroom */}
-
-        <div
-          style={{
-            padding: '1rem',
-            background: styles.bgTertiary,
-            borderRadius: '4px',
-            border: `1px solid ${styles.border}`,
-          }}
-        >
-          <div style={{ fontWeight: 700, marginBottom: '0.25rem' }}>Store pricing is managed in Stockroom</div>
-          <div style={{ color: styles.textSecondary, fontSize: '0.9rem' }}>
-            This screen no longer uses <code>packType</code>. Source of truth is the Stockroom SKU map (item listings + bundle offers).
-            Use the <strong>Stockroom</strong> tab to edit prices.
-          </div>
-          <div style={{ marginTop: '0.75rem', display: 'grid', gap: '0.35rem', fontSize: '0.9rem' }}>
-            {config?.storeSkus ? (() => {
-              const rows = Object.entries(config.storeSkus)
-                .filter(([id, sku]) => (id === 'credits' || id.startsWith('credit_pack_')) && Number((sku as any)?.priceUsdCents ?? 0) > 0)
-                .slice(0, 30);
-              if (rows.length === 0) {
-                return <div style={{ color: styles.textSecondary }}>No credit SKUs configured in Stockroom.</div>;
-              }
-              return rows.map(([id, sku]) => (
-                <div key={`sku-${id}`} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem' }}>
-                  <div style={{ fontWeight: 600 }}>{parseSkuDisplayName(sku, id)}</div>
-                  <div style={{ color: styles.textSecondary }}>
-                    ${(((sku?.priceUsdCents ?? 0) as number) / 100).toFixed(2)}
-                  </div>
-                </div>
-              ));
-            })() : null}
-          </div>
-        </div>
-          </div>
-        </div>
-      )}
-
       {/* Tournament Config Section */}
       {activeSection === 'tournament-tickets' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
@@ -1169,325 +824,6 @@ export function GameConfigTab({
             onChainUnavailableMessage={onChainConfigError || 'On-chain game config is not configured on this network.'}
           />
 
-          <div className="admin-section">
-            <div className="admin-section-header">
-              <h2 className="admin-section-title">🎫 Tournament Tickets</h2>
-            </div>
-            <p style={{ color: styles.textSecondary, marginBottom: '1rem', fontSize: '0.9rem' }}>
-              Tickets are an individual item in Provisions. Pricing is managed in Stockroom (base listing for <code>tickets</code>). Bundle/packs are disabled while tickets are validated.
-            </p>
-
-            {canWriteOnChain && (
-              <div style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  onClick={handleInitializeTickets}
-                  disabled={initTicketsLoading || !isAdminWalletConnected}
-                  style={{
-                    padding: '0.5rem 1rem',
-                    backgroundColor: initTicketsLoading || !isAdminWalletConnected ? styles.buttonDisabled : '#2E7D32',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: '4px',
-                    cursor: initTicketsLoading || !isAdminWalletConnected ? 'not-allowed' : 'pointer',
-                    fontWeight: 'bold',
-                  }}
-                >
-                  {initTicketsLoading ? 'Initializing...' : 'Initialize (defaults)'}
-                </button>
-                {/* Ticket bundle editing removed: pricing is managed in Stockroom */}
-                {initTicketsResult && (
-                  <span style={{
-                    padding: '0.5rem 0.75rem',
-                    background: initTicketsResult.success ? styles.bgSuccess : styles.bgError,
-                    color: initTicketsResult.success ? styles.textSuccess : styles.textError,
-                    borderRadius: '4px',
-                    fontSize: '0.9rem',
-                  }}>
-                    {initTicketsResult.success ? `✅ ${initTicketsResult.message}` : `❌ ${initTicketsResult.error}`}
-                  </span>
-                )}
-                {/* Ticket bundle result banners removed */}
-              </div>
-            )}
-
-            {false && showAddTicketBundle && canWriteOnChain && (
-              <form onSubmit={handleAddTicketBundle} style={{
-                padding: '1rem',
-                background: styles.bgSecondary,
-                borderRadius: '4px',
-                border: `1px solid ${styles.border}`,
-                marginBottom: '1rem',
-              }}>
-                <h4 style={{ margin: '0 0 0.75rem', color: styles.heading }}>New ticket bundle</h4>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '0.75rem' }}>
-                  <div>
-                    <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 'bold' }}>Quantity (tickets)</label>
-                    <input type="number" min={1} value={addTicketBundleForm.quantity} onChange={(e) => setAddTicketBundleForm({ ...addTicketBundleForm, quantity: parseInt(e.target.value, 10) || 1 })} required style={{ width: '100%', padding: '0.5rem', background: styles.inputBg, border: `1px solid ${styles.border}`, borderRadius: '4px', color: styles.text }} />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 'bold' }}>Price (USD cents)</label>
-                    <input type="number" min={1} value={addTicketBundleForm.priceUsdCents} onChange={(e) => setAddTicketBundleForm({ ...addTicketBundleForm, priceUsdCents: parseInt(e.target.value, 10) || 0 })} required style={{ width: '100%', padding: '0.5rem', background: styles.inputBg, border: `1px solid ${styles.border}`, borderRadius: '4px', color: styles.text }} />
-                  </div>
-                  <div style={{ gridColumn: '1 / -1' }}>
-                    <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 'bold' }}>Name</label>
-                    <input type="text" value={addTicketBundleForm.name} onChange={(e) => setAddTicketBundleForm({ ...addTicketBundleForm, name: e.target.value })} required style={{ width: '100%', padding: '0.5rem', background: styles.inputBg, border: `1px solid ${styles.border}`, borderRadius: '4px', color: styles.text }} />
-                  </div>
-                  <div style={{ gridColumn: '1 / -1' }}>
-                    <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 'bold' }}>Description</label>
-                    <textarea value={addTicketBundleForm.description} onChange={(e) => setAddTicketBundleForm({ ...addTicketBundleForm, description: e.target.value })} required rows={2} style={{ width: '100%', padding: '0.5rem', background: styles.inputBg, border: `1px solid ${styles.border}`, borderRadius: '4px', color: styles.text }} />
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: '0.5rem' }}>
-                  <button type="submit" disabled={loading} style={{ padding: '0.5rem 1rem', backgroundColor: styles.buttonPrimary, color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}>Add bundle</button>
-                  <button type="button" onClick={() => { setShowAddTicketBundle(false); setAddTicketBundleResult(null); }} style={{ padding: '0.5rem 1rem', background: styles.bgTertiary, color: styles.text, border: `1px solid ${styles.border}`, borderRadius: '4px', cursor: 'pointer' }}>Cancel</button>
-                </div>
-              </form>
-            )}
-
-            {false && (config?.ticketBundles?.length ?? 0) > 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                {(config?.ticketBundles ?? []).map((bundle, idx) => (
-                  <div
-                    key={`ticket-bundle-${idx}`}
-                    style={{
-                      padding: '1.5rem',
-                      background: styles.bgSecondary,
-                      borderRadius: '4px',
-                      border: `1px solid ${styles.border}`,
-                    }}
-                  >
-                    {editingTicketBundle === idx ? (
-                      <form onSubmit={handleUpdateTicketBundle}>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1rem' }}>
-                          <div>
-                            <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold' }}>
-                              Quantity:
-                            </label>
-                            <input
-                              type="number"
-                              value={ticketBundleForm.quantity}
-                              disabled
-                              style={{
-                                width: '100%',
-                                padding: '0.5rem',
-                                background: styles.inputBg,
-                                border: `1px solid ${styles.border}`,
-                                borderRadius: '4px',
-                                color: styles.textSecondary,
-                              }}
-                            />
-                          </div>
-                          <div>
-                            <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold' }}>
-                              Name:
-                            </label>
-                            <input
-                              type="text"
-                              value={ticketBundleForm.name}
-                              onChange={(e) => setTicketBundleForm({ ...ticketBundleForm, name: e.target.value })}
-                              required
-                              style={{
-                                width: '100%',
-                                padding: '0.5rem',
-                                background: styles.inputBg,
-                                border: `1px solid ${styles.border}`,
-                                borderRadius: '4px',
-                                color: styles.text,
-                              }}
-                            />
-                          </div>
-                          <div>
-                            <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold' }}>
-                              Price (USD Cents):
-                            </label>
-                            <input
-                              type="number"
-                              value={ticketBundleForm.priceUsdCents}
-                              onChange={(e) => setTicketBundleForm({ ...ticketBundleForm, priceUsdCents: parseInt(e.target.value) || 0 })}
-                              required
-                              min="1"
-                              style={{
-                                width: '100%',
-                                padding: '0.5rem',
-                                background: styles.inputBg,
-                                border: `1px solid ${styles.border}`,
-                                borderRadius: '4px',
-                                color: styles.text,
-                              }}
-                            />
-                            <small style={{ color: styles.textSecondary }}>
-                              ${(ticketBundleForm.priceUsdCents / 100).toFixed(2)}
-                            </small>
-                          </div>
-                        </div>
-                        <div style={{ marginBottom: '1rem' }}>
-                          <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold' }}>
-                            Description:
-                          </label>
-                          <textarea
-                            value={ticketBundleForm.description}
-                            onChange={(e) => setTicketBundleForm({ ...ticketBundleForm, description: e.target.value })}
-                            required
-                            rows={2}
-                            style={{
-                              width: '100%',
-                              padding: '0.5rem',
-                              background: styles.inputBg,
-                              border: `1px solid ${styles.border}`,
-                              borderRadius: '4px',
-                              color: styles.text,
-                              resize: 'vertical',
-                            }}
-                          />
-                        </div>
-
-                        {ticketBundleUpdateResult && (
-                          <div
-                            style={{
-                              padding: '0.75rem',
-                              background: ticketBundleUpdateResult.success ? styles.bgSuccess : styles.bgError,
-                              borderRadius: '4px',
-                              marginBottom: '1rem',
-                              border: `1px solid ${ticketBundleUpdateResult.success ? styles.borderSuccess : styles.borderError}`,
-                              color: ticketBundleUpdateResult.success ? styles.textSuccess : styles.textError,
-                              fontSize: '0.9rem',
-                            }}
-                          >
-                            {ticketBundleUpdateResult.success ? (
-                              <strong>✅ {ticketBundleUpdateResult.message}</strong>
-                            ) : (
-                              <strong>❌ {ticketBundleUpdateResult.error}</strong>
-                            )}
-                          </div>
-                        )}
-
-                        <div style={{ display: 'flex', gap: '1rem' }}>
-                          <button
-                            type="submit"
-                            disabled={loading || !isAdminWalletConnected}
-                            style={{
-                              padding: '0.75rem 1.5rem',
-                              backgroundColor: loading ? styles.buttonDisabled : styles.buttonPrimary,
-                              color: 'white',
-                              border: 'none',
-                              borderRadius: '4px',
-                              cursor: loading ? 'not-allowed' : 'pointer',
-                              fontWeight: 'bold',
-                            }}
-                          >
-                            {loading ? 'Updating...' : '💾 Save Changes'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={cancelTicketBundleEdit}
-                            disabled={loading}
-                            style={{
-                              padding: '0.75rem 1.5rem',
-                              backgroundColor: styles.bgTertiary,
-                              color: styles.text,
-                              border: `1px solid ${styles.border}`,
-                              borderRadius: '4px',
-                              cursor: loading ? 'not-allowed' : 'pointer',
-                            }}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    ) : (
-                      <div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', marginBottom: '1rem' }}>
-                          <div>
-                            <h4 style={{ margin: 0, color: styles.heading }}>
-                              {bundle.name} ({bundle.quantity} tickets)
-                            </h4>
-                            <p style={{ margin: '0.5rem 0', color: styles.textSecondary }}>
-                              {bundle.description}
-                            </p>
-                          </div>
-                          <div style={{ display: 'flex', gap: '0.5rem' }}>
-                            <button
-                              type="button"
-                              onClick={() => startEditTicketBundle(bundle, idx)}
-                              disabled={!isAdminWalletConnected}
-                              style={{
-                                padding: '0.5rem 1rem',
-                                backgroundColor: isAdminWalletConnected ? styles.buttonPrimary : styles.buttonDisabled,
-                                color: 'white',
-                                border: 'none',
-                                borderRadius: '4px',
-                                cursor: isAdminWalletConnected ? 'pointer' : 'not-allowed',
-                              }}
-                            >
-                              ✏️ Edit
-                            </button>
-                            {canWriteOnChain && isAdminWalletConnected && bundle.packType != null && (
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteTicketBundle(bundle.packType!)}
-                                disabled={loading}
-                                style={{
-                                  padding: '0.5rem 1rem',
-                                  backgroundColor: styles.bgError || '#5a2c2c',
-                                  color: 'white',
-                                  border: 'none',
-                                  borderRadius: '4px',
-                                  cursor: loading ? 'not-allowed' : 'pointer',
-                                }}
-                              >
-                                🗑️ Delete
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', fontSize: '0.9rem' }}>
-                          <div>
-                            <strong>Price:</strong> ${(bundle.priceUsdCents / 100).toFixed(2)} ({bundle.priceUsdCents} cents)
-                          </div>
-                          <div>
-                            <strong>Price per ticket:</strong> ${((bundle.priceUsdCents / bundle.quantity) / 100).toFixed(2)}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div
-                style={{
-                  padding: '1rem',
-                  background: styles.bgTertiary,
-                  borderRadius: '4px',
-                  border: `1px solid ${styles.border}`,
-                }}
-              >
-                <div style={{ fontWeight: 700, marginBottom: '0.25rem' }}>Ticket pricing is managed in Stockroom</div>
-                <div style={{ color: styles.textSecondary, fontSize: '0.9rem' }}>
-                  Use the <strong>Stockroom</strong> tab to set the price for <code>tickets</code>. Bundle/packs UI is intentionally disabled for now.
-                </div>
-                <div style={{ marginTop: '0.75rem', display: 'grid', gap: '0.35rem', fontSize: '0.9rem' }}>
-                  {config?.storeSkus ? (() => {
-                    const rows = Object.entries(config.storeSkus)
-                      .filter(([id, sku]) => (id === 'tickets' || id.startsWith('ticket_pack_')) && Number((sku as any)?.priceUsdCents ?? 0) > 0)
-                      .slice(0, 30);
-                    if (rows.length === 0) {
-                      return <div style={{ color: styles.textSecondary }}>No ticket SKUs configured in Stockroom.</div>;
-                    }
-                    return rows.map(([id, sku]) => (
-                      <div key={`ticket-sku-${id}`} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem' }}>
-                        <div style={{ fontWeight: 600 }}>{parseSkuDisplayName(sku, id)}</div>
-                        <div style={{ color: styles.textSecondary }}>
-                          ${(((sku?.priceUsdCents ?? 0) as number) / 100).toFixed(2)}
-                        </div>
-                      </div>
-                    ));
-                  })() : null}
-                </div>
-              </div>
-            )}
-          </div>
         </div>
       )}
 

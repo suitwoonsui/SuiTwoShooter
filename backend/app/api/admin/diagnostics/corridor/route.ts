@@ -18,6 +18,7 @@ function maskObjectId(objectId: string): string {
 }
 
 function detectApiKeySource(): string {
+  if (process.env.AQUEDUCT_API_KEY) return 'AQUEDUCT_API_KEY';
   if (process.env.PLATFORM_API_KEY) return 'PLATFORM_API_KEY';
   if (process.env.PLATFORM_ECOSYSTEM_API_KEY) return 'PLATFORM_ECOSYSTEM_API_KEY';
   if (process.env.APP_ID && process.env.ECOSYSTEM_ID) return 'ECOSYSTEM_<id>_APP_<app>_API_KEY';

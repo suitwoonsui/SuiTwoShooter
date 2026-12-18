@@ -37,12 +37,33 @@ function formatAddress(address) {
  */
 function formatPlayerName(entry) {
   if (!entry || typeof entry !== 'object') return '';
+  const stats = entry.stats && typeof entry.stats === 'object' ? entry.stats : {};
   const raw =
     (typeof entry.playerName === 'string' && entry.playerName) ||
     (typeof entry.displayName === 'string' && entry.displayName) ||
+    (typeof stats.playerName === 'string' && stats.playerName) ||
     '';
   const s = raw.trim();
   return s || '';
+}
+
+function leaderboardEntryStat(entry, field) {
+  if (!entry || typeof entry !== 'object') return 0;
+  const stats = entry.stats && typeof entry.stats === 'object' ? entry.stats : {};
+  const aliases = {
+    score: ['score', 'bestScore', 'totalScore'],
+    distance: ['distance', 'bestDistance', 'totalDistance'],
+    coins: ['coins', 'bestCoins', 'totalCoins'],
+    bossesDefeated: ['bossesDefeated', 'bestBossesDefeated', 'totalBossesDefeated'],
+    enemiesDefeated: ['enemiesDefeated', 'bestEnemiesDefeated', 'totalEnemiesDefeated'],
+    longestCoinStreak: ['longestCoinStreak', 'bestCoinStreak', 'totalCoinStreak'],
+  };
+  const keys = aliases[field] || [field];
+  for (let i = 0; i < keys.length; i++) {
+    const n = Number(entry[keys[i]] ?? stats[keys[i]]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
 }
 
 /**
@@ -73,5 +94,6 @@ if (typeof window !== 'undefined') {
   window.formatAddress = formatAddress;
   window.formatPlayerName = formatPlayerName;
   window.formatStatValue = formatStatValue;
+  window.leaderboardEntryStat = leaderboardEntryStat;
 }
 

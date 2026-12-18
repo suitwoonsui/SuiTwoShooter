@@ -37,7 +37,11 @@ export const POST = withApiHandler(
     const tier = Number.isFinite(badgeRow.tier) ? badgeRow.tier : 0;
 
     PlatformLogger.info('Background Insignia tier sync requested', { playerAddress, tier });
-    const res = await ensureInsigniaTierMatchesBadge(playerAddress, tier, { ...options, throwOnError: false });
+    const res = await ensureInsigniaTierMatchesBadge(playerAddress, tier, {
+      ...options,
+      throwOnError: false,
+      ...(badgeRow.badgeId ? { badgeObjectId: badgeRow.badgeId } : {}),
+    });
     PlatformLogger.info('Background Insignia tier sync completed', {
       playerAddress,
       tier,

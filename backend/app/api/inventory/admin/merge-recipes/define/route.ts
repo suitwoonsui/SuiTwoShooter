@@ -1,7 +1,7 @@
 // ==========================================
 // Inventory Merge Recipe Definition (Admin)
-// Source of truth: Aquifer definition storage (compressed base64 JSON).
-// Also syncs the recipe to Reservoir (register_merge_recipe) so player merges can execute.
+// Writes one craft recipe into Aquifer (reservoir_merge_recipe:<id>).
+// Player craft reads that key when it builds reservoir-craft.
 // ==========================================
 
 import { NextRequest } from 'next/server';
@@ -15,8 +15,9 @@ import {
   buildBatchViaChannel,
   platformTxClient,
   buildPlatformCallOptions,
+  getCatalogBuildOverrides,
+  getObjectGraphWriteParams,
 } from '@/lib/services/platform/client/platform-client';
-import { getCatalogBuildOverrides } from '@/lib/services/platform/client/platform-client';
 import { bcs } from '@mysten/bcs';
 
 export async function OPTIONS(request: NextRequest) {
@@ -120,6 +121,13 @@ export const POST = withApiHandler(async (request: NextRequest) => {
   const platformOptions = buildPlatformCallOptions(request, body);
   const adminWallet = getAdminWalletService();
   const senderAddress = adminWallet.getAddress();
+  const graph = getObjectGraphWriteParams();
+  if (!graph.definitionStoreObjectId?.startsWith('0x')) {
+    throw new PlatformError(
+      PlatformErrorCode.CONFIG_INVALID,
+      'AQUIFER_DEFINITIONS_OBJECT_ID_* is required in config/contracts.<network>.json for Aquifer definition writes.'
+    );
+  }
 
   const build = await buildBatchViaChannel(
     {
@@ -132,6 +140,9 @@ export const POST = withApiHandler(async (request: NextRequest) => {
             corridorAdminCapabilityObjectId: corridorAdminCapId,
             senderAddress,
             gasBudgetMist,
+            ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+            ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+            definitionStoreObjectId: graph.definitionStoreObjectId,
           },
         },
       ],

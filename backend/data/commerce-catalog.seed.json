@@ -1,0 +1,130 @@
+{
+  "ecosystemHandle": "suitwo",
+  "appHandle": "shooter",
+  "items": [
+    {
+      "itemId": "extra_lives",
+      "name": "Extra Lives",
+      "description": "Start with additional lives beyond the default 3",
+      "category": "defensive",
+      "icon": "❤️",
+      "levels": [
+        { "level": 1, "effect": "+1 life", "description": "Start with 4 total lives" },
+        { "level": 2, "effect": "+2 lives", "description": "Start with 5 total lives" },
+        { "level": 3, "effect": "+3 lives", "description": "Start with 6 total lives" }
+      ]
+    },
+    {
+      "itemId": "force_field",
+      "name": "Force Field Start",
+      "description": "Begin with an active force field",
+      "category": "defensive",
+      "icon": "🛡️",
+      "levels": [
+        { "level": 1, "effect": "Level 1 force field", "description": "Level 1 force field at start" },
+        { "level": 2, "effect": "Level 2 force field", "description": "Level 2 force field at start" },
+        { "level": 3, "effect": "Level 3 force field", "description": "Level 3 force field at start" }
+      ]
+    },
+    {
+      "itemId": "orb_level",
+      "name": "Orb Level Start",
+      "description": "Begin with a higher magic orb level",
+      "category": "offensive",
+      "icon": "🔮",
+      "levels": [
+        { "level": 1, "effect": "Start at Level 2", "description": "Orb Level 2 at start" },
+        { "level": 2, "effect": "Start at Level 3", "description": "Orb Level 3 at start" },
+        { "level": 3, "effect": "Start at Level 4", "description": "Orb Level 4 at start" }
+      ]
+    },
+    {
+      "itemId": "coin_tractor_beam",
+      "name": "Coin Tractor Beam",
+      "description": "Pull coins toward the player",
+      "category": "utility",
+      "icon": "🧲",
+      "levels": [
+        { "level": 1, "effect": "4s / 30% range", "description": "Short tractor beam" },
+        { "level": 2, "effect": "6s / 60% range", "description": "Medium tractor beam" },
+        { "level": 3, "effect": "8s / 90% range", "description": "Long tractor beam" }
+      ]
+    },
+    {
+      "itemId": "slow_time",
+      "name": "Slow Time Power",
+      "description": "Slow game speed briefly",
+      "category": "tactical",
+      "icon": "⏱️",
+      "levels": [
+        { "level": 1, "effect": "4 seconds", "description": "Slow time 4s" },
+        { "level": 2, "effect": "6 seconds", "description": "Slow time 6s" },
+        { "level": 3, "effect": "8 seconds", "description": "Slow time 8s" }
+      ]
+    },
+    {
+      "itemId": "destroy_all",
+      "name": "Destroy All Enemies",
+      "description": "Destroy all enemies on screen",
+      "category": "tactical",
+      "icon": "💥",
+      "levels": []
+    },
+    {
+      "itemId": "boss_kill_shot",
+      "name": "Boss Kill Shot",
+      "description": "Instant kill the current boss",
+      "category": "tactical",
+      "icon": "🎯",
+      "levels": []
+    }
+  ],
+  "catalogOrder": [
+    "extra_lives:1",
+    "extra_lives:2",
+    "extra_lives:3",
+    "force_field:1",
+    "force_field:2",
+    "force_field:3",
+    "orb_level:1",
+    "orb_level:2",
+    "orb_level:3",
+    "coin_tractor_beam:1",
+    "coin_tractor_beam:2",
+    "coin_tractor_beam:3",
+    "slow_time:1",
+    "slow_time:2",
+    "slow_time:3",
+    "destroy_all",
+    "boss_kill_shot",
+    "credits",
+    "tickets"
+  ],
+  "offers": [
+    {
+      "offerId": "credits",
+      "offerType": 0,
+      "amount": 100,
+      "priceUsdCents": 499,
+      "description": "100 credits",
+      "provisionItemKey": "credits"
+    },
+    {
+      "offerId": "tickets",
+      "offerType": 0,
+      "amount": 5,
+      "priceUsdCents": 299,
+      "description": "5 tickets",
+      "provisionItemKey": "tickets"
+    }
+  ],
+  "listingPrices": {
+    "extra_lives": [99, 199, 299],
+    "force_field": [149, 249, 349],
+    "orb_level": [149, 249, 349],
+    "coin_tractor_beam": [99, 149, 199],
+    "slow_time": [99, 149, 199],
+    "destroy_all": [499],
+    "boss_kill_shot": [999]
+  }
+}

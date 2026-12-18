@@ -12,6 +12,21 @@ function itemKeyFromOfferId(rawOfferId: string): string | null {
   return key;
 }
 
+/** True when every saved id appears in `got` in the same relative order (extras allowed). */
+export function savedOrderReflectedInReadBack(want: string[], got: unknown): boolean {
+  if (!Array.isArray(got)) return false;
+  const wantIds = want.map((s) => String(s ?? '').trim()).filter(Boolean);
+  if (wantIds.length === 0) return false;
+  const gotIds = got.map((s) => String(s ?? '').trim()).filter(Boolean);
+  let from = 0;
+  for (const id of wantIds) {
+    const found = gotIds.indexOf(id, from);
+    if (found < 0) return false;
+    from = found + 1;
+  }
+  return true;
+}
+
 export function deriveItemOrderFromOfferOrder(offerOrder: unknown): string[] | null {
   if (!Array.isArray(offerOrder) || offerOrder.length === 0) return null;
   const seen = new Set<string>();

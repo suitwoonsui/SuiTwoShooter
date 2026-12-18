@@ -22,6 +22,7 @@ import {
   buildPlatformCallOptions,
   getCorridorCapabilityObjectIdFromEnv,
   getCorridorAdminCapabilityObjectIdFromEnv,
+  getObjectGraphWriteParams,
   getSonarClient,
   encodeDefinitionValue,
 } from '@/lib/services/platform/client/platform-client';
@@ -97,6 +98,13 @@ export const POST = withApiHandler(
       key: 'milestone_definitions',
     });
 
+    const graph = getObjectGraphWriteParams();
+    if (!graph.definitionStoreObjectId?.startsWith('0x')) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'AQUIFER_DEFINITIONS_OBJECT_ID_* is required in config/contracts.<network>.json for Aquifer definition writes.'
+      );
+    }
     const build = await buildBatchViaChannel(
       {
         operations: [
@@ -107,6 +115,9 @@ export const POST = withApiHandler(
               value,
               corridorAdminCapabilityObjectId: corridorAdminCapId,
               senderAddress: signerAddress,
+              ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+              ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+              definitionStoreObjectId: graph.definitionStoreObjectId,
             },
           },
         ],

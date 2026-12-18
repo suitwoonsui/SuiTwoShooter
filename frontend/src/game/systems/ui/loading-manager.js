@@ -94,6 +94,60 @@ const LoadingManager = {
   },
   
   /**
+   * Show the shared card with a stacked step list.
+   * @param {Array<{ id: string, label: string }>} steps
+   * @param {{ activeIds?: string[] }} [options] - Steps that are already running. Defaults to the first step.
+   */
+  beginSteps(steps, options) {
+    if (!Array.isArray(steps) || steps.length === 0) return;
+    const first = steps[0];
+    const activeIds = options && Array.isArray(options.activeIds) && options.activeIds.length
+      ? options.activeIds
+      : [first.id];
+    this.currentMessage = first.label;
+    this.isVisible = true;
+    if (typeof showLoadingModal === 'function') {
+      showLoadingModal(first.label, this.modalId);
+    }
+    if (typeof initLoadingModalStepList === 'function') {
+      initLoadingModalStepList(this.modalId, steps);
+    }
+    if (typeof setLoadingModalStepsActive === 'function') {
+      setLoadingModalStepsActive(this.modalId, activeIds);
+    } else if (typeof setLoadingModalActiveStep === 'function') {
+      setLoadingModalActiveStep(this.modalId, activeIds[0]);
+    }
+  },
+
+  /**
+   * Light every step that is in flight. Other running steps stay lit.
+   * @param {string[]} stepIds
+   */
+  activateSteps(stepIds) {
+    if (typeof setLoadingModalStepsActive === 'function') {
+      setLoadingModalStepsActive(this.modalId, stepIds);
+    }
+  },
+
+  /**
+   * @param {string} stepId
+   */
+  goToStep(stepId) {
+    if (typeof setLoadingModalActiveStep === 'function') {
+      setLoadingModalActiveStep(this.modalId, stepId);
+    }
+  },
+
+  /**
+   * @param {string} stepId
+   */
+  completeStep(stepId) {
+    if (typeof markLoadingModalStepDone === 'function') {
+      markLoadingModalStepDone(this.modalId, stepId);
+    }
+  },
+
+  /**
    * Reset loading state (for cleanup)
    */
   reset() {

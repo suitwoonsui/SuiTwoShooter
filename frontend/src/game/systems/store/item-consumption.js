@@ -132,6 +132,15 @@ async function fetchFreshBlockchainInventoryForConsumption(walletAddress) {
   return blockchainInventory;
 }
 
+const NON_LEVELED_INVENTORY_IDS = new Set(['destroy_all', 'boss_kill_shot']);
+
+/** Chain balance key for a selected stack. Single-SKU items are stored without a level suffix. */
+function inventoryBalanceKeyForSelection(itemId, level) {
+  if (NON_LEVELED_INVENTORY_IDS.has(itemId)) return itemId;
+  const actualLevel = level === true ? 1 : level;
+  return `${itemId}_${actualLevel}`;
+}
+
 /**
  * Build items to consume from current gameItemSelection and validate against inventory.
  * @param {string | null} walletAddress
@@ -145,9 +154,13 @@ async function validateGameItemSelectionAgainstInventory(walletAddress) {
   for (const [itemId, level] of Object.entries(gameItemSelection)) {
     if (level !== null && level !== false) {
       const actualLevel = level === true ? 1 : level;
-      const itemKey = `${itemId}_${actualLevel}`;
+      const itemKey = inventoryBalanceKeyForSelection(itemId, level);
+      const leveledKey = `${itemId}_${actualLevel}`;
 
       let count = blockchainInventory[itemKey] || 0;
+      if (count === 0 && itemKey !== leveledKey) {
+        count = blockchainInventory[leveledKey] || 0;
+      }
 
       if (count === 0 && typeof getItemCount === 'function') {
         count = getItemCount(itemId, actualLevel, walletAddress);
@@ -231,9 +244,10 @@ async function showItemConsumptionModal(options = {}) {
       return;
     }
     
-    // Update loading message (if loading modal is visible)
-    if (typeof updateLoadingModalMessage === 'function') {
-      updateLoadingModalMessage('Loading inventory... Please wait', 'gameStartLoadingModal');
+    if (typeof window.resumeGameStartLoading === 'function') {
+      window.resumeGameStartLoading('inventory');
+    } else if (typeof updateLoadingModalMessage === 'function') {
+      updateLoadingModalMessage('Loading inventory.', 'gameStartLoadingModal');
     }
     
     // Ensure store catalog is in state so getAllItems() works (user may not have opened Store yet)
@@ -281,7 +295,7 @@ async function showItemConsumptionModal(options = {}) {
     
     // Update loading message
     if (typeof updateLoadingModalMessage === 'function') {
-      updateLoadingModalMessage('Preparing item selection... Please wait', 'gameStartLoadingModal');
+      updateLoadingModalMessage('Starting the game.', 'gameStartLoadingModal');
     }
     
     // Create modal structure but keep it hidden until ready
@@ -446,7 +460,7 @@ function buildConsumptionItemsHTML(inventory) {
       html += `
         <div class="consumption-item-card" data-item-id="${item.id}">
           <div class="consumption-item-header">
-            <div class="consumption-item-icon">${item.icon}</div>
+            <div class="consumption-item-icon">${typeof storeIconForId === 'function' ? storeIconForId(item.id, item.icon) : (item.icon || '')}</div>
             <div class="consumption-item-info">
               <h3 class="consumption-item-name">${item.name}</h3>
               <p class="consumption-item-description">${item.description}</p>
@@ -563,12 +577,10 @@ async function confirmItemConsumption() {
   // Hide modal
   hideItemConsumptionModal();
   
-  // Show loading modal again for game initialization (with progress message)
-  if (typeof showLoadingModal === 'function') {
-    showLoadingModal('Preparing game with selected items... Please wait', 'gameStartLoadingModal');
-  } else if (typeof updateLoadingModalMessage === 'function') {
-    // If modal is already visible, just update the message
-    updateLoadingModalMessage('Preparing game with selected items... Please wait', 'gameStartLoadingModal');
+  if (typeof window.resumeGameStartLoading === 'function') {
+    window.resumeGameStartLoading('start');
+  } else if (typeof showLoadingModal === 'function') {
+    showLoadingModal('Starting the game.', 'gameStartLoadingModal');
   }
   
   // Resolve promise

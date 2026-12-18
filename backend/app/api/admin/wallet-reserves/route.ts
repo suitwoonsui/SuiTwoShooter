@@ -95,9 +95,10 @@ export const GET = withApiHandler(
 
     const coinOps: Array<{ id: string; method: string; params: Record<string, unknown> }> = [
       {
+        // Sonar listCoins returns no Coin<SUI> rows for this wallet. getBalance is the address total.
         id: 'sui',
-        method: 'getCoins',
-        params: { owner: address, coinType: '0x2::sui::SUI', limit: 50 },
+        method: 'getBalance',
+        params: { owner: address, coinType: '0x2::sui::SUI' },
       },
     ];
     if (mewsTokenTypeId) {
@@ -154,7 +155,10 @@ export const GET = withApiHandler(
       const row = batchById.get(opId);
       try {
         if (!row || !row.success) throw new Error(row && !row.success ? row.error : 'missing');
-        const bal = sumCoinBalances(row.data as CoinPage);
+        const bal =
+          opId === 'sui'
+            ? BigInt((row.data as { totalBalance?: string } | null)?.totalBalance ?? '0')
+            : sumCoinBalances(row.data as CoinPage);
         const isLow = bal < BigInt(minReserve);
         if (isLow) hasWarnings = true;
         reserves.push({

@@ -22,6 +22,12 @@ function onWalletConnected(address) {
     return;
   }
 
+  // Connect fires twice (the click and the wallet event). The second one waits.
+  const sameAddressLoad = window.GameDataFlowService.getActiveLoad(address);
+  if (sameAddressLoad) {
+    return sameAddressLoad;
+  }
+
   // Check for duplicate events
   const event = { type: 'connected', address };
   if (!window.GameDataFlowService._shouldProcessEvent(event)) {
@@ -30,17 +36,20 @@ function onWalletConnected(address) {
   
   console.log('🔄 [FLOW WALLET] Processing wallet connected event:', address);
   
-  // Clear any active loads for other addresses
   if (window.GameDataFlowService._activeLoads.size > 0) {
     console.log('🔄 [FLOW WALLET] Clearing active loads due to wallet change');
     window.GameDataFlowService.clearActiveLoads();
   }
   
   // Clear previous state
-  const badgeDisplay = document.getElementById('menuBadgeDisplay');
-  if (badgeDisplay) {
-    badgeDisplay.style.display = 'none';
-    badgeDisplay.innerHTML = '';
+  if (typeof window.clearBadgePlates === 'function') {
+    window.clearBadgePlates();
+  } else {
+    const badgeDisplay = document.getElementById('menuBadgeDisplay');
+    if (badgeDisplay) {
+      badgeDisplay.style.display = 'none';
+      badgeDisplay.innerHTML = '';
+    }
   }
   
   // Clear game pass display (credits and tickets) when wallet changes
@@ -60,18 +69,8 @@ function onWalletConnected(address) {
     window.PlayerInventoryCache._pendingGameOverRefetchAddress = null;
   }
 
-  // Prefetch credits/tickets as soon as we have the address.
-  // This is user balance data; fetch on wallet connect so store/game UI can show it immediately.
-  if (window.GamePassService && typeof window.GamePassService.getCreditsAndTickets === 'function') {
-    const gamePassPromise = window.GamePassService.getCreditsAndTickets(address, true);
-    window.__gamePassPrefetch = { address, promise: gamePassPromise, at: Date.now() };
-    gamePassPromise
-      .then((status) => {
-        if (!window._preloadedGamePassStatus) window._preloadedGamePassStatus = {};
-        window._preloadedGamePassStatus[address] = status;
-      })
-      .catch(() => {});
-  }
+  // Credits, tickets, badge, and entered tournaments load inside GameDataFlowService.load.
+  // Starting them here as well walked the same wallet twice.
 
   // Clear eligible milestones cache when wallet changes (force fresh fetch when user opens leaderboard)
   if (typeof window.clearEligibleMilestonesCache === 'function') {
@@ -86,22 +85,22 @@ function onWalletConnected(address) {
   if (typeof window.prefetchTournamentsIfStale === 'function') {
     window.prefetchTournamentsIfStale();
   }
-  if (typeof window.prefetchMyTournamentsIfStale === 'function') {
-    window.prefetchMyTournamentsIfStale();
-  }
-  if (typeof window.prefetchBadgeIfStale === 'function') {
-    window.prefetchBadgeIfStale();
-  }
 
   // Load game data (deduplication handled in load()); milestone progress also prefetches when load()
   // short-circuits without running _performLoad (see GameDataFlowService.load early returns).
-  return window.GameDataFlowService.load(address, { checkBadgeUpgrade: true })
+  if (typeof GameDataState !== 'undefined' && typeof GameDataState.setSkipAutoMintModal === 'function') {
+    GameDataState.setSkipAutoMintModal(false);
+  }
+  return window.GameDataFlowService.load(address, { checkBadgeUpgrade: true, offerMint: true })
     .finally(() => {
       if (typeof window.scheduleMilestoneProgressPrefetchAfterLoadingUi === 'function') {
         window.scheduleMilestoneProgressPrefetchAfterLoadingUi();
       }
       // Inventory should load after the session loading UI closes (avoid slowing login).
       try {
+        if (typeof window.prefetchMyTournamentsIfStale === 'function') {
+          window.prefetchMyTournamentsIfStale();
+        }
         if (typeof window.prefetchPlayerInventory === 'function') {
           setTimeout(() => window.prefetchPlayerInventory(address), 0);
         }
@@ -128,6 +127,8 @@ function onWalletDisconnected() {
   }
   
   console.log('🔄 [FLOW WALLET] Processing wallet disconnected event');
+  window.__revealMenuAfterMint = false;
+  window.__continueAfterMintOffer = null;
   
   // Clear any active loads and game pass prefetch
   window.GameDataFlowService.clearActiveLoads();
@@ -143,10 +144,14 @@ function onWalletDisconnected() {
     window.PlayerInventoryCache._pendingGameOverRefetchAddress = null;
   }
   
-  const badgeDisplay = document.getElementById('menuBadgeDisplay');
-  if (badgeDisplay) {
-    badgeDisplay.style.display = 'none';
-    badgeDisplay.innerHTML = '';
+  if (typeof window.clearBadgePlates === 'function') {
+    window.clearBadgePlates();
+  } else {
+    const badgeDisplay = document.getElementById('menuBadgeDisplay');
+    if (badgeDisplay) {
+      badgeDisplay.style.display = 'none';
+      badgeDisplay.innerHTML = '';
+    }
   }
   
   // Clear my-tournaments prefetch when wallet disconnects

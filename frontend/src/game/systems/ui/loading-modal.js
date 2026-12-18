@@ -10,15 +10,30 @@
  * @param {string} id - Optional custom modal ID (default: "loadingModal")
  * @returns {HTMLElement} The modal element
  */
-function showLoadingModal(message = 'Loading... Please wait', id = 'loadingModal') {
+function clearLoadingModalStepList(modal) {
+  if (!modal) return;
+  modal._loadingSteps = null;
+  modal._loadingDone = null;
+  modal._loadingActive = null;
+  const existing = modal.querySelector('.loading-modal-steps');
+  if (existing) existing.remove();
+}
+
+/**
+ * @param {string} [message]
+ * @param {string} [id]
+ * @param {{ keepSteps?: boolean }} [options] - keepSteps leaves an existing checklist in place (game-start resume).
+ */
+function showLoadingModal(message = 'Loading.', id = 'loadingModal', options) {
   console.log(`⏳ [LOADING MODAL] Showing loading modal: ${message}`);
+  const keepSteps = !!(options && options.keepSteps);
 
   // Check if modal already exists
   let modal = document.getElementById(id);
   if (modal) {
-    // Update message if provided
+    if (!keepSteps) clearLoadingModalStepList(modal);
     const messageElement = modal.querySelector('.loading-modal-message');
-    if (messageElement && message !== 'Loading... Please wait') {
+    if (messageElement && message && !(keepSteps && modal._loadingSteps && modal._loadingSteps.length)) {
       messageElement.textContent = message;
     }
     modal.classList.add('loading-modal-visible');
@@ -85,11 +100,11 @@ function removeLoadingModal(id = 'loadingModal') {
  */
 function updateLoadingModalMessage(message, id = 'loadingModal') {
   const modal = document.getElementById(id);
-  if (modal) {
-    const messageElement = modal.querySelector('.loading-modal-message');
-    if (messageElement) {
-      messageElement.textContent = message;
-    }
+  if (!modal) return;
+  if (modal._loadingSteps && modal._loadingSteps.length) return;
+  const messageElement = modal.querySelector('.loading-modal-message');
+  if (messageElement) {
+    messageElement.textContent = message;
   }
 }
 
@@ -106,6 +121,8 @@ function initLoadingModalStepList(modalId, steps) {
   if (!content) return;
 
   modal._loadingSteps = steps.slice();
+  modal._loadingDone = new Set();
+  modal._loadingActive = new Set();
 
   const existing = content.querySelector('.loading-modal-steps');
   if (existing) existing.remove();
@@ -125,7 +142,6 @@ function initLoadingModalStepList(modalId, steps) {
     const marker = document.createElement('span');
     marker.className = 'loading-modal-step-marker';
     marker.setAttribute('aria-hidden', 'true');
-    marker.textContent = '○';
 
     const label = document.createElement('span');
     label.className = 'loading-modal-step-label';
@@ -141,8 +157,7 @@ function initLoadingModalStepList(modalId, steps) {
 }
 
 /**
- * Highlight one step as active; previous steps in the list show done, later ones pending.
- * Updates the headline to match the active step. No-op if step id is not in the list.
+ * Sequential cursor: this step is the one running, earlier steps are done, later ones have not started.
  * @param {string} modalId
  * @param {string} activeStepId
  */
@@ -154,27 +169,87 @@ function setLoadingModalActiveStep(modalId, activeStepId) {
   const activeIdx = order.indexOf(activeStepId);
   if (activeIdx < 0) return;
 
-  const activeMeta = modal._loadingSteps[activeIdx];
-  const messageEl = modal.querySelector('.loading-modal-message');
-  if (messageEl && activeMeta && activeMeta.label) {
-    messageEl.textContent = `${activeMeta.label}…`;
-  }
+  modal._loadingDone = new Set(order.slice(0, activeIdx));
+  modal._loadingActive = new Set([activeStepId]);
+  applyLoadingModalStepVisuals(modal);
+}
 
-  const items = modal.querySelectorAll('.loading-modal-step');
-  items.forEach((li, i) => {
-    const marker = li.querySelector('.loading-modal-step-marker');
+/**
+ * Mark steps that are actually in flight. Several can be active at once.
+ * Does not mark other steps done. Steps already finished stay finished.
+ * @param {string} modalId
+ * @param {string[]} stepIds
+ */
+function setLoadingModalStepsActive(modalId, stepIds) {
+  const modal = document.getElementById(modalId);
+  if (!modal || !modal._loadingSteps || !Array.isArray(stepIds)) return;
+
+  const known = new Set(modal._loadingSteps.map((step) => step.id));
+  if (!modal._loadingDone) modal._loadingDone = new Set();
+  if (!modal._loadingActive) modal._loadingActive = new Set();
+
+  for (const stepId of stepIds) {
+    if (!known.has(stepId) || modal._loadingDone.has(stepId)) continue;
+    modal._loadingActive.add(stepId);
+  }
+  applyLoadingModalStepVisuals(modal);
+}
+
+/**
+ * Mark one step finished without changing which other steps are still running.
+ * @param {string} modalId
+ * @param {string} stepId
+ */
+function markLoadingModalStepDone(modalId, stepId) {
+  const modal = document.getElementById(modalId);
+  if (!modal || !modal._loadingSteps || !stepId) return;
+  if (!modal._loadingSteps.some((step) => step.id === stepId)) return;
+
+  if (!modal._loadingDone) modal._loadingDone = new Set();
+  modal._loadingDone.add(stepId);
+  if (modal._loadingActive) modal._loadingActive.delete(stepId);
+  applyLoadingModalStepVisuals(modal);
+}
+
+function loadingHeadlineFromLabels(labels) {
+  const clean = labels.map((label) => String(label || '').trim()).filter(Boolean);
+  if (clean.length === 0) return '';
+  if (clean.length === 1) return clean[0];
+  const bodies = clean.map((label) => label.replace(/\.$/, ''));
+  const lowered = bodies.map((body, index) => (
+    index === 0 ? body : body.charAt(0).toLowerCase() + body.slice(1)
+  ));
+  if (lowered.length === 2) return `${lowered[0]}, and ${lowered[1]}.`;
+  return `${lowered.slice(0, -1).join(', ')}, and ${lowered[lowered.length - 1]}.`;
+}
+
+function applyLoadingModalStepVisuals(modal) {
+  const done = modal._loadingDone || new Set();
+  const active = modal._loadingActive || new Set();
+  const activeLabels = [];
+  let lastDoneLabel = '';
+
+  modal.querySelectorAll('.loading-modal-step').forEach((li) => {
+    const id = li.dataset.stepId;
+    const labelEl = li.querySelector('.loading-modal-step-label');
+    const label = labelEl ? labelEl.textContent : '';
     li.classList.remove('loading-modal-step--pending', 'loading-modal-step--active', 'loading-modal-step--done');
-    if (i < activeIdx) {
+    if (done.has(id)) {
       li.classList.add('loading-modal-step--done');
-      if (marker) marker.textContent = '✓';
-    } else if (i === activeIdx) {
-      li.classList.add('loading-modal-step--active');
-      if (marker) marker.textContent = '⏳';
-    } else {
-      li.classList.add('loading-modal-step--pending');
-      if (marker) marker.textContent = '○';
+      if (label) lastDoneLabel = label;
+      return;
     }
+    if (active.has(id)) {
+      li.classList.add('loading-modal-step--active');
+      if (label) activeLabels.push(label);
+      return;
+    }
+    li.classList.add('loading-modal-step--pending');
   });
+
+  const messageEl = modal.querySelector('.loading-modal-message');
+  const headline = loadingHeadlineFromLabels(activeLabels) || lastDoneLabel;
+  if (messageEl && headline) messageEl.textContent = headline;
 }
 
 /** Short step list when re-opening an already-built store (inventory + balance + UI). */
@@ -183,9 +258,9 @@ function initStoreRefreshLoadingStepList() {
     ? window.MENU_PANEL_LOADING_MODAL_ID
     : 'menuPanelLoadingModal';
   initLoadingModalStepList(id, [
-    { id: 'refresh-inventory', label: 'Refreshing inventory' },
-    { id: 'refresh-balance', label: 'Updating wallet balance' },
-    { id: 'refresh-ui', label: 'Updating prices and cart' },
+    { id: 'refresh-inventory', label: 'Loading inventory.' },
+    { id: 'refresh-balance', label: 'Loading wallet balance.' },
+    { id: 'refresh-ui', label: 'Updating prices.' },
   ]);
   setLoadingModalActiveStep(id, 'refresh-inventory');
 }
@@ -198,6 +273,8 @@ if (typeof window !== 'undefined') {
   window.updateLoadingModalMessage = updateLoadingModalMessage;
   window.initLoadingModalStepList = initLoadingModalStepList;
   window.setLoadingModalActiveStep = setLoadingModalActiveStep;
+  window.setLoadingModalStepsActive = setLoadingModalStepsActive;
+  window.markLoadingModalStepDone = markLoadingModalStepDone;
   window.initStoreRefreshLoadingStepList = initStoreRefreshLoadingStepList;
 }
 

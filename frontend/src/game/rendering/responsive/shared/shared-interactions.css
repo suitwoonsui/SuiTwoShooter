@@ -5,12 +5,7 @@
 
 /* Front Page Interactions */
 .enter-game-btn:hover {
-  transform: translateY(-2px);
   box-shadow: 0 6px 20px rgba(77, 162, 255, 0.4);
-}
-
-.enter-game-btn:active {
-  transform: translateY(0);
 }
 
 /* Header Interactions */
@@ -51,26 +46,7 @@ canvas:hover {
   background: rgba(255, 255, 255, 0.15);
 }
 
-/* Name input modal buttons now use .menu-btn universal class */
-/* Button hover/active styles removed - using shared .menu-btn interactions */
-
-/* Menu Button Interactions */
-.menu-btn:hover::before {
-  left: 100%;
-}
-
-.menu-btn:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 20px rgba(77, 162, 255, 0.3);
-}
-
-.menu-btn:active {
-  transform: translateY(0);
-}
-
-.menu-btn.primary:hover {
-  box-shadow: 0 6px 20px rgba(77, 162, 255, 0.4);
-}
+/* Menu button hover lives in shared-ui-components.css. */
 
 /* Close Button Interactions */
 .close-btn:hover {

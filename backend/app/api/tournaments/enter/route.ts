@@ -5,15 +5,26 @@
 
 import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
-import { platformGamePassClient, getEcosystemIdFromRequest, buildPlatformCallOptions, buildBatchViaChannel, platformTxClient, getCorridorCapabilityObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { getEcosystemIdFromRequest, buildPlatformCallOptions, buildBatchViaChannel, platformTxClient, getCorridorCapabilityObjectIdFromEnv, getAppExecutorCapObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { resolveAppHoldingsObjectId, TICKET_UNIT_KEY } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { depositUniqueUnits, readMultiDomainVaultId } from '@/lib/services/tournament/unique-custody';
+import { availableTickets, readPlayerTickets } from '@/lib/services/platform/reservoir/ticket-units';
+import { getReservoirExecutorWalletForCapOwner } from '@/lib/services/wallet/executor/reservoir-executor-wallet';
 import { withApiHandler, getRequestBody, type ApiHandlerContext } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { PlatformValidators } from '@/lib/services/platform/validators/platform-validators';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { getConfig } from '@/config/config';
-import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { isStartProvisionItem, toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
 import { getTournamentService } from '@/lib/services/tournament/core/tournament-service';
+import { commitTournamentEntryMenuCopy } from '@/lib/cache/public-nonuser-data-cache';
+import { applyKnownHoldingsChange } from '@/lib/cache/commit-player-copy';
+
+function enterAlreadyOnChain(error: string): boolean {
+  const text = error.toLowerCase();
+  if (text.includes('already') && text.includes('enter')) return true;
+  return text.includes('::station::') && /,\s*32\s*\)/.test(text);
+}
 
 // Handle CORS preflight
 export async function OPTIONS(request: NextRequest) {
@@ -30,20 +41,23 @@ export const POST = withApiHandler(
       anchorSessionId: number;
       /** Optional start items to consume atomically with tournament entry (orb_level, extra_lives, force_field). */
       items?: Array<{ itemId: string; level: number; quantity: number }>;
-      ticketId?: number;  // Optional - will find a valid ticket if not provided
       ecosystemId?: string;
     }>(request);
 
-    const { playerAddress, tournamentObjectId, anchorSessionId, ticketId, items = [] } = body;
+    const { playerAddress, tournamentObjectId, anchorSessionId, items = [] } = body;
 
     // Hard gate: never allow entry into ended tournaments (or too-early upcoming ones).
-    // We do this server-side to prevent building an "enter" tx that would abort on-chain (and potentially waste UX / ticket ops).
+    // Entry spends the tournament's ticket fee as fungible unit key `tickets`.
+    let entryFeeTickets = 1;
+    let tournament: Awaited<ReturnType<ReturnType<typeof getTournamentService>['getTournament']>>['tournament'];
     try {
       const tRes = await getTournamentService().getTournament(tournamentObjectId);
       if (!tRes.success || !tRes.tournament) {
         throw new PlatformError(PlatformErrorCode.INVALID_INPUT, tRes.error || 'Tournament not found');
       }
       const t = tRes.tournament;
+      tournament = t;
+      entryFeeTickets = Math.max(1, Math.floor(Number(t.entryFeeTickets) || 1));
       const now = Date.now();
       // Use chain-derived start/end times from platform; status is derived locally in tournament-service.
       if (now < Number(t.startTime)) {
@@ -83,7 +97,7 @@ export const POST = withApiHandler(
           requestId,
           tournamentObjectId,
           anchorSessionId,
-          ticketIdProvided: ticketId != null,
+          entryFeeTickets,
           rawItemsCount: Array.isArray(items) ? items.length : 0,
         });
       }
@@ -128,7 +142,7 @@ export const POST = withApiHandler(
       anchorSessionId === null ||
       typeof anchorSessionId !== 'number' ||
       Number.isNaN(anchorSessionId) ||
-      anchorSessionId < 1
+      anchorSessionId < 0
     ) {
       PlatformLogger.warn('Tournament entry rejected: invalid anchorSessionId', {
         requestId,
@@ -136,12 +150,12 @@ export const POST = withApiHandler(
         tournamentObjectIdPrefix: typeof tournamentObjectId === 'string' ? `${tournamentObjectId.slice(0, 10)}...` : undefined,
         anchorSessionId,
         anchorSessionIdType: typeof (anchorSessionId as any),
-        hasTicketId: ticketId != null,
+        entryFeeTickets,
         itemsCount: Array.isArray(items) ? items.length : 0,
       });
       throw new PlatformError(
         PlatformErrorCode.INVALID_SESSION_ID,
-        'anchorSessionId is required and must be ≥ 1. Create it via POST /api/tournaments/create-anchor-session before calling enter.'
+        'anchorSessionId is required and must be 0 or greater. Create it via POST /api/tournaments/create-anchor-session before calling enter.'
       );
     }
 
@@ -152,44 +166,44 @@ export const POST = withApiHandler(
     // Same tournament: we skip if Station already has an entry row (see idempotency above).
     // On-chain enter_station still upserts participant data if invoked without the skip.
 
-    // If ticketId not provided, get available tickets from platform and choose highest value
-    let ticketIdToUse = ticketId;
     const platformOptions = buildPlatformCallOptions(request);
-
-    if (!ticketIdToUse || ticketIdToUse === 0) {
-      PlatformLogger.info('No ticket ID provided, fetching available tickets from platform', {
-        playerAddress,
-      });
-
-      const availableResult = await platformGamePassClient.getAvailableTicketUnits(playerAddress, platformOptions);
-
-      if (!availableResult.success) {
-        throw new PlatformError(
-          PlatformErrorCode.INVALID_ADDRESS,
-          availableResult.error || 'Failed to query available tickets'
-        );
-      }
-
-      const tickets = availableResult.tickets ?? [];
-      if (tickets.length === 0) {
-        throw new PlatformError(
-          PlatformErrorCode.INVALID_ADDRESS,
-          'No tournament tickets available. Please purchase tickets from the store.'
-        );
-      }
-
-      // Sort by value descending and use the highest-value ticket
-      const sorted = [...tickets].sort((a, b) => (b.valuePaidUsdCents ?? 0) - (a.valuePaidUsdCents ?? 0));
-      ticketIdToUse = sorted[0].ticketId;
-
-      PlatformLogger.info('Selected highest-value ticket from platform', {
-        playerAddress,
-        appId,
-        selectedTicketId: ticketIdToUse,
-        valuePaidUsdCents: sorted[0].valuePaidUsdCents,
-        totalAvailable: tickets.length,
-      });
+    const ticketRead = await readPlayerTickets(playerAddress, platformOptions);
+    if (!ticketRead.success) {
+      throw new PlatformError(PlatformErrorCode.INVALID_ADDRESS, ticketRead.error || 'Failed to read tickets');
     }
+    const ticketsToSpend = availableTickets(ticketRead.tickets).slice(0, entryFeeTickets);
+    if (ticketsToSpend.length < entryFeeTickets) {
+      throw new PlatformError(
+        PlatformErrorCode.INVALID_ADDRESS,
+        `Need ${entryFeeTickets} ticket${entryFeeTickets === 1 ? '' : 's'}. This wallet has ${availableTickets(ticketRead.tickets).length}.`
+      );
+    }
+    if (!tournament) {
+      throw new PlatformError(PlatformErrorCode.INVALID_INPUT, 'Tournament not found');
+    }
+    const custodyVaultId = await readMultiDomainVaultId(tournamentObjectId);
+    const poolDeposit = custodyVaultId
+      ? { success: true as const, poolDepositAmountRaw: undefined, poolDepositCoinTypeId: undefined, corridorAdminCapId: undefined }
+      : await getTournamentService().entryPoolDepositParams(tournament, ticketsToSpend, entryFeeTickets);
+    if (!poolDeposit.success) {
+      throw new PlatformError(PlatformErrorCode.INVALID_INPUT, poolDeposit.error);
+    }
+
+    const finishEnter = async (extra: Record<string, unknown>, spentTicket: boolean) => {
+      const addedTicketUsdCents = spentTicket
+        ? ticketsToSpend.reduce((sum, ticket) => sum + (Number(ticket.valuePaidUsdCents) || 0), 0)
+        : 0;
+      await commitTournamentEntryMenuCopy(tournamentObjectId, playerAddress, addedTicketUsdCents);
+      const playerCopy = applyKnownHoldingsChange(playerAddress, {
+        ticketDelta: spentTicket && entryFeeTickets > 0 ? -entryFeeTickets : 0,
+        items: platformItems.map((item) => ({
+          itemKey: item.itemKey,
+          level: item.level,
+          quantity: item.quantity,
+        })),
+      });
+      return { success: true as const, playerCopy, ...extra };
+    };
 
     // Build + execute one atomic tx: regatta enter (consumes ticket) + optional start-item consume.
     const corridorCap = getCorridorCapabilityObjectIdFromEnv();
@@ -199,8 +213,22 @@ export const POST = withApiHandler(
         'CORRIDOR_CAPABILITY_OBJECT_ID (or _TESTNET/_MAINNET) is required for tournament entry.'
       );
     }
-    const adminWallet = getAdminWalletService();
-    const gameWalletAddress = adminWallet.getAddress();
+    const executorWallet = await getReservoirExecutorWalletForCapOwner();
+    const gameWalletAddress = executorWallet.getAddress();
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'APP_EXECUTOR_CAP_OBJECT_ID is required for tournament entry.'
+      );
+    }
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress, platformOptions);
+    if (!holdingsObjectId) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'No app play wallet for this address. Buy a ticket so the wallet bag is created, then enter again.'
+      );
+    }
 
     // Only consume start items at game start. Other items are consumed when activated during gameplay.
     const platformItems = Array.isArray(items)
@@ -210,42 +238,98 @@ export const POST = withApiHandler(
           .filter((i) => Number.isInteger(i.level) && i.level > 0 && Number.isInteger(i.quantity) && i.quantity > 0)
       : [];
 
-    PlatformLogger.info('Entering tournament (atomic: ticket + start items)', {
+    PlatformLogger.info('Entering tournament (atomic: ticket, start items, vault deposit)', {
       requestId,
       playerAddress,
       appId,
       tournamentObjectId,
       anchorSessionId,
-      ticketId: ticketIdToUse,
+      ticketCount: entryFeeTickets,
       startItemCount: platformItems.length,
     });
 
     const ecosystemId = getEcosystemIdFromRequest(request, body);
     PlatformLogger.info('Tournament entry: Channel batch build starting', {
       requestId,
-      operationId: alreadyEntered ? 'regatta-consume-ticket-and-items' : 'regatta-enter-and-consume-items',
+      operationId: 'events-enter',
       ecosystemIdFromRequest: ecosystemId || null,
       tournamentObjectId,
       anchorSessionId,
-      ticketId: ticketIdToUse,
+      ticketCount: entryFeeTickets,
       startItems: platformItems.map((i) => ({ itemKey: i.itemKey, level: i.level, quantity: i.quantity })),
       corridorCapabilityPrefix: corridorCap.slice(0, 14),
       gameWalletAddress: gameWalletAddress,
     });
 
+    const ticketSpends = custodyVaultId
+      ? []
+      : ticketsToSpend.map((ticket, index) => ({
+          id: `ticket-${index}`,
+          source: 'reservoir' as const,
+          op: 'consume' as const,
+          unitKey: TICKET_UNIT_KEY,
+          unitId: ticket.unitId,
+          scope: 'app' as const,
+          actionRef: `enter-ticket:${ticket.unitId}:${anchorSessionId}`,
+        }));
+    const itemSpends = platformItems.map((item, index) => ({
+      id: `item-${index}`,
+      source: 'reservoir' as const,
+      op: 'consume' as const,
+      unitKey: item.itemKey,
+      amount: item.quantity,
+      scope: 'app' as const,
+      actionRef: `enter-item:${item.itemKey}:${index}:${anchorSessionId}`,
+    }));
+    const lockTickets = async () => {
+      if (!custodyVaultId) return;
+      const locked = await depositUniqueUnits({
+        vaultId: custodyVaultId,
+        eventObjectId: tournamentObjectId,
+        playerAddress,
+        holdingsObjectId,
+        units: ticketsToSpend.map((ticket) => ({
+          unitId: ticket.unitId,
+          metadata: ticket.metadata,
+          valuePaidUsdCents: ticket.valuePaidUsdCents,
+        })),
+        senderAddress: gameWalletAddress,
+        keypair: executorWallet.getKeypair(),
+        actionPrefix: `enter-unique:${tournamentObjectId.slice(2, 18)}:${anchorSessionId}`,
+      });
+      if (!locked.success) {
+        throw new PlatformError(PlatformErrorCode.TRANSACTION_FAILED, locked.error ?? 'Failed to deposit entry units');
+      }
+    };
+
+    if (custodyVaultId && alreadyEntered && itemSpends.length === 0) {
+      await lockTickets();
+      return finishEnter({ appId, alreadyEntered: true }, entryFeeTickets > 0);
+    }
+
     const batchRes = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: alreadyEntered ? 'regatta-consume-ticket-and-items' : 'regatta-enter-and-consume-items',
+            operationId: 'events-enter',
             params: {
+              eventObjectId: tournamentObjectId,
+              participantAddress: playerAddress,
               playerAddress,
-              ticketId: ticketIdToUse,
+              holdingsObjectId,
+              appExecutorCapObjectId,
               corridorCapabilityObjectId: corridorCap,
-              gameWalletAddress,
-              items: platformItems,
               gasOwnerAddress: gameWalletAddress,
-              ...(alreadyEntered ? {} : { eventObjectId: tournamentObjectId }),
+              ...(poolDeposit.poolDepositAmountRaw
+                ? {
+                    poolDepositAmountRaw: poolDeposit.poolDepositAmountRaw,
+                    poolDepositCoinTypeId: poolDeposit.poolDepositCoinTypeId,
+                    corridorAdminCapId: poolDeposit.corridorAdminCapId,
+                  }
+                : {}),
+              ...(alreadyEntered ? { poolDepositOnly: true } : {}),
+              // Platform rejects an empty spends array; omit it when there is nothing to spend (e.g. custody-vault tickets, no start items).
+              ...([...ticketSpends, ...itemSpends].length > 0 ? { spends: [...ticketSpends, ...itemSpends] } : {}),
             },
           },
         ],
@@ -268,6 +352,38 @@ export const POST = withApiHandler(
       throw new PlatformError(PlatformErrorCode.TRANSACTION_FAILED, err);
     }
 
+    if (alreadyEntered && batchRes.transactions.length > 1) {
+      const digests: string[] = [];
+      for (const tx of batchRes.transactions) {
+        const signedTx = await executorWallet.getKeypair().signTransaction(Buffer.from(tx, 'base64'));
+        const multiExec = await platformTxClient.executeSigned(
+          { transactionBytesBase64: tx, signature: signedTx.signature },
+          {
+            ...platformOptions,
+            ecosystemId,
+            channelExecuteLogContext: {
+              requestId,
+              phase: 'tournament-enter-already',
+              anchorSessionId,
+              tournamentObjectId,
+              ticketCount: entryFeeTickets,
+              startItemCount: platformItems.length,
+            },
+          }
+        );
+        if (!multiExec.success) {
+          throw new PlatformError(PlatformErrorCode.TRANSACTION_FAILED, multiExec.error ?? 'Failed to consume entry tickets');
+        }
+        if (multiExec.digest) digests.push(multiExec.digest);
+      }
+      await lockTickets();
+      return finishEnter({
+        transactionDigest: digests[0],
+        appId,
+        alreadyEntered: true,
+      }, entryFeeTickets > 0);
+    }
+
     const txBase64 = batchRes.transactions[0]!;
     PlatformLogger.info('Tournament entry: Channel batch build succeeded', {
       requestId,
@@ -275,7 +391,7 @@ export const POST = withApiHandler(
       gasEstimateMist: batchRes.gasEstimateMist ?? null,
     });
 
-    const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(txBase64, 'base64'));
+    const signed = await executorWallet.getKeypair().signTransaction(Buffer.from(txBase64, 'base64'));
     const execRes = await platformTxClient.executeSigned(
       { transactionBytesBase64: txBase64, signature: signed.signature },
       {
@@ -286,7 +402,7 @@ export const POST = withApiHandler(
           phase: 'tournament-enter',
           anchorSessionId,
           tournamentObjectId,
-          ticketId: ticketIdToUse,
+          ticketCount: entryFeeTickets,
           startItemCount: platformItems.length,
         },
       }
@@ -314,7 +430,7 @@ export const POST = withApiHandler(
           playerAddress,
           appId,
           tournamentObjectId,
-          ticketId: ticketIdToUse,
+          ticketCount: entryFeeTickets,
           errorLength: err.length,
           errorPrefix: err.slice(0, 600),
         });
@@ -328,13 +444,12 @@ export const POST = withApiHandler(
               appId,
               tournamentObjectId,
             });
-            return {
-              success: true,
+            return finishEnter({
               alreadyEntered: true,
               tournamentObjectId,
               playerAddress,
               message: 'Player already entered this tournament; duplicate add aborted on-chain but entry is present.',
-            };
+            }, false);
           }
           PlatformLogger.error('Tournament entry dynamic_field abort but player not entered', {
             requestId,
@@ -369,7 +484,7 @@ export const POST = withApiHandler(
           playerAddress,
           appId,
           tournamentObjectId,
-          ticketId: ticketIdToUse,
+          ticketCount: entryFeeTickets,
           startItemCount: platformItems.length,
           errorLength: err.length,
           errorPrefix: err.slice(0, 600),
@@ -379,15 +494,24 @@ export const POST = withApiHandler(
           {
             operations: [
               {
-                operationId: 'regatta-enter-and-consume-items',
+                operationId: 'events-enter',
                 params: {
                   eventObjectId: tournamentObjectId,
+                  participantAddress: playerAddress,
                   playerAddress,
-                  ticketId: ticketIdToUse,
+                  holdingsObjectId,
+                  appExecutorCapObjectId,
                   corridorCapabilityObjectId: corridorCap,
-                  gameWalletAddress,
-                  items: [],
                   gasOwnerAddress: gameWalletAddress,
+                  ...(poolDeposit.poolDepositAmountRaw
+                    ? {
+                        poolDepositAmountRaw: poolDeposit.poolDepositAmountRaw,
+                        poolDepositCoinTypeId: poolDeposit.poolDepositCoinTypeId,
+                        corridorAdminCapId: poolDeposit.corridorAdminCapId,
+                      }
+                    : {}),
+                  ...(alreadyEntered ? { poolDepositOnly: true } : {}),
+                  ...(ticketSpends.length > 0 ? { spends: ticketSpends } : {}),
                 },
               },
             ],
@@ -415,7 +539,7 @@ export const POST = withApiHandler(
           transactionBytesBase64Length: retryTxBase64.length,
         });
 
-        const retrySigned = await adminWallet.getKeypair().signTransaction(Buffer.from(retryTxBase64, 'base64'));
+        const retrySigned = await executorWallet.getKeypair().signTransaction(Buffer.from(retryTxBase64, 'base64'));
         const retryExec = await platformTxClient.executeSigned(
           { transactionBytesBase64: retryTxBase64, signature: retrySigned.signature },
           {
@@ -426,12 +550,16 @@ export const POST = withApiHandler(
               phase: 'tournament-enter-retry',
               anchorSessionId,
               tournamentObjectId,
-              ticketId: ticketIdToUse,
+              ticketCount: entryFeeTickets,
               startItemCount: 0,
             },
           }
         );
         if (!retryExec.success) {
+          if (enterAlreadyOnChain(String(retryExec.error ?? ''))) {
+            await lockTickets();
+            return finishEnter({ transactionDigest: retryExec.digest, appId, alreadyEntered: true }, entryFeeTickets > 0);
+          }
           PlatformLogger.error('Tournament entry retry execute failed', {
             requestId,
             anchorSessionId,
@@ -453,14 +581,18 @@ export const POST = withApiHandler(
           transactionDigest: retryExec.digest,
         });
 
-        return {
-          success: true,
+        await lockTickets();
+        return finishEnter({
           transactionDigest: retryExec.digest,
           appId,
           itemsSkipped: true,
-        };
+        }, entryFeeTickets > 0);
       }
 
+      if (enterAlreadyOnChain(err)) {
+        await lockTickets();
+        return finishEnter({ appId, alreadyEntered: true }, entryFeeTickets > 0);
+      }
       PlatformLogger.error('Tournament entry execute failed', {
         requestId,
         anchorSessionId,
@@ -482,12 +614,12 @@ export const POST = withApiHandler(
       transactionDigest: execRes.digest,
     });
 
-    return {
-      success: true,
+    await lockTickets();
+    return finishEnter({
       transactionDigest: execRes.digest,
-      appId, // Return app identifier for tracking
+      appId,
       alreadyEntered,
-    };
+    }, entryFeeTickets > 0);
   }
 );
 

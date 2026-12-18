@@ -13,6 +13,8 @@ import { TournamentRewardConfig } from '@/lib/services/tournament/cost/reward-co
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { PlatformValidators } from '@/lib/services/platform/validators/platform-validators';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
+import { commitTournamentCreated } from '@/lib/cache/public-nonuser-data-cache';
+import { tournamentDurationError } from '@/lib/services/tournament/payout-rules';
 
 // Handle CORS preflight
 export async function OPTIONS(request: NextRequest) {
@@ -34,7 +36,15 @@ export const POST = withApiHandler(
       paymentToken: 'SUI' | 'MEWS' | 'USDC';
       playerAddress: string;
       badgeDiscount?: number; // Optional: if provided, won't fetch from badge service
+      /** Retry after the chain create succeeded and the menu copy did not. Skips a second create. */
+      tournamentObjectId?: string;
     }>(request);
+
+    const finishId = body.tournamentObjectId?.trim();
+    if (finishId?.startsWith('0x')) {
+      await commitTournamentCreated(finishId);
+      return { success: true, tournamentObjectId: finishId };
+    }
 
     const {
       name,
@@ -90,6 +100,11 @@ export const POST = withApiHandler(
         PlatformErrorCode.INVALID_ADDRESS,
         'endTime must be after startTime'
       );
+    }
+
+    const durationError = tournamentDurationError(startTime, endTime);
+    if (durationError) {
+      throw new PlatformError(PlatformErrorCode.INVALID_ADDRESS, durationError);
     }
 
     const now = Date.now();
@@ -177,6 +192,17 @@ export const POST = withApiHandler(
       { playerAddress, paymentToken }
     );
 
+    if (createResult.tournamentObjectId) {
+      try {
+        await commitTournamentCreated(createResult.tournamentObjectId);
+      } catch (e) {
+        throw new PlatformError(
+          PlatformErrorCode.TRANSACTION_FAILED,
+          e instanceof Error ? e.message : 'Tournament was created but the menu copy was not stored',
+          { tournamentObjectId: createResult.tournamentObjectId, chainSaved: true }
+        );
+      }
+    }
     if (!createResult.success) {
       PlatformLogger.error('🏆 [TOURNAMENT CREATE] Channel create failed', { error: createResult.error });
       const isDefaultRewards = createResult.error?.includes('Default rewards have not been set') === true;

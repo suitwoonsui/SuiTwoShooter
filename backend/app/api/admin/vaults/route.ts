@@ -8,6 +8,7 @@ import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler } from '@/lib/api/api-handler';
 import { callPlatformBackend } from '@/lib/services/platform/client/platform-client';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
+import { attachVaultEventLinks } from '@/lib/services/tournament/vault-event-links';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -31,7 +32,10 @@ export const GET = withApiHandler(async (request: NextRequest) => {
     PlatformLogger.warn('[VAULTS] Platform vault list failed', { error: result.error });
     return { success: false, error: result.error ?? 'Failed to load vaults', vaults: [] };
   }
-  const vaults = result.vaults ?? [];
-  PlatformLogger.info('[VAULTS] Platform vault list success', { vaultCount: vaults.length });
+  const vaults = await attachVaultEventLinks(result.vaults ?? []);
+  PlatformLogger.info('[VAULTS] Platform vault list success', {
+    vaultCount: vaults.length,
+    linkedCount: vaults.filter((vault) => typeof vault.eventObjectId === 'string' && vault.eventObjectId.startsWith('0x')).length,
+  });
   return { success: true, vaults };
 });

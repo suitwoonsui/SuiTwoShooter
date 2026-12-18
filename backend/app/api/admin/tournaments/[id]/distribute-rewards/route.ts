@@ -14,6 +14,10 @@ import {
   platformTxClient,
 } from '@/lib/services/platform/client/platform-client';
 import { getTournamentGracePeriodMs } from '@/lib/services/tournament/tournament-settings';
+import { resolveDistributionHoldingsByRecipient } from '@/lib/services/tournament/distribution-holdings';
+import { shooterDistributionCallRules } from '@/lib/services/tournament/payout-rules';
+import { custodyForDistribution, settleUniqueCustody } from '@/lib/services/tournament/unique-custody';
+import { getTournamentSettings } from '@/lib/services/tournament/tournament-settings';
 
 // Handle CORS preflight
 export async function OPTIONS(request: NextRequest) {
@@ -101,8 +105,29 @@ export const POST = withApiHandler(
             const minutes = Math.round(graceMs / (60 * 1000));
             throw new Error(`Tournament grace period has not passed. Wait ${minutes} minute(s) after end time before distributing.`);
           }
+          const custody = await custodyForDistribution(tournament.objectId);
+          if (!custody.success) {
+            throw new Error(custody.error);
+          }
+          if (custody.refund) {
+            const settled = await settleUniqueCustody({
+              eventObjectId: tournament.objectId,
+              senderAddress: adminAddress,
+              keypair: getAdminWalletService().getKeypair(),
+            });
+            if (!settled.success) {
+              throw new Error(settled.error ?? 'Failed to return unique items before the refund.');
+            }
+          }
+          const holdingsObjectIdByRecipient = await resolveDistributionHoldingsByRecipient(tournament.objectId);
+          const payoutRules = shooterDistributionCallRules({
+            creationFeeRefundPercent: (await getTournamentSettings()).creationFeeRefundPercent,
+          });
           const buildRes = await platformEventsClient.buildDistribution(tournament.objectId, {
             adminWalletAddress: adminAddress,
+            holdingsObjectIdByRecipient,
+            ...payoutRules,
+            ...(custody.refund ? {} : { uniqueReleases: custody.releases }),
           });
           if (!buildRes.success) {
             throw new Error(buildRes.error ?? 'Platform distribute-build failed');
@@ -110,6 +135,12 @@ export const POST = withApiHandler(
           try {
             const digests: string[] = [];
             const transactions = buildRes.transactions ?? [];
+            if (transactions.length === 0 && !buildRes.allowMarkWithoutPayoutTxs) {
+              throw new Error(
+                buildRes.error ??
+                  'Distribute-build returned no transactions and pool vault is not settled; refusing mark-complete'
+              );
+            }
             if (transactions.length > 0) {
               for (const txBase64 of transactions) {
                 const txBytes = Buffer.from(txBase64, 'base64');
@@ -132,8 +163,9 @@ export const POST = withApiHandler(
                 digests,
               });
             } else {
-              PlatformLogger.info('🎁 [ADMIN API] No transactions to execute (vault empty and no item/credit rewards)', {
+              PlatformLogger.info('🎁 [ADMIN API] No transactions to execute (vault settled; mark-only)', {
                 tournamentId,
+                vaultSettled: buildRes.vaultSettled,
               });
             }
             const markRes = await platformEventsClient.markRewardsDistributed(tournament.objectId);

@@ -9,7 +9,7 @@ import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler } from '@/lib/api/api-handler';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
-import { withGuaranteedOfferOrder } from '@/lib/services/store/terminal-store-catalog';
+import { toPublicStoreCatalogPayload } from '@/lib/services/store/terminal-store-catalog';
 import { getOrLoadStoreCatalogPayload } from '@/lib/cache/public-nonuser-data-cache';
 
 export async function OPTIONS(request: NextRequest) {
@@ -23,11 +23,7 @@ export const GET = withApiHandler(async (_request: NextRequest) => {
     totalElapsedMs: Date.now() - requestStartedAt,
     itemCount: Array.isArray(payload.items) ? payload.items.length : 0,
   });
-  const full = withGuaranteedOfferOrder(payload) as Record<string, unknown>;
-  // Strip `prices` if present on the merged payload (internal builder still attaches them for server-side use).
-  const { prices: _omitPrices, ...withoutPrices } = full as { prices?: unknown };
-  void _omitPrices;
-  return withoutPrices;
+  return toPublicStoreCatalogPayload(payload);
 });
 
 export const dynamic = 'force-dynamic';

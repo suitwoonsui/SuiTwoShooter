@@ -2,7 +2,7 @@
 // Configuration Management (TypeScript)
 // ==========================================
 
-import { getContractConfig, pick } from './contract-config';
+import { envNetworked, getContractConfig, pick, pickNetworked } from './contract-config';
 
 type SuiNetwork = 'testnet' | 'mainnet' | 'devnet';
 type NodeEnv = 'development' | 'production' | 'test';
@@ -23,6 +23,8 @@ interface SuiConfig {
 
 interface TokenConfig {
   mewsTokenTypeId: string;
+  /** Coin type used only to look up a USD price for MEWS (testnet MEWS has no market; point at mainnet MEWS). Falls back to mewsTokenTypeId. */
+  mewsPricingTokenTypeId: string;
   usdcTokenTypeId: string;
   minTokenBalance: number;
 }
@@ -70,9 +72,6 @@ interface ContractsConfig {
   gamePassSystem?: string;   // Unset in game; platform owns. Use platform API.
   mewsTreasuryCap: string;   // MEWS TreasuryCap object ID (for minting tokens)
   mewsPackageId: string;     // MEWS package ID (for minting tokens)
-  oldAchievementPackageId?: string; // Old achievement package ID (for migration from old contract)
-  oldAchievementRegistryId?: string; // Old achievement registry object ID (for migration from old contract)
-  oldAchievementAdminCapId?: string; // Old achievement admin capability object ID (for migration from old contract)
   oldStatisticsRegistryId?: string; // Old statistics registry object ID (for migration from old contract)
 }
 
@@ -137,9 +136,19 @@ function validateConfig(): void {
 }
 
 /**
- * Get configuration object
+ * Get configuration object.
+ * Memoized for process lifetime: env and contract JSON do not change without a restart,
+ * and rebuilding + logging on every call was a hot-path cost (not a product behavior).
  */
+let cachedConfig: Config | null = null;
+
 export function getConfig(): Config {
+  if (cachedConfig) return cachedConfig;
+  cachedConfig = loadConfig();
+  return cachedConfig;
+}
+
+function loadConfig(): Config {
   // Determine network: Support SUI_TESTNET_NETWORK, SUI_MAINNET_NETWORK, or SUI_NETWORK.
   // When none set, default to testnet so config/contracts.testnet.json is used (contract IDs live in config files).
   let network: SuiNetwork = 'testnet';
@@ -158,18 +167,21 @@ export function getConfig(): Config {
   // Safety: ensure we are effectively on testnet when the available contract config only provides
   // testnet corridor IDs. The platform requires corridor identity; running with "mainnet" selected
   // while using testnet corridor IDs leads to confusing partial failures.
-  const hasTestnetCorridorCap = Boolean(pick(cfg, 'CORRIDOR_CAPABILITY_OBJECT_ID_TESTNET', 'CORRIDOR_CAPABILITY_OBJECT_ID'));
-  const hasMainnetCorridorCap = Boolean(pick(cfg, 'CORRIDOR_CAPABILITY_OBJECT_ID_MAINNET', 'CORRIDOR_CAPABILITY_OBJECT_ID'));
+  const hasTestnetCorridorCap = Boolean(pick(cfg, 'CORRIDOR_CAPABILITY_OBJECT_ID_TESTNET'));
+  const hasMainnetCorridorCap = Boolean(pick(cfg, 'CORRIDOR_CAPABILITY_OBJECT_ID_MAINNET'));
   const effectiveNetwork: SuiNetwork =
     network === 'mainnet' && hasTestnetCorridorCap && !hasMainnetCorridorCap ? 'testnet' : network;
 
   const rpcUrl = effectiveNetwork === 'mainnet' ? mainnetRpcUrl : effectiveNetwork === 'testnet' ? testnetRpcUrl : testnetRpcUrl;
+  // Contract/token IDs: network-suffixed keys only (*_TESTNET / *_MAINNET). No bare-key fallback.
+  const nCfg = (base: string, ...aliases: string[]) => pickNetworked(cfg, effectiveNetwork, base, ...aliases);
+  const nEnv = (...bases: string[]) => envNetworked(effectiveNetwork, ...bases);
 
   return {
     server: {
       port: parseInt(process.env.PORT || '3000', 10),
       nodeEnv: (process.env.NODE_ENV || 'development') as NodeEnv,
-      corsOrigin: process.env.CORS_ORIGIN || '*', // Default to * for development (allows localhost:8000)
+      corsOrigin: process.env.CORS_ORIGIN || '*', // Default to * for development (allows localhost:8001)
       // App identifier for platform (inventory, game config, tournaments). Must match AppCapability app_id. Set APP_ID or GAME_APP_ID.
       appId: process.env.APP_ID || process.env.GAME_APP_ID || '',
       // Determine API base URL:
@@ -212,151 +224,58 @@ export function getConfig(): Config {
       gasBudget: parseInt(process.env.SUI_GAS_BUDGET || '10000000', 10)
     },
     token: {
-      // MEWS/USDC: config file then env. minTokenBalance is on-chain; default 0 here.
-      mewsTokenTypeId: network === 'testnet'
-        ? (pick(cfg, 'MEWS_TOKEN_TYPE_ID_TESTNET', 'MEWS_TOKEN_TYPE_ID') || process.env.MEWS_TOKEN_TYPE_ID_TESTNET || process.env.MEWS_TOKEN_TYPE_ID || '')
-        : (pick(cfg, 'MEWS_TOKEN_TYPE_ID_MAINNET', 'MEWS_TOKEN_TYPE_ID') || process.env.MEWS_TOKEN_TYPE_ID_MAINNET || process.env.MEWS_TOKEN_TYPE_ID || ''),
-      usdcTokenTypeId: network === 'testnet'
-        ? (pick(cfg, 'USDC_TOKEN_TYPE_ID_TESTNET', 'USDC_TOKEN_TYPE_ID') || process.env.USDC_TOKEN_TYPE_ID_TESTNET || process.env.USDC_TOKEN_TYPE_ID || '')
-        : (pick(cfg, 'USDC_TOKEN_TYPE_ID_MAINNET', 'USDC_TOKEN_TYPE_ID') || process.env.USDC_TOKEN_TYPE_ID_MAINNET || process.env.USDC_TOKEN_TYPE_ID || ''),
+      // MEWS/USDC: suffixed keys only (*_TESTNET / *_MAINNET).
+      mewsTokenTypeId: nCfg('MEWS_TOKEN_TYPE_ID') || nEnv('MEWS_TOKEN_TYPE_ID'),
+      mewsPricingTokenTypeId: nCfg('MEWS_PRICING_TOKEN_TYPE_ID') || nEnv('MEWS_PRICING_TOKEN_TYPE_ID'),
+      usdcTokenTypeId: nCfg('USDC_TOKEN_TYPE_ID') || nEnv('USDC_TOKEN_TYPE_ID'),
       minTokenBalance: 0
     },
     contracts: {
-      // Support network-specific contract addresses (game package / stats / tournament / achievement IDs removed — use platform; migration will move to platform)
-      // Support network-specific session registry object IDs
-      // Use SESSION_REGISTRY_OBJECT_ID_TESTNET or SESSION_REGISTRY_OBJECT_ID_MAINNET if available
-      // Otherwise fall back to SESSION_REGISTRY_OBJECT_ID (for backward compatibility)
-      sessionRegistry: network === 'testnet'
-        ? (process.env.SESSION_REGISTRY_OBJECT_ID_TESTNET || process.env.SESSION_REGISTRY_OBJECT_ID || '')
-        : (process.env.SESSION_REGISTRY_OBJECT_ID_MAINNET || process.env.SESSION_REGISTRY_OBJECT_ID || ''),
-      // Support network-specific badge registry object IDs
-      // Use BADGE_REGISTRY_OBJECT_ID_TESTNET or BADGE_REGISTRY_OBJECT_ID_MAINNET if available
-      // Otherwise fall back to BADGE_REGISTRY_OBJECT_ID (for backward compatibility)
+      sessionRegistry: nEnv('SESSION_REGISTRY_OBJECT_ID'),
       // Platform-only (Shipyard). Game package has no badge_system; leave unset for new setups.
-      badgeRegistry: network === 'testnet'
-        ? (process.env.BADGE_REGISTRY_OBJECT_ID_TESTNET || process.env.BADGE_REGISTRY_OBJECT_ID || '')
-        : (process.env.BADGE_REGISTRY_OBJECT_ID_MAINNET || process.env.BADGE_REGISTRY_OBJECT_ID || ''),
-      // Support network-specific badge publisher object IDs
-      // Use BADGE_PUBLISHER_OBJECT_ID_TESTNET or BADGE_PUBLISHER_OBJECT_ID_MAINNET if available
-      // Otherwise fall back to BADGE_PUBLISHER_OBJECT_ID (for backward compatibility)
-      // NOTE: Badge Publisher is created automatically by init() function via package::claim_and_keep
-      badgePublisher: network === 'testnet'
-        ? (process.env.BADGE_PUBLISHER_OBJECT_ID_TESTNET || process.env.BADGE_PUBLISHER_OBJECT_ID || '')
-        : (process.env.BADGE_PUBLISHER_OBJECT_ID_MAINNET || process.env.BADGE_PUBLISHER_OBJECT_ID || ''),
-      // Support network-specific badge display object IDs
-      // Use BADGE_DISPLAY_OBJECT_ID_TESTNET or BADGE_DISPLAY_OBJECT_ID_MAINNET if available
-      // Otherwise fall back to BADGE_DISPLAY_OBJECT_ID (for backward compatibility)
-      // Platform-only (Shipyard). Leave unset when using platform badges.
-      badgeDisplay: network === 'testnet'
-        ? (process.env.BADGE_DISPLAY_OBJECT_ID_TESTNET || process.env.BADGE_DISPLAY_OBJECT_ID || '')
-        : (process.env.BADGE_DISPLAY_OBJECT_ID_MAINNET || process.env.BADGE_DISPLAY_OBJECT_ID || ''),
-      // Support network-specific admin capability object IDs
-      // Use ADMIN_CAPABILITY_OBJECT_ID_TESTNET or ADMIN_CAPABILITY_OBJECT_ID_MAINNET if available
-      // Otherwise fall back to ADMIN_CAPABILITY_OBJECT_ID (for backward compatibility)
-      adminCapability: network === 'testnet'
-        ? (process.env.ADMIN_CAPABILITY_OBJECT_ID_TESTNET || process.env.ADMIN_CAPABILITY_OBJECT_ID || '')
-        : (process.env.ADMIN_CAPABILITY_OBJECT_ID_MAINNET || process.env.ADMIN_CAPABILITY_OBJECT_ID || ''),
+      badgeRegistry: nEnv('BADGE_REGISTRY_OBJECT_ID'),
+      // NOTE: Badge Publisher is created automatically by init() via package::claim_and_keep
+      badgePublisher: nEnv('BADGE_PUBLISHER_OBJECT_ID'),
+      badgeDisplay: nEnv('BADGE_DISPLAY_OBJECT_ID'),
+      adminCapability: nEnv('ADMIN_CAPABILITY_OBJECT_ID'),
       tokenBurn: process.env.TOKEN_BURN_CONTRACT || '',
       subscription: process.env.SUBSCRIPTION_CONTRACT || '',
-          // Platform / reservoir package ID for event types (optional; from contract JSON).
-      platformPackageId: network === 'testnet'
-        ? pick(cfg, 'PLATFORM_PACKAGE_ID_TESTNET', 'PLATFORM_PACKAGE_ID')
-        : pick(cfg, 'PLATFORM_PACKAGE_ID_MAINNET', 'PLATFORM_PACKAGE_ID'),
+      platformPackageId: nCfg('PLATFORM_PACKAGE_ID'),
       premiumStore: '',
       premiumStoreObject: '',
       // Terminal admin cap (Aqueduct: TERMINAL_STORE_ADMIN_CAPABILITY_*); contract JSON only.
-      premiumStoreAdminCapability: network === 'testnet'
-        ? pick(
-            cfg,
-            'TERMINAL_STORE_ADMIN_CAPABILITY_OBJECT_ID_TESTNET',
-            'PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID_TESTNET',
-            'PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID'
-          )
-        : pick(
-            cfg,
-            'TERMINAL_STORE_ADMIN_CAPABILITY_OBJECT_ID_MAINNET',
-            'PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID_MAINNET',
-            'PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID'
-          ),
-      platformPremiumStoreAdminCapability: network === 'testnet'
-        ? pick(
-            cfg,
-            'TERMINAL_STORE_ADMIN_CAPABILITY_OBJECT_ID_TESTNET',
-            'PLATFORM_PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID_TESTNET',
-            'PLATFORM_PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID'
-          )
-        : pick(
-            cfg,
-            'TERMINAL_STORE_ADMIN_CAPABILITY_OBJECT_ID_MAINNET',
-            'PLATFORM_PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID_MAINNET',
-            'PLATFORM_PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID'
-          ),
-      // Old store IDs for migration (optional - can be provided in API request instead)
-      // Supports both CONTRACT and PACKAGE_ID naming conventions
-      oldPremiumStorePackageId: network === 'testnet'
-        ? (process.env.OLD_PREMIUM_STORE_CONTRACT_TESTNET || process.env.OLD_PREMIUM_STORE_PACKAGE_ID_TESTNET || process.env.OLD_PREMIUM_STORE_PACKAGE_ID || process.env.OLD_PREMIUM_STORE_CONTRACT || '')
-        : (process.env.OLD_PREMIUM_STORE_CONTRACT_MAINNET || process.env.OLD_PREMIUM_STORE_PACKAGE_ID_MAINNET || process.env.OLD_PREMIUM_STORE_PACKAGE_ID || process.env.OLD_PREMIUM_STORE_CONTRACT || ''),
-      oldPremiumStoreObjectId: network === 'testnet'
-        ? (process.env.OLD_PREMIUM_STORE_OBJECT_ID_TESTNET || process.env.OLD_PREMIUM_STORE_OBJECT_ID || '')
-        : (process.env.OLD_PREMIUM_STORE_OBJECT_ID_MAINNET || process.env.OLD_PREMIUM_STORE_OBJECT_ID || ''),
+      premiumStoreAdminCapability: nCfg(
+        'TERMINAL_STORE_ADMIN_CAPABILITY_OBJECT_ID',
+        'PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID'
+      ),
+      platformPremiumStoreAdminCapability: nCfg(
+        'TERMINAL_STORE_ADMIN_CAPABILITY_OBJECT_ID',
+        'PLATFORM_PREMIUM_STORE_ADMIN_CAPABILITY_OBJECT_ID'
+      ),
+      oldPremiumStorePackageId: nEnv(
+        'OLD_PREMIUM_STORE_CONTRACT',
+        'OLD_PREMIUM_STORE_PACKAGE_ID'
+      ),
+      oldPremiumStoreObjectId: nEnv('OLD_PREMIUM_STORE_OBJECT_ID'),
       // Game pass: not loaded in game (strict split). Use platform API.
       gamePass: '',
       gamePassSystem: '',
-      // Corridor IDs: from config file only (config/contracts.<network>.json). Do not set in .env.
-      corridorCapabilityObjectId: network === 'testnet'
-        ? (pick(cfg, 'CORRIDOR_CAPABILITY_OBJECT_ID_TESTNET', 'CORRIDOR_CAPABILITY_OBJECT_ID') || '')
-        : (pick(cfg, 'CORRIDOR_CAPABILITY_OBJECT_ID_MAINNET', 'CORRIDOR_CAPABILITY_OBJECT_ID') || ''),
-      mewsTreasuryCap: network === 'testnet'
-        ? pick(cfg, 'MEWS_TREASURY_CAP_OBJECT_ID_TESTNET', 'MEWS_TREASURY_CAP_OBJECT_ID')
-        : pick(cfg, 'MEWS_TREASURY_CAP_OBJECT_ID_MAINNET', 'MEWS_TREASURY_CAP_OBJECT_ID'),
-      mewsPackageId: network === 'testnet'
-        ? pick(cfg, 'MEWS_PACKAGE_ID_TESTNET', 'MEWS_PACKAGE_ID')
-        : pick(cfg, 'MEWS_PACKAGE_ID_MAINNET', 'MEWS_PACKAGE_ID'),
-      // Old achievement system IDs for migration (optional - can be provided in API request instead)
-      oldAchievementPackageId: network === 'testnet'
-        ? (process.env.OLD_ACHIEVEMENT_PACKAGE_ID_TESTNET || process.env.OLD_ACHIEVEMENT_PACKAGE_ID || process.env.OLD_GAME_PACKAGE_ID_TESTNET || process.env.OLD_GAME_SCORE_CONTRACT_TESTNET || process.env.OLD_GAME_SCORE_CONTRACT || '')
-        : (process.env.OLD_ACHIEVEMENT_PACKAGE_ID_MAINNET || process.env.OLD_ACHIEVEMENT_PACKAGE_ID || process.env.OLD_GAME_PACKAGE_ID_MAINNET || process.env.OLD_GAME_SCORE_CONTRACT_MAINNET || process.env.OLD_GAME_SCORE_CONTRACT || ''),
-      oldAchievementRegistryId: network === 'testnet'
-        ? (process.env.OLD_ACHIEVEMENT_REGISTRY_OBJECT_ID_TESTNET || process.env.OLD_ACHIEVEMENT_REGISTRY_OBJECT_ID || '')
-        : (process.env.OLD_ACHIEVEMENT_REGISTRY_OBJECT_ID_MAINNET || process.env.OLD_ACHIEVEMENT_REGISTRY_OBJECT_ID || ''),
-      oldAchievementAdminCapId: network === 'testnet'
-        ? (process.env.OLD_ACHIEVEMENT_ADMIN_CAP_OBJECT_ID_TESTNET || process.env.OLD_ACHIEVEMENT_ADMIN_CAP_OBJECT_ID || '')
-        : (process.env.OLD_ACHIEVEMENT_ADMIN_CAP_OBJECT_ID_MAINNET || process.env.OLD_ACHIEVEMENT_ADMIN_CAP_OBJECT_ID || ''),
-      // Old statistics registry ID for migration (optional)
-      oldStatisticsRegistryId: network === 'testnet'
-        ? (process.env.OLD_STATISTICS_REGISTRY_OBJECT_ID_TESTNET || process.env.OLD_STATISTICS_REGISTRY_OBJECT_ID || '')
-        : (process.env.OLD_STATISTICS_REGISTRY_OBJECT_ID_MAINNET || process.env.OLD_STATISTICS_REGISTRY_OBJECT_ID || ''),
-      // Platform-only (Terminal/store catalog). Game package has no provisions; leave unset for new setups.
-      provisionsRegistry: network === 'testnet'
-        ? pick(cfg, 'PROVISIONS_REGISTRY_ID_TESTNET', 'PROVISIONS_REGISTRY_ID')
-        : pick(cfg, 'PROVISIONS_REGISTRY_ID_MAINNET', 'PROVISIONS_REGISTRY_ID'),
-      provisionsAdminCap: network === 'testnet'
-        ? pick(cfg, 'PROVISIONS_ADMIN_CAP_ID_TESTNET', 'PROVISIONS_ADMIN_CAP_ID')
-        : pick(cfg, 'PROVISIONS_ADMIN_CAP_ID_MAINNET', 'PROVISIONS_ADMIN_CAP_ID'),
-      // Corridor admin cap: from config file only (config/contracts.<network>.json).
-      appAdminCapId: network === 'testnet'
-        ? (pick(cfg, 'CORRIDOR_ADMIN_CAP_OBJECT_ID_TESTNET', 'CORRIDOR_ADMIN_CAP_OBJECT_ID') || '')
-        : (pick(cfg, 'CORRIDOR_ADMIN_CAP_OBJECT_ID_MAINNET', 'CORRIDOR_ADMIN_CAP_OBJECT_ID') || ''),
-      oldCorridorAdminCapObjectId: network === 'testnet'
-        ? pick(cfg, 'OLD_CORRIDOR_ADMIN_CAP_OBJECT_ID_TESTNET', 'OLD_CORRIDOR_ADMIN_CAP_OBJECT_ID')
-        : pick(cfg, 'OLD_CORRIDOR_ADMIN_CAP_OBJECT_ID_MAINNET', 'OLD_CORRIDOR_ADMIN_CAP_OBJECT_ID'),
-      provisionsPackageId: network === 'testnet'
-        ? pick(cfg, 'PROVISIONS_PACKAGE_ID_TESTNET', 'PROVISIONS_PACKAGE_ID')
-        : pick(cfg, 'PROVISIONS_PACKAGE_ID_MAINNET', 'PROVISIONS_PACKAGE_ID'),
-      // Platform-only (Helm app-config). Game package has no game_config; leave unset for new setups.
-      gameConfigRegistry: network === 'testnet'
-        ? (process.env.GAME_CONFIG_REGISTRY_ID_TESTNET || process.env.GAME_CONFIG_REGISTRY_ID || '')
-        : (process.env.GAME_CONFIG_REGISTRY_ID_MAINNET || process.env.GAME_CONFIG_REGISTRY_ID || ''),
-      // Platform-only (Helm). Leave unset when using platform app-config.
-      gameConfigAdminCap: network === 'testnet'
-        ? (process.env.GAME_CONFIG_ADMIN_CAP_ID_TESTNET || process.env.GAME_CONFIG_ADMIN_CAP_ID || '')
-        : (process.env.GAME_CONFIG_ADMIN_CAP_ID_MAINNET || process.env.GAME_CONFIG_ADMIN_CAP_ID || ''),
-      // Badge collection name: stored in contract config file (BADGE_COLLECTION_NAME), no .env required.
+      corridorCapabilityObjectId: nCfg('CORRIDOR_CAPABILITY_OBJECT_ID'),
+      mewsTreasuryCap: nCfg('MEWS_TREASURY_CAP_OBJECT_ID'),
+      mewsPackageId: nCfg('MEWS_PACKAGE_ID'),
+      oldStatisticsRegistryId: nEnv('OLD_STATISTICS_REGISTRY_OBJECT_ID'),
+      provisionsRegistry: nCfg('PROVISIONS_REGISTRY_ID'),
+      provisionsAdminCap: nCfg('PROVISIONS_ADMIN_CAP_ID'),
+      appAdminCapId: nCfg('CORRIDOR_ADMIN_CAP_OBJECT_ID'),
+      oldCorridorAdminCapObjectId: nCfg('OLD_CORRIDOR_ADMIN_CAP_OBJECT_ID'),
+      provisionsPackageId: nCfg('PROVISIONS_PACKAGE_ID'),
+      gameConfigRegistry: nEnv('GAME_CONFIG_REGISTRY_ID'),
+      gameConfigAdminCap: nEnv('GAME_CONFIG_ADMIN_CAP_ID'),
       badgeCollectionName: pick(cfg, 'BADGE_COLLECTION_NAME') || 'SuiTwo Shooter Game Player Badges',
     },
     security: {
       // Backward compatible: some env files use ADMIN_API_KEY for admin endpoints
-      apiKey: process.env.API_KEY || process.env.ADMIN_API_KEY || '',
+      apiKey: process.env.AQUEDUCT_API_KEY || process.env.API_KEY || process.env.ADMIN_API_KEY || '',
       jwtSecret: process.env.JWT_SECRET || ''
     }
   };

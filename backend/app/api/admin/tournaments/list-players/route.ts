@@ -15,25 +15,26 @@ export const GET = withApiHandler(
         success: true,
         players: [],
         totalPlayers: 0,
+        truncated: false,
         error: result.error || 'Failed to list players from platform',
       };
     }
 
-    // Filter to players with at least one ticket (tournament ticket holders)
-    const players = (result.players || [])
-      .filter((p) => (p.ticketCount ?? 0) > 0)
-      .map((p) => ({
-        address: p.address,
-        ticketCount: p.ticketCount ?? 0,
-        gamesRemaining: p.gamesRemaining ?? 0,
-        isActive: p.isActive ?? false,
-      }))
-      .sort((a, b) => b.ticketCount - a.ticketCount);
+    const players = (result.players || []).map((p) => ({
+      address: p.address,
+      isActive: p.isActive ?? false,
+      holdingsObjectIds: p.holdingsObjectIds ?? [],
+      ticketCount: p.ticketCount,
+      gamesRemaining: p.gamesRemaining,
+    }));
 
     return {
       success: true,
       players,
       totalPlayers: players.length,
+      truncated: result.truncated ?? false,
+      nextScanCursor: result.nextScanCursor ?? null,
+      source: result.source ?? 'wallet-holdings',
     };
   }
 );

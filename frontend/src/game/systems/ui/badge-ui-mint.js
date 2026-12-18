@@ -54,7 +54,7 @@ async function handleBadgeMint() {
       alert('Please connect your wallet first.');
       if (btn) {
         btn.disabled = false;
-        btn.textContent = 'Mint Badge ($0.10)';
+        btn.textContent = 'Mint badge · $0.10 in SUI';
       }
       if (window.BadgeUIService) {
         window.BadgeUIService.setTransactionInProgress('mint', false);
@@ -80,7 +80,7 @@ async function handleBadgeMint() {
     }
 
     log.debug('BADGE MINT', 'Shipyard mint tx ready; requesting wallet signature...');
-    const txResult = await window.BadgeService.signAndExecuteBadgeTransaction(result.transaction);
+    const txResult = await window.BadgeService.signAndExecuteBadgeTransaction(result.transaction, { hasBadge: true });
     
     log.debug('BADGE MINT', 'Execution result', {
       success: txResult.success,
@@ -120,8 +120,13 @@ async function handleBadgeMint() {
       
       // Wait for transaction to be indexed on blockchain using smart polling
       // Show loading modal during this wait and badge reload
-      if (typeof showLoadingModal === 'function') {
-        showLoadingModal('Waiting for transaction to be indexed... Please wait', 'gameDataLoadingModal');
+      if (typeof LoadingManager !== 'undefined' && typeof LoadingManager.beginSteps === 'function') {
+        LoadingManager.beginSteps([
+          { id: 'confirm', label: 'Confirming your badge.' },
+          { id: 'reload', label: 'Loading your badge.' },
+        ]);
+      } else if (typeof showLoadingModal === 'function') {
+        showLoadingModal('Confirming your badge.', 'gameDataLoadingModal');
       }
       log.debug('BADGE MINT', 'Waiting for transaction to be indexed...');
       
@@ -143,7 +148,7 @@ async function handleBadgeMint() {
               context: 'Badge Mint Indexing',
               onCheck: (checkCount, elapsed) => {
                 if (typeof updateLoadingModalMessage === 'function') {
-                  updateLoadingModalMessage(`Waiting for transaction to be indexed... (${Math.round(elapsed / 1000)}s)`, 'gameDataLoadingModal');
+                  updateLoadingModalMessage('Minting your badge.', 'gameDataLoadingModal');
                 }
               }
             });
@@ -167,8 +172,8 @@ async function handleBadgeMint() {
       log.debug('BADGE MINT', 'Cleared badge cache before reload');
       
       // Update loading message for badge reload
-      if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Loading badge data... Please wait', 'gameDataLoadingModal');
+      if (typeof LoadingManager !== 'undefined' && typeof LoadingManager.goToStep === 'function') {
+        LoadingManager.goToStep('reload');
       }
       
       // Reload badge display to show the new badge
@@ -202,7 +207,7 @@ async function handleBadgeMint() {
     alert(`Failed to mint badge: ${error.message}`);
     if (btn) {
       btn.disabled = false;
-      btn.textContent = 'Mint Badge ($0.10)';
+      btn.textContent = 'Mint badge · $0.10 in SUI';
     }
   } finally {
     if (window.BadgeUIService) {

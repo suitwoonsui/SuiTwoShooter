@@ -1,7 +1,6 @@
 // ==========================================
 // Game backend: contract IDs from file (CONTRACT_CONFIG_PATH or config/contracts.<network>.json).
-// Secrets and non-ID settings may still use .env; contract / on-chain object & package IDs are not
-// overridden from process.env (set them in the JSON only).
+// A matching process.env value wins, so an onboarded .env replaces stale IDs in the JSON file.
 // ==========================================
 
 /** True for keys that must come from the contract JSON only (no process.env override). */
@@ -86,16 +85,19 @@ function flattenToStringValues(obj: Record<string, unknown>): ContractConfigRaw 
 }
 
 /**
- * Get merged config for network: file values with process.env override per key (except contract IDs).
+ * File values, then process.env. Env wins for every key it sets, including object IDs
+ * that exist only in .env (for example ECOSYSTEM_OBJECT_ID_TESTNET).
  */
 export function getContractConfig(network: SuiNetwork): ContractConfigRaw {
   if (cached && cached.network === network) return cached.data;
   const file = loadContractConfigFile(network);
   const merged: ContractConfigRaw = { ...file };
-  for (const key of Object.keys(merged)) {
-    if (isContractIdConfigKey(key)) continue;
+  const keys = new Set([...Object.keys(file), ...Object.keys(process.env)]);
+  for (const key of keys) {
     const envVal = process.env[key];
-    if (envVal != null && envVal.trim() !== '') merged[key] = envVal.trim();
+    if (envVal == null || envVal.trim() === '') continue;
+    if (!(key in file) && !isContractIdConfigKey(key)) continue;
+    merged[key] = envVal.trim();
   }
   cached = { network, data: merged };
   return merged;
@@ -104,6 +106,34 @@ export function getContractConfig(network: SuiNetwork): ContractConfigRaw {
 export function pick(config: ContractConfigRaw, ...keys: string[]): string {
   for (const k of keys) {
     const v = config[k]?.trim();
+    if (v) return v;
+  }
+  return '';
+}
+
+/** `_TESTNET` or `_MAINNET` — keep contract keys network-scoped for a clean mainnet split. */
+export function networkConfigSuffix(network: SuiNetwork): '_TESTNET' | '_MAINNET' {
+  return network === 'mainnet' ? '_MAINNET' : '_TESTNET';
+}
+
+/**
+ * Resolve base keys with the active network suffix only (no bare-key fallback).
+ * e.g. pickNetworked(cfg, 'testnet', 'ECOSYSTEM_OBJECT_ID') → ECOSYSTEM_OBJECT_ID_TESTNET
+ */
+export function pickNetworked(
+  config: ContractConfigRaw,
+  network: SuiNetwork,
+  ...baseKeys: string[]
+): string {
+  const suffix = networkConfigSuffix(network);
+  return pick(config, ...baseKeys.map((k) => `${k}${suffix}`));
+}
+
+/** Same as pickNetworked but for process.env (suffixed keys only). */
+export function envNetworked(network: SuiNetwork, ...baseKeys: string[]): string {
+  const suffix = networkConfigSuffix(network);
+  for (const base of baseKeys) {
+    const v = process.env[`${base}${suffix}`]?.trim();
     if (v) return v;
   }
   return '';

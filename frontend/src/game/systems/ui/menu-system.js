@@ -42,8 +42,7 @@ async function handleConnectWallet() {
   log.debug('MENU SYSTEM', 'Connect wallet called');
   const result = await WalletService.connect();
   
-  if (!result.success) {
-    // Show error alert if connection failed
+  if (!result.success && !result.rejected && result.error !== 'User cancelled wallet connection') {
     alert(`Failed to connect wallet: ${result.error || 'Unknown error'}`);
   }
   // Note: WalletService handles UI updates and event listener will handle data loading
@@ -210,6 +209,10 @@ function isGameReady() {
 
 function startGame() {
   log.debug('MENU SYSTEM', 'startGame() called');
+  if (window.GameService && window.GameService._playMode === 'demo') {
+    startDemo();
+    return;
+  }
   if (typeof window !== 'undefined' && typeof window.showStore === 'function') {
     window.showStore('regular-entry').catch((err) => {
       log.error('MENU SYSTEM', 'Error opening prep loadout', err);
@@ -221,46 +224,79 @@ function startGame() {
   });
 }
 
+function startDemo() {
+  log.debug('MENU SYSTEM', 'startDemo() called');
+  if (typeof GameService === 'undefined' || typeof GameService.startGame !== 'function') {
+    log.error('MENU SYSTEM', 'GameService not available for demo');
+    return;
+  }
+  GameService._forceDemo = true;
+  GameService.startGame().catch((err) => {
+    log.error('MENU SYSTEM', 'Error starting demo', err);
+  });
+}
+
+function setMenuPlayMode(mode) {
+  if (typeof GameService === 'undefined') return;
+  GameService._playMode = mode === 'demo' ? 'demo' : 'game';
+  GameService._playModeChosen = true;
+  if (typeof GameService._syncPlayChrome === 'function') {
+    GameService._syncPlayChrome();
+  }
+}
+
 // Legacy fallback code removed - services are guaranteed to load
 
 // startGameInternal() removed - functionality moved to GameService._startGameInternal()
 
+function placeSettingsPanel(settingsPanel) {
+  const gear = document.querySelector('#mainMenuOverlay .menu-header-settings');
+  if (!gear || !settingsPanel) return;
+  const rect = gear.getBoundingClientRect();
+  const margin = 12;
+  let top = rect.bottom + 8;
+  let left = rect.left;
+  settingsPanel.style.top = top + 'px';
+  settingsPanel.style.left = left + 'px';
+  const panelRect = settingsPanel.getBoundingClientRect();
+  if (panelRect.right > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - panelRect.width - margin);
+    settingsPanel.style.left = left + 'px';
+  }
+  const placed = settingsPanel.getBoundingClientRect();
+  if (placed.bottom > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - placed.height - margin);
+    settingsPanel.style.top = top + 'px';
+  }
+}
+
 function showSettings() {
   log.debug('MENU SYSTEM', 'showSettings() called');
-  // Check if name input modal is visible - it shouldn't trigger settings
   const nameInputModal = document.getElementById('nameInputModal');
   if (nameInputModal && nameInputModal.classList.contains('name-input-modal-visible')) {
     log.error('MENU SYSTEM', 'ERROR: showSettings() called while name input modal is visible! This should not happen!');
-    return; // Prevent opening settings if name input modal is showing
+    return;
   }
-  
-  // Hide main menu first
-  MenuService.hide();
 
-  if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Loading settings... Please wait');
-  }
-  
-  // Show settings panel directly
   const settingsPanel = document.getElementById('settingsPanel');
-  if (settingsPanel) {
-    settingsPanel.classList.remove('settings-panel-hidden');
-    settingsPanel.classList.add('settings-panel-visible');
-    _setupSettingsClickOutside(settingsPanel);
-    try {
-      loadSettingsToUI();
-    } finally {
-      if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-        MenuPanelLoading.hide();
-      }
-    }
-    log.debug('MENU SYSTEM', 'Settings panel shown');
-  } else {
-    if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-      MenuPanelLoading.hide();
-    }
+  if (!settingsPanel) {
     log.warn('MENU SYSTEM', 'Settings panel element not found!');
+    return;
   }
+  if (settingsPanel.classList.contains('settings-panel-visible')) {
+    hideSettings();
+    return;
+  }
+  settingsPanel.classList.remove('settings-panel-hidden');
+  settingsPanel.classList.add('settings-panel-visible');
+  try {
+    loadSettingsToUI();
+  } catch (err) {
+    log.warn('MENU SYSTEM', 'loadSettingsToUI failed', err);
+  }
+  placeSettingsPanel(settingsPanel);
+  _setupSettingsClickOutside(settingsPanel);
+  log.debug('MENU SYSTEM', 'Settings panel shown');
 }
 
 // Legacy fallback code removed - services are guaranteed to load
@@ -273,8 +309,8 @@ let _activeClickOutsideHandlers = [];
  * @private
  */
 function _removeAllClickOutsideHandlers() {
-  _activeClickOutsideHandlers.forEach(({ handler }) => {
-    document.removeEventListener('click', handler);
+  _activeClickOutsideHandlers.forEach(({ handler, capture }) => {
+    document.removeEventListener('click', handler, Boolean(capture));
   });
   _activeClickOutsideHandlers = [];
   log.debug('MENU SYSTEM', 'All click-outside handlers removed');
@@ -296,27 +332,25 @@ function _setupSettingsClickOutside(settingsPanel) {
     }
     
     const target = event.target;
-    // IMPORTANT: Don't close settings if clicking on name input modal
+    if (settingsPanel.contains(target)) return;
+    // The gear toggles the panel in showSettings. Leave that click to the button.
+    if (target.closest && target.closest('.menu-header-settings')) return;
     const nameInputModal = document.getElementById('nameInputModal');
-    if (nameInputModal && nameInputModal.contains(target)) {
-      return; // Don't process this click for settings panel
-    }
-    
-    if (!settingsPanel.contains(target)) {
-      hideSettings();
-      document.removeEventListener('click', handleClickOutside);
-      // Remove from active handlers
-      _activeClickOutsideHandlers = _activeClickOutsideHandlers.filter(h => h.handler !== handleClickOutside);
-    }
+    if (nameInputModal && nameInputModal.contains(target)) return;
+
+    hideSettings();
+    document.removeEventListener('click', handleClickOutside, true);
+    _activeClickOutsideHandlers = _activeClickOutsideHandlers.filter(h => h.handler !== handleClickOutside);
   };
   
   // Store handler so we can remove it later
-  _activeClickOutsideHandlers.push({ handler: handleClickOutside, panel: 'settings' });
+  _activeClickOutsideHandlers.push({ handler: handleClickOutside, panel: 'settings', capture: true });
   
-  // Use setTimeout to avoid immediate firing
+  // Use setTimeout to avoid immediate firing. Capture runs before menu buttons
+  // that hide the menu or replace this listener.
   setTimeout(() => {
     log.debug('MENU SYSTEM', 'Adding click outside listener for settings');
-    document.addEventListener('click', handleClickOutside);
+    document.addEventListener('click', handleClickOutside, true);
   }, 0);
 }
 
@@ -326,9 +360,12 @@ function hideSettings() {
   if (settingsPanel) {
     settingsPanel.classList.add('settings-panel-hidden');
     settingsPanel.classList.remove('settings-panel-visible');
-    
-    // Show main menu again after closing settings
-    MenuService.show({ fromMenuPanel: true });
+
+    const mainMenu = document.getElementById('mainMenuOverlay');
+    const menuVisible = mainMenu && mainMenu.classList.contains('main-menu-overlay-visible');
+    if (!menuVisible && typeof MenuService !== 'undefined' && MenuService.show) {
+      MenuService.show({ fromMenuPanel: true });
+    }
   } else {
     log.warn('MENU SYSTEM', 'Settings panel element not found!');
   }
@@ -340,13 +377,12 @@ function showInstructions() {
   // Hide main menu first
   MenuService.hide();
 
-  if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Loading How to Play... Please wait');
-  }
-  
-  // Show instructions panel directly
   const instructionsPanel = document.getElementById('instructionsPanel');
   if (instructionsPanel) {
+    const instructionsContent = instructionsPanel.querySelector('.instructions-content');
+    if (typeof window.ensureHowToPlayHeader === 'function') {
+      window.ensureHowToPlayHeader(instructionsContent);
+    }
     instructionsPanel.classList.remove('instructions-panel-hidden');
     instructionsPanel.classList.add('instructions-panel-visible');
     _setupInstructionsClickOutside(instructionsPanel);
@@ -362,30 +398,17 @@ function showInstructions() {
             showHowToPlayTab(0);
             showHowToPlayContent(0);
           }
-        } finally {
-          if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-            MenuPanelLoading.hide();
-          }
+        } catch (err) {
+          log.warn('MENU SYSTEM', 'initHowToPlayModal failed', err);
         }
       });
-    } else {
-      try {
-        if (window.howToPlayState) {
-          showHowToPlayTab(0);
-          showHowToPlayContent(0);
-        }
-      } finally {
-        if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-          MenuPanelLoading.hide();
-        }
-      }
+    } else if (window.howToPlayState) {
+      showHowToPlayTab(0);
+      showHowToPlayContent(0);
     }
     
     log.debug('MENU SYSTEM', 'Instructions panel shown');
   } else {
-    if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-      MenuPanelLoading.hide();
-    }
     log.warn('MENU SYSTEM', 'Instructions panel element not found!');
   }
 }
@@ -481,6 +504,9 @@ function onGameOverMenu(finalScore) {
 
 function showMainMenu(options = {}) {
   log.debug('MENU SYSTEM', 'showMainMenu() called');
+  if (typeof setMenuTournamentStyle === 'function') {
+    setMenuTournamentStyle('button');
+  }
   // Check if MenuService is available (may not be loaded yet)
   if (typeof MenuService !== 'undefined' && MenuService.show) {
   MenuService.show(options);
@@ -505,3 +531,52 @@ window.showMainMenu = showMainMenu;
 window.showSettings = showSettings;
 window.showInstructions = showInstructions;
 window.startGame = startGame;
+window.startDemo = startDemo;
+window.setMenuPlayMode = setMenuPlayMode;
+window.setMenuTournamentStyle = setMenuTournamentStyle;
+window.paintMenuTournamentPreview = paintMenuTournamentPreview;
+
+function escapeMenuText(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+}
+
+function paintMenuTournamentPreview() {
+  const body = document.getElementById('menuTournamentPanelBody');
+  if (!body) return;
+  const pf = window.__prefetchedTournaments;
+  const now = Date.now();
+  const rows = pf && Array.isArray(pf.tournaments)
+    ? pf.tournaments.filter((tournament) => {
+        if (!tournament) return false;
+        if (typeof tournament.endTime === 'number' && now > tournament.endTime) return false;
+        return true;
+      }).slice(0, 2)
+    : [];
+  if (!rows.length) {
+    body.innerHTML = '<p class="menu-tournament-empty">No tournaments right now.</p>';
+    return;
+  }
+  body.innerHTML = rows.map((tournament) => {
+    const prize = (Number(tournament.prizePoolUSDCents || 0) / 100).toFixed(2);
+    const fee = Number(tournament.entryFeeTickets || 0);
+    const status = tournament.status ? String(tournament.status) : 'open';
+    return `<div class="menu-tournament-row">
+      <span class="menu-tournament-row-name">${escapeMenuText(tournament.name || 'Tournament')}</span>
+      <span class="menu-tournament-row-meta">${escapeMenuText(status)} · $${prize} · <span class="menu-ticket-icon" aria-hidden="true">🎫</span> ${fee}</span>
+    </div>`;
+  }).join('');
+}
+
+function setMenuTournamentStyle() {
+  const offset = document.getElementById('menuTournamentOffset');
+  const panel = document.getElementById('menuTournamentPanel');
+  if (offset) offset.hidden = false;
+  if (panel) panel.hidden = true;
+  try { sessionStorage.removeItem('menuTournamentStyle'); } catch (_) {}
+}

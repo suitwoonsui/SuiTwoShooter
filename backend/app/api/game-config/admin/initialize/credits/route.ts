@@ -12,6 +12,7 @@ import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { getCorridorAdminCapabilityObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { provisionCategoryToU8 } from '@/lib/services/store/catalog/provision-category';
 import {
   isPlatformAppConfigEnabled,
   platformRemoveStockroomItemListing,
@@ -23,6 +24,7 @@ import {
   buildBatchViaChannel,
   buildPlatformCallOptions,
   getCatalogBuildOverrides,
+  catalogObjectGraphParams,
   platformTxClient,
 } from '@/lib/services/platform/client/platform-client';
 import { clearProvisionsCache } from '@/lib/services/store/catalog/provisions';
@@ -84,13 +86,14 @@ export const POST = withApiHandler(
             itemId: 'credits',
             name: 'Credits',
             description: 'Standalone credit item for stockroom pricing.',
-            category: 'utility',
+            category: provisionCategoryToU8('utility'),
             icon: '🎮',
             active: true,
             catalogSender: adminWallet.getAddress(),
             corridorAdminCapId,
             ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
             ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+            ...catalogObjectGraphParams(catalogOverrides),
           },
         }],
       },

@@ -15,18 +15,17 @@ import {
   platformStatsClient,
   platformGameScoreClient,
   platformTxClient,
+  platformMilestonesClient,
   getSonarClient,
   getCorridorCapabilityObjectIdFromEnv,
+  getAppExecutorCapObjectIdFromEnv,
   getCorridorAdminCapabilityObjectIdFromEnv,
   type CallPlatformBackendOptions,
 } from '@/lib/services/platform/client/platform-client';
 import {
-  getClaimedMilestoneIdsFromWake,
   recordClaimed,
-  isWakeMilestoneMarked,
 } from '@/lib/services/achievements/milestones/milestones-service';
 import {
-  buildMilestoneWakeCompleteClaimStats,
   buildMilestoneWakeRevokeStats,
 } from '@/lib/services/achievements/milestones/milestone-wake-mark-payload';
 import {
@@ -38,6 +37,10 @@ import {
   normalizeAdminInventoryItemForPlatform,
   type AdminInventoryItemInput,
 } from '@/lib/services/inventory/admin-inventory-item';
+import {
+  CREDIT_UNIT_KEY,
+  resolveAppHoldingsObjectId,
+} from '@/lib/services/platform/reservoir/wallet-holdings';
 
 // Milestone definitions from MONETIZATION_STRATEGY.md
 export interface MilestoneDefinition {
@@ -151,6 +154,9 @@ export class AchievementService {
   /** Clear cached Aquifer milestone definitions (call after admin updates definitions). */
   clearMilestoneDefinitionsCache(): void {
     invalidateMilestoneDefinitionsPublicCache();
+    void import('@/lib/cache/public-nonuser-data-cache').then((m) =>
+      m.replaceMilestoneDefinitionsPublicSnapshot()
+    );
   }
 
   /**
@@ -465,7 +471,45 @@ export class AchievementService {
     const definitions = await this.getMilestoneDefinitions();
     const allIds = this.collectAllMilestoneDefinitionIds(definitions);
     if (allIds.length === 0) return [];
-    return getClaimedMilestoneIdsFromWake(playerAddress, allIds, undefined);
+    const claimedRes = await platformMilestonesClient.getClaimed(playerAddress);
+    if (!claimedRes.success) return [];
+    const known = new Set(allIds);
+    return (claimedRes.claimedIds ?? [])
+      .map((id) => Number(id))
+      .filter((id) => Number.isFinite(id) && known.has(id));
+  }
+
+  /** Record an app-trusted Sustain milestone receipt. Eligibility stays in the game. */
+  private async recordSustainClaimReceipt(
+    playerAddress: string,
+    milestoneId: number
+  ): Promise<{ success: boolean; error?: string; digest?: string }> {
+    const adminAddr = this.adminWallet.getAddress();
+    const opts: CallPlatformBackendOptions = {
+      senderAddress: adminAddr,
+      adminWalletAddress: adminAddr,
+      identityFromCapOnly: true,
+      corridorCapabilityObjectId: getCorridorCapabilityObjectIdFromEnv() || undefined,
+    };
+    const built = await platformMilestonesClient.claim(
+      {
+        address: playerAddress,
+        claimId: String(milestoneId),
+        definitionKey: String(milestoneId),
+        adminWalletAddress: adminAddr,
+      },
+      opts
+    );
+    if (!built.success) return { success: false, error: built.error ?? 'Sustain claim build failed' };
+    const tx = built.transactions?.[0];
+    if (!tx) return { success: false, error: built.message ?? 'Sustain claim did not return a transaction' };
+    const signed = await this.adminWallet.getKeypair().signTransaction(Buffer.from(tx, 'base64'));
+    const exec = await platformTxClient.executeSigned(
+      { transactionBytesBase64: tx, signature: signed.signature },
+      opts
+    );
+    if (!exec.success) return { success: false, error: exec.error ?? 'Sustain claim execute failed' };
+    return { success: true, digest: exec.digest };
   }
 
   /**
@@ -498,6 +542,7 @@ export class AchievementService {
                 stats: { ...stats },
                 sessionId,
                 corridorCapabilityObjectId: corridorCapId,
+                appExecutorCapObjectId: getAppExecutorCapObjectIdFromEnv(),
                 senderAddress: sender,
               },
             },
@@ -583,33 +628,47 @@ export class AchievementService {
       corridorCapabilityObjectId: corridorCapId,
     };
 
-    const steps: Array<{ op: string; params: Record<string, unknown> }> = [
-      {
-        op: 'sustain-build-distribute',
-        params: {
-          rewards: [
-            {
-              recipientAddress: playerAddress,
-              credits: totalCredits > 0 ? totalCredits : undefined,
-              items: allItems.length ? allItems.map(normalizeAdminInventoryItemForPlatform) : undefined,
-            },
-          ],
-          adminWalletAddress: admin,
-          source: 'achievement:claim:batch',
-        },
-      },
-    ];
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress, execOpts);
+    if (!holdingsObjectId) {
+      return {
+        success: false,
+        error:
+          'No app PlayerHoldingsV2 bag for this wallet. The player must create one (store checkout) before milestone rewards can be paid.',
+        claimIds: [],
+      };
+    }
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      return {
+        success: false,
+        error: 'APP_EXECUTOR_CAP_OBJECT_ID is required for milestone reward payout.',
+        claimIds: [],
+      };
+    }
 
     try {
       const buildRes = await buildBatchViaChannel(
         {
           operations: [
             {
-              operationId: 'channel-composite-ptb',
+              operationId: 'sustain-build-distribute',
               params: {
-                signerAddress: admin,
-                gasBudget: 120_000_000,
-                steps,
+                adminWalletAddress: admin,
+                source: 'achievement:claim:batch',
+                appExecutorCapObjectId,
+                holdingsObjectId,
+                binding: 'app',
+                rewards: [
+                  {
+                    recipientAddress: playerAddress,
+                    credits: totalCredits > 0 ? totalCredits : undefined,
+                    amount: totalCredits > 0 ? totalCredits : undefined,
+                    unitKey: totalCredits > 0 ? CREDIT_UNIT_KEY : undefined,
+                    items: allItems.length ? allItems.map(normalizeAdminInventoryItemForPlatform) : undefined,
+                    holdingsObjectId,
+                    binding: 'app',
+                  },
+                ],
               },
             },
           ],
@@ -619,7 +678,7 @@ export class AchievementService {
       if (!buildRes.success || !buildRes.transactions?.length) {
         return {
           success: false,
-          error: buildRes.errors?.join('; ') ?? buildRes.error ?? 'channel-composite-ptb build failed',
+          error: buildRes.errors?.join('; ') ?? buildRes.error ?? 'sustain-build-distribute build failed',
           claimIds: [],
         };
       }
@@ -634,7 +693,7 @@ export class AchievementService {
         execOpts
       );
       if (!result.success) {
-        return { success: false, error: result.error ?? 'channel-composite-ptb execute failed', claimIds: [] };
+        return { success: false, error: result.error ?? 'sustain-build-distribute execute failed', claimIds: [] };
       }
       return {
         success: true,
@@ -644,7 +703,7 @@ export class AchievementService {
       };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      PlatformLogger.error('Milestone channel-composite-ptb error', { playerAddress, error: msg });
+      PlatformLogger.error('Milestone sustain-build-distribute error', { playerAddress, error: msg });
       return { success: false, error: msg, claimIds: [] };
     }
   }
@@ -671,7 +730,14 @@ export class AchievementService {
       if (this.usePlatformMilestones()) {
         const definitions = await this.getMilestoneDefinitions();
         const allIds = this.collectAllMilestoneDefinitionIds(definitions);
-        const claimedIds = await getClaimedMilestoneIdsFromWake(playerAddress, allIds, undefined);
+        const claimedRes = await platformMilestonesClient.getClaimed(playerAddress);
+        if (!claimedRes.success) {
+          return { success: false, error: claimedRes.error || 'Failed to read Sustain claim receipts' };
+        }
+        const known = new Set(allIds);
+        const claimedIds = (claimedRes.claimedIds ?? [])
+          .map((id) => Number(id))
+          .filter((id) => Number.isFinite(id) && known.has(id));
         this.claimedMilestonesCache.set(playerAddress, { ids: claimedIds, timestamp: Date.now() });
         return { success: true, claimedIds };
       }
@@ -916,7 +982,8 @@ export class AchievementService {
         return { success: false, error: 'Invalid milestone id' };
       }
 
-      if (await isWakeMilestoneMarked(playerAddress, claimMid, undefined)) {
+      const already = await platformMilestonesClient.getClaimed(playerAddress);
+      if (already.success && (already.claimedIds ?? []).map(Number).includes(claimMid)) {
         return {
           success: true,
           claimed: milestone,
@@ -933,7 +1000,6 @@ export class AchievementService {
       }
 
       const baselineClaimedIds = await this.snapshotWakeClaimedBaseline(playerAddress);
-      const adminAddr = this.adminWallet.getAddress();
 
       recordClaimed(getEcosystemIdFromEnv(), getAppIdFromEnv(), playerAddress, String(milestone.milestoneId ?? 0));
 
@@ -957,7 +1023,7 @@ export class AchievementService {
             success: false,
             error:
               composite.error ??
-              'Reward payout failed. Ensure platform is reachable, API key is set, and channel-composite-ptb is available.',
+              'Reward payout failed. Ensure platform is reachable, API key is set, and sustain-build-distribute is available.',
             wakeMarkWritten: false,
           };
         }
@@ -970,15 +1036,7 @@ export class AchievementService {
         payoutDigest = composite.digest;
       }
 
-      const completeWake = buildMilestoneWakeCompleteClaimStats({
-        milestoneId: claimMid,
-        playerAddress,
-        lastActorAddress: adminAddr,
-        credits: milestone.credits,
-        items: (milestone.items ?? []).map(normalizeAdminInventoryItemForPlatform),
-        linkageDigest: payoutDigest,
-      });
-      const wakeRes = await this.submitWakeStatsBatch(playerAddress, completeWake);
+      const wakeRes = await this.recordSustainClaimReceipt(playerAddress, claimMid);
       if (!wakeRes.success) {
         this.claimedMilestonesCache.set(playerAddress, { ids: baselineClaimedIds, timestamp: Date.now() });
         return {
@@ -1088,11 +1146,13 @@ export class AchievementService {
         };
       }
 
+      const baselineClaimedIds = await this.snapshotWakeClaimedBaseline(playerAddress);
+      const already = new Set(baselineClaimedIds);
       const toClaim: EligibleAchievement[] = [];
       for (const m of eligibleMilestones) {
         const mid = Number(m.milestoneId ?? 0);
         if (!Number.isFinite(mid) || mid < 1) continue;
-        if (!(await isWakeMilestoneMarked(playerAddress, mid, undefined))) toClaim.push(m);
+        if (!already.has(mid)) toClaim.push(m);
       }
 
       if (toClaim.length === 0) {
@@ -1111,9 +1171,6 @@ export class AchievementService {
           error: 'Milestone claim requires platform. Set PLATFORM_BACKEND_URL, ECOSYSTEM_ID, and APP_ID.',
         };
       }
-
-      const baselineClaimedIds = await this.snapshotWakeClaimedBaseline(playerAddress);
-      const adminAddr = this.adminWallet.getAddress();
 
       for (const m of toClaim) {
         recordClaimed(getEcosystemIdFromEnv(), getAppIdFromEnv(), playerAddress, String(m.milestoneId ?? 0));
@@ -1157,7 +1214,7 @@ export class AchievementService {
           claimed: [],
           error:
             composite.error ??
-            'Milestone composite failed. Ensure platform is reachable, API key is set, and channel-composite-ptb is available.',
+            'Milestone payout failed. Ensure platform is reachable, API key is set, and sustain-build-distribute is available.',
           wakeMarkWritten: false,
         };
       }
@@ -1172,26 +1229,14 @@ export class AchievementService {
 
       const rewardsDistributed = hasRewards;
       const rewardsError: string | undefined = undefined;
-      const payoutDigest = hasRewards ? composite.digest : undefined;
 
-      const completeWake: Record<string, number> = {};
+      let wakeOnce: { success: boolean; error?: string; digest?: string } = { success: true };
       for (const m of toClaim) {
         const mid = Number(m.milestoneId ?? 0);
         if (!Number.isFinite(mid) || mid < 1) continue;
-        Object.assign(
-          completeWake,
-          buildMilestoneWakeCompleteClaimStats({
-            milestoneId: mid,
-            playerAddress,
-            lastActorAddress: adminAddr,
-            credits: m.credits,
-            items: (m.items ?? []).map(normalizeAdminInventoryItemForPlatform),
-            linkageDigest: payoutDigest,
-          })
-        );
+        wakeOnce = await this.recordSustainClaimReceipt(playerAddress, mid);
+        if (!wakeOnce.success) break;
       }
-
-      const wakeOnce = await this.submitWakeStatsBatch(playerAddress, completeWake);
       if (!wakeOnce.success) {
         this.claimedMilestonesCache.set(playerAddress, { ids: baselineClaimedIds, timestamp: Date.now() });
         return {
@@ -1225,7 +1270,7 @@ export class AchievementService {
         rewardsError,
         wakeMarkWritten: true,
         wakePrimaryDigest: wakeOnce.digest,
-        wakeLinkageDigest: payoutDigest,
+        wakeLinkageDigest: hasRewards ? composite.digest : undefined,
       };
     } catch (error) {
       PlatformLogger.error('Error claiming batch milestones', {
@@ -1362,7 +1407,7 @@ export class AchievementService {
     return eligible;
   }
 
-  /** @removed buildMilestoneClaimTransaction — claim flow uses Channel; payouts use channel-composite-ptb (Sustain only) when applicable. */
+  /** @removed buildMilestoneClaimTransaction — claim flow uses Channel; payouts use sustain-build-distribute when applicable. */
 
   /**
    * Unclaim by milestoneId: sets Wake mark row state=0 and clears linkage scalars.

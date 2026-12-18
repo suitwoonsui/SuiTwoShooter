@@ -27,9 +27,15 @@ const tierNames = [
   'Legendary (5)',
 ];
 
+function formatMs(ms: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return '—';
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString();
+}
+
 export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddress, styles }: BadgesTabProps) {
   const [badgeAction, setBadgeAction] = useState<'mint' | 'burn' | 'cleanup' | 'update-image'>('mint');
-  const [badgeContract, setBadgeContract] = useState<'new' | 'old'>('new');
   const [badgePlayerAddress, setBadgePlayerAddress] = useState('');
   const [tier, setTier] = useState<number>(0);
   const [badgeId, setBadgeId] = useState('');
@@ -46,16 +52,117 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
     error?: string;
     requiresPlayerSignature?: boolean;
   } | null>(null);
-  
-  // Contract selection for wallet discovery (separate from badgeContract which is for badge operations)
-  const [discoveryContractSelection, setDiscoveryContractSelection] = useState<'new' | 'old'>('new');
+  const [statusAddress, setStatusAddress] = useState('');
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [playerRecord, setPlayerRecord] = useState<{
+    address: string;
+    badgeId: string | null;
+    badgeName: string | null;
+    badgeTier: number | null;
+    mintedAtMs: number | null;
+    gamesPlayed: number | null;
+    storeDiscount: number | null;
+    gameplayDiscount: number | null;
+    insigniaTier: number | null;
+    insigniaUpdatedAtMs: number | null;
+    insigniaVersion: number | null;
+    signalNftObjectId: string | null;
+    badgeError?: string;
+    insigniaError?: string;
+  } | null>(null);
+
+  const loadPlayerRecord = async (address: string) => {
+    const addr = address.trim();
+    if (!addr.startsWith('0x') || addr.length !== 66) {
+      setPlayerRecord({
+        address: addr,
+        badgeId: null,
+        badgeName: null,
+        badgeTier: null,
+        mintedAtMs: null,
+        gamesPlayed: null,
+        storeDiscount: null,
+        gameplayDiscount: null,
+        insigniaTier: null,
+        insigniaUpdatedAtMs: null,
+        insigniaVersion: null,
+        signalNftObjectId: null,
+        badgeError: 'Enter a Sui address (0x and 64 hex characters).',
+      });
+      return;
+    }
+    setStatusLoading(true);
+    setStatusAddress(addr);
+    try {
+      const badgeResponse = await fetch(getApiUrl(`api/badges/${addr}`));
+      const badgeData = await badgeResponse.json();
+      const hasBadge = badgeResponse.ok && badgeData.success && badgeData.hasBadge && badgeData.badge;
+      const insigniaHeaders: Record<string, string> = {};
+      if (connectedAddress) insigniaHeaders['X-Admin-Wallet'] = connectedAddress;
+      const insigniaResponse = await fetch(getApiUrl(`api/admin/insignia/${addr}`), { headers: insigniaHeaders });
+      const insigniaData = await insigniaResponse.json();
+      const insigniaOk = insigniaResponse.ok && insigniaData.success === true;
+      const hasInsignia = insigniaOk && insigniaData.decoded?.hasStatus === true;
+      const minted = hasBadge && Number.isFinite(badgeData.badge.mintDate) && badgeData.badge.mintDate > 0
+        ? badgeData.badge.mintDate
+        : null;
+      const updated = hasInsignia && Number.isFinite(insigniaData.decoded?.updatedAtMs) && insigniaData.decoded.updatedAtMs > 0
+        ? insigniaData.decoded.updatedAtMs
+        : null;
+      setPlayerRecord({
+        address: addr,
+        badgeId: hasBadge ? String(badgeData.badge.badgeId || '') : null,
+        badgeName: hasBadge && typeof badgeData.badge.name === 'string' && badgeData.badge.name.trim()
+          ? badgeData.badge.name
+          : null,
+        badgeTier: hasBadge && Number.isFinite(badgeData.badge.tier) ? badgeData.badge.tier : null,
+        mintedAtMs: minted,
+        gamesPlayed: hasBadge && Number.isFinite(badgeData.badge.gamesPlayed) ? badgeData.badge.gamesPlayed : null,
+        storeDiscount: hasBadge && Number.isFinite(badgeData.badge.discounts?.store) ? badgeData.badge.discounts.store : null,
+        gameplayDiscount: hasBadge && Number.isFinite(badgeData.badge.discounts?.gameplay) ? badgeData.badge.discounts.gameplay : null,
+        insigniaTier: hasInsignia && typeof insigniaData.decoded?.tier === 'number' ? insigniaData.decoded.tier : null,
+        insigniaUpdatedAtMs: updated,
+        insigniaVersion: hasInsignia && typeof insigniaData.decoded?.version === 'number' ? insigniaData.decoded.version : null,
+        signalNftObjectId: hasInsignia && typeof insigniaData.decoded?.signalNftObjectId === 'string'
+          ? insigniaData.decoded.signalNftObjectId
+          : null,
+        badgeError: hasBadge ? undefined : (badgeData.error || 'No badge on this wallet.'),
+        insigniaError: insigniaOk ? undefined : (insigniaData.error || 'Insignia status was not loaded.'),
+      });
+    } catch (error) {
+      setPlayerRecord({
+        address: addr,
+        badgeId: null,
+        badgeName: null,
+        badgeTier: null,
+        mintedAtMs: null,
+        gamesPlayed: null,
+        storeDiscount: null,
+        gameplayDiscount: null,
+        insigniaTier: null,
+        insigniaUpdatedAtMs: null,
+        insigniaVersion: null,
+        signalNftObjectId: null,
+        badgeError: error instanceof Error ? error.message : 'Network error',
+      });
+    } finally {
+      setStatusLoading(false);
+    }
+  };
   
   // Check if wallet has badges
   const checkWalletExists = async (address: string): Promise<boolean> => {
     try {
-      const response = await fetch(getApiUrl(`api/badges/${address}?contract=${discoveryContractSelection}`));
+      const response = await fetch(getApiUrl(`api/badges/${address}`));
       const data = await response.json();
-      return response.ok && data.success && data.hasBadge;
+      if (response.ok && data.success && data.hasBadge) return true;
+      const headers: Record<string, string> = {};
+      if (connectedAddress) headers['X-Admin-Wallet'] = connectedAddress;
+      const insigniaResponse = await fetch(getApiUrl(`api/admin/insignia/${address}`), { headers });
+      const insigniaData = await insigniaResponse.json();
+      const tier = insigniaData?.decoded?.tier;
+      const signal = insigniaData?.decoded?.signalNftObjectId;
+      return insigniaResponse.ok && insigniaData.success === true && (typeof tier === 'number' || typeof signal === 'string');
     } catch {
       return false;
     }
@@ -67,8 +174,8 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
     connectedAddress,
     adminAddress,
     discoveryType: 'badges',
+    discoveryLabel: 'badges or Insignia',
     checkWalletExists,
-    contract: discoveryContractSelection,
   });
 
   const handleBadgeLookup = async () => {
@@ -84,7 +191,7 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
         return;
       }
 
-      const response = await fetch(getApiUrl(`api/badges/${lookupAddress}?contract=${badgeContract}`));
+      const response = await fetch(getApiUrl(`api/badges/${lookupAddress}`));
       const data = await response.json();
 
       if (response.ok && data.success && data.hasBadge && data.badge) {
@@ -96,6 +203,7 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
         if (badgeAction === 'burn') {
           setBadgeId(data.badge.badgeId);
         }
+        void loadPlayerRecord(lookupAddress);
       } else {
         const errorMsg = data.error || (data.hasBadge === false ? 'Player does not have a badge' : 'Failed to lookup badge');
         setLookupResult({
@@ -194,7 +302,6 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
         },
         body: JSON.stringify({
           action: badgeAction,
-          contract: badgeContract,
           ...(badgeAction === 'mint' || badgeAction === 'cleanup' ? { playerAddress: badgePlayerAddress } : {}),
           ...(badgeAction === 'mint' ? { tier } : {}),
           ...(badgeAction === 'burn' ? { badgeId } : {}),
@@ -214,6 +321,7 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
           setBadgePlayerAddress('');
           if (badgeAction === 'mint') {
             setTier(0);
+            if (badgePlayerAddress.trim()) void loadPlayerRecord(badgePlayerAddress);
           }
         } else {
           setBadgeId('');
@@ -239,8 +347,8 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
       {/* Wallet Discovery Section */}
       <WalletDiscoveryUI
         styles={styles}
-        title="🔍 Discover Wallets with Badges"
-        discoverButtonText="🔍 Discover All Wallets with Badges"
+        title="🔍 Discover Wallets with Badges or Insignia"
+        discoverButtonText="🔍 Discover Badges and Insignia"
         searchAddress={walletDiscovery.searchAddress}
         setSearchAddress={walletDiscovery.setSearchAddress}
         onSearch={walletDiscovery.handleSearchWallet}
@@ -248,16 +356,13 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
         searchingWallet={walletDiscovery.searchingWallet}
         discoveringWallets={walletDiscovery.discoveringWallets}
         discoveredWalletsCount={walletDiscovery.discoveredWallets.length}
-        contractSelection={discoveryContractSelection}
-        setContractSelection={setDiscoveryContractSelection}
-        contractSelectionEnvVar="OLD_BADGE_REGISTRY_OBJECT_ID_TESTNET"
       />
       
       {/* Display discovered wallets with click-to-copy functionality */}
       {walletDiscovery.discoveredWallets.length > 0 && (
         <div style={{ marginTop: '1rem', padding: '1rem', backgroundColor: styles.bgSecondary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
           <p style={{ marginBottom: '0.5rem', color: styles.textSecondary }}>
-            Found {walletDiscovery.discoveredWallets.length} wallet(s) with badges:
+            Found {walletDiscovery.discoveredWallets.length} wallet(s) with a badge or Insignia status:
           </p>
           <div
             style={{
@@ -288,7 +393,8 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
                 onClick={() => {
                   navigator.clipboard.writeText(address);
                   setBadgePlayerAddress(address);
-                  alert('Address copied and filled in!');
+                  setStatusAddress(address);
+                  void loadPlayerRecord(address);
                 }}
                 title="Click row to copy and fill player address; use Copy button to only copy"
               >
@@ -298,6 +404,76 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
           </div>
         </div>
       )}
+
+      <div style={{ padding: '1rem', backgroundColor: styles.bgSecondary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
+        <h3 style={{ marginTop: 0, marginBottom: '0.5rem', color: styles.text }}>Player badge and Insignia</h3>
+        <p style={{ marginTop: 0, color: styles.textSecondary }}>
+          The badge is the soulbound NFT this wallet owns. Insignia is a separate status. Linked badge is the NFT id stored on that status, when one was written.
+        </p>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <input
+            type="text"
+            value={statusAddress}
+            onChange={(e) => setStatusAddress(e.target.value)}
+            placeholder="0x..."
+            style={{
+              flex: 1,
+              minWidth: '280px',
+              padding: '0.75rem',
+              fontSize: '1rem',
+              border: `1px solid ${styles.border}`,
+              borderRadius: '4px',
+              backgroundColor: styles.inputBg,
+              color: styles.text,
+              fontFamily: 'monospace',
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => void loadPlayerRecord(statusAddress)}
+            disabled={statusLoading || !statusAddress.trim()}
+            style={{
+              padding: '0.75rem 1rem',
+              backgroundColor: statusLoading || !statusAddress.trim() ? styles.buttonDisabled : styles.buttonPrimary,
+              color: 'white',
+              border: 'none',
+              borderRadius: '4px',
+              cursor: statusLoading || !statusAddress.trim() ? 'not-allowed' : 'pointer',
+              fontWeight: 'bold',
+            }}
+          >
+            {statusLoading ? 'Loading…' : 'Load'}
+          </button>
+        </div>
+        {playerRecord && (
+          <div style={{ marginTop: '1rem', display: 'grid', gap: '0.35rem', color: styles.text }}>
+            <div><strong>Wallet:</strong> <CopyableAddress value={playerRecord.address} styles={styles} compact /></div>
+            <div><strong>Badge:</strong> {playerRecord.badgeId ? <code style={{ wordBreak: 'break-all' }}>{playerRecord.badgeId}</code> : (playerRecord.badgeError || 'None')}</div>
+            <div><strong>Badge name:</strong> {playerRecord.badgeName || '—'}</div>
+            <div><strong>Badge tier:</strong> {playerRecord.badgeTier === null ? '—' : (tierNames[playerRecord.badgeTier] ?? String(playerRecord.badgeTier))}</div>
+            <div><strong>Minted:</strong> {formatMs(playerRecord.mintedAtMs)}</div>
+            <div><strong>Games played:</strong> {playerRecord.gamesPlayed === null ? '—' : playerRecord.gamesPlayed}</div>
+            <div><strong>Store discount:</strong> {playerRecord.storeDiscount === null ? '—' : `${playerRecord.storeDiscount}%`}</div>
+            <div><strong>Gameplay discount:</strong> {playerRecord.gameplayDiscount === null ? '—' : `${playerRecord.gameplayDiscount}%`}</div>
+            <div><strong>Insignia tier:</strong> {playerRecord.insigniaTier === null ? 'No status' : (tierNames[playerRecord.insigniaTier] ?? String(playerRecord.insigniaTier))}</div>
+            <div><strong>Insignia updated:</strong> {formatMs(playerRecord.insigniaUpdatedAtMs)}</div>
+            <div><strong>Insignia version:</strong> {playerRecord.insigniaVersion === null ? '—' : playerRecord.insigniaVersion}</div>
+            <div>
+              <strong>Linked badge:</strong>{' '}
+              {playerRecord.signalNftObjectId ? <code style={{ wordBreak: 'break-all' }}>{playerRecord.signalNftObjectId}</code> : '—'}
+            </div>
+            {playerRecord.insigniaError && (
+              <div style={{ color: styles.textError }}>{playerRecord.insigniaError}</div>
+            )}
+            {playerRecord.badgeId && playerRecord.insigniaTier !== null && !playerRecord.signalNftObjectId && (
+              <div style={{ color: styles.textSecondary }}>This wallet owns a badge. The Insignia status does not point at it.</div>
+            )}
+            {playerRecord.badgeId && playerRecord.signalNftObjectId && playerRecord.badgeId.toLowerCase() !== playerRecord.signalNftObjectId.toLowerCase() && (
+              <div style={{ color: styles.textSecondary }}>The status points at a different badge than the one this wallet owns.</div>
+            )}
+          </div>
+        )}
+      </div>
 
       <form onSubmit={handleBadgesSubmit} style={{ display: isAdminWalletConnected ? 'flex' : 'none', flexDirection: 'column', gap: '1.5rem' }}>
         {/* Action Selector */}
@@ -347,47 +523,6 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
             Update Image URL
           </label>
         </div>
-      </div>
-
-      <div>
-        <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
-          Contract:
-        </label>
-        <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap' }}>
-          <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', color: styles.text }}>
-            <input
-              type="radio"
-              value="new"
-              checked={badgeContract === 'new'}
-              onChange={(e) => {
-                setBadgeContract(e.target.value as 'new' | 'old');
-                setLookupResult(null);
-                setBadgeId('');
-              }}
-              style={{ marginRight: '0.5rem' }}
-            />
-            New Contract
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', color: styles.text }}>
-            <input
-              type="radio"
-              value="old"
-              checked={badgeContract === 'old'}
-              onChange={(e) => {
-                setBadgeContract(e.target.value as 'new' | 'old');
-                setLookupResult(null);
-                setBadgeId('');
-              }}
-              style={{ marginRight: '0.5rem' }}
-            />
-            Old Contract
-          </label>
-        </div>
-        {badgeContract === 'old' && (
-          <p style={{ marginTop: '0.5rem', fontSize: '0.9rem', color: styles.textSecondary, fontStyle: 'italic' }}>
-            ⚠️ Make sure OLD_GAME_SCORE_CONTRACT_TESTNET and OLD_BADGE_REGISTRY_OBJECT_ID_TESTNET are configured in environment variables.
-          </p>
-        )}
       </div>
 
       {badgeAction === 'update-image' ? (
@@ -552,9 +687,6 @@ export function BadgesTab({ isAdminWalletConnected, connectedAddress, adminAddre
         <div>
           <div style={{ marginBottom: '1rem', padding: '1rem', backgroundColor: styles.bgInfo, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
             <strong style={{ color: styles.text }}>🔍 Lookup Badge ID by Player Address:</strong>
-            <p style={{ marginTop: '0.5rem', marginBottom: '0.5rem', fontSize: '0.9rem', color: styles.textSecondary, fontStyle: 'italic' }}>
-              Querying: <strong>{badgeContract === 'old' ? 'OLD' : 'NEW'} Contract</strong>
-            </p>
             <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
               <input
                 type="text"

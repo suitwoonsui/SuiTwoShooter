@@ -30,26 +30,16 @@ export const GET = withApiHandler(
 
     try {
       const platformOptions = buildPlatformCallOptions(request);
-      // Get tournament IDs the player has entered
-      const enteredTournamentsResult = await tournamentService.getPlayerEnteredTournaments(playerAddress, platformOptions);
-      
-      if (!enteredTournamentsResult.success) {
+      const stored = await tournamentService.readStoredPlayerEnteredTournaments(playerAddress);
+      const tournaments =
+        stored ?? (await tournamentService.refreshPlayerEnteredTournaments(playerAddress, platformOptions));
+
+      if (tournaments.length === 0) {
         return {
           success: true,
           tournaments: [],
         };
       }
-
-      const objectIds = enteredTournamentsResult.objectIds ?? [];
-
-      if (objectIds.length === 0) {
-        return {
-          success: true,
-          tournaments: [],
-        };
-      }
-
-      const tournaments = await tournamentService.getTournamentsByObjectIds(objectIds);
 
       // Get player's ticket count from platform backend
       const { platformGamePassClient } = await import('@/lib/services/platform/client/platform-client');

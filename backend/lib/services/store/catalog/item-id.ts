@@ -26,6 +26,17 @@ export function toDynamicProvisionKey(rawId: string): string {
   return normalizeRaw(rawId);
 }
 
+const NON_LEVELED_HOLDINGS_KEYS = new Set(['destroy_all', 'boss_kill_shot', 'credits', 'tickets']);
+
+/** Balance key stored on the wallet bag. Leveled items use item_level; single SKUs do not. */
+export function holdingsUnitKey(itemId: string, level?: number): string {
+  const key = toDynamicProvisionKey(itemId);
+  if (NON_LEVELED_HOLDINGS_KEYS.has(key)) return key;
+  const lvl = Number(level);
+  if (!Number.isInteger(lvl) || lvl < 1) return key;
+  return `${key}_${lvl}`;
+}
+
 export function resolveProvisionItemType(rawId: string): number | undefined {
   const dynamic = toDynamicProvisionKey(rawId);
   return ITEM_TYPE_BY_DYNAMIC[dynamic];

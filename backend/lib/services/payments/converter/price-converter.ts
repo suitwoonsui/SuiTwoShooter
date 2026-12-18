@@ -20,6 +20,24 @@ export function getMEWSDecimals(): number {
   return config.sui.network === 'testnet' ? 9 : 6;
 }
 
+/** Gauge always quotes SUI and USDC. MEWS is optional and arrives as an extra once that coin has a price. */
+function mewsUsdFromGauge(prices: { mews?: number; extras?: Record<string, number> }): number {
+  if (typeof prices.mews === 'number' && prices.mews > 0) return prices.mews;
+  const extras = prices.extras;
+  if (!extras) return 0;
+  for (const [symbol, usd] of Object.entries(extras)) {
+    const key = symbol.toUpperCase();
+    if (
+      (key === 'MEWS' || key === 'MEWS_TESTNET' || key === 'MEWS_MAINNET') &&
+      typeof usd === 'number' &&
+      usd > 0
+    ) {
+      return usd;
+    }
+  }
+  return 0;
+}
+
 interface TokenPrices {
   sui: number;
   mews: number;
@@ -81,17 +99,27 @@ export class PriceConverter {
         };
       }
 
-        const gaugeResult = await platformGaugeClient.getTokenPrices(buildPlatformCallOptions());
+        const tokenCfg = getConfig().token;
+        const mewsCoinType = (tokenCfg.mewsPricingTokenTypeId || tokenCfg.mewsTokenTypeId)?.trim();
+        const gaugeResult = await platformGaugeClient.getTokenPrices({
+          ...buildPlatformCallOptions(),
+          ...(mewsCoinType && mewsCoinType.includes('::') ? { coinType: mewsCoinType } : {}),
+        });
         if (gaugeResult.success && gaugeResult.prices) {
           const prices: TokenPrices = {
             sui: gaugeResult.prices.sui,
-            mews: gaugeResult.prices.mews,
+            mews: mewsUsdFromGauge(gaugeResult.prices),
             usdc: gaugeResult.prices.usdc ?? 1.0,
           };
+          const mewsSource =
+            gaugeResult.sources?.mews ||
+            gaugeResult.sources?.extras?.MEWS ||
+            gaugeResult.sources?.extras?.MEWS_TESTNET ||
+            'default';
           const sources: PriceSources = gaugeResult.sources
             ? {
                 sui: (gaugeResult.sources.sui ?? 'default') as PriceSources['sui'],
-                mews: (gaugeResult.sources.mews ?? 'default') as PriceSources['mews'],
+                mews: mewsSource as PriceSources['mews'],
                 usdc: 'fixed',
               }
             : { sui: 'default', mews: 'default', usdc: 'fixed' };
@@ -195,6 +223,37 @@ export class PriceConverter {
         error: error instanceof Error ? error.message : 'Unknown error',
       };
     }
+  }
+
+  /**
+   * Vault balances are raw token units. Display uses USD cents.
+   * USDC is 1:1. SUI/MEWS use Gauge.
+   */
+  async convertTokenRawToUsdCents(
+    raw: string | undefined,
+    token: 'SUI' | 'MEWS' | 'USDC'
+  ): Promise<number> {
+    if (raw == null || raw === '') return 0;
+    let units: bigint;
+    try {
+      units = BigInt(raw);
+    } catch {
+      return 0;
+    }
+    if (units <= 0n) return 0;
+
+    if (token === 'USDC') {
+      return Number((units * 100n) / 1_000_000n);
+    }
+
+    const pricesResult = await this.getTokenPrices();
+    if (!pricesResult.success || !pricesResult.prices) return 0;
+    const usdPerToken = token === 'SUI' ? pricesResult.prices.sui : pricesResult.prices.mews;
+    if (!(typeof usdPerToken === 'number') || !(usdPerToken > 0)) return 0;
+    const decimals = token === 'SUI' ? 9 : getMEWSDecimals();
+    const human = Number(units) / Math.pow(10, decimals);
+    if (!Number.isFinite(human)) return 0;
+    return Math.max(0, Math.round(human * usdPerToken * 100));
   }
 
   /**

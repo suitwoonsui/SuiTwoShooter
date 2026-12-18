@@ -381,7 +381,7 @@ function showSoundTest() {
   }
 
   if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Loading sound test... Please wait');
+    MenuPanelLoading.show('Opening sound test.');
   }
   
   // Remove any existing click-outside handlers from other panels

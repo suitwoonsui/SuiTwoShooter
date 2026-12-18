@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdminStyles } from '../types';
 import { getApiUrl } from '../utils/get-api-url';
 import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
-import { deriveItemOrderFromOfferOrder } from '../utils/stockroom-item-order';
+import { deriveItemOrderFromOfferOrder, savedOrderReflectedInReadBack } from '../utils/stockroom-item-order';
 
 interface StockroomTabProps {
   isAdminWalletConnected: boolean;
@@ -406,22 +406,18 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
     setBundlePriceUsd(Math.max(0, Math.round(discounted * 100) / 100));
   }, [bucketTotalUsd, bundleDiscountPct]);
 
-  const loadOffers = async (): Promise<string[] | null> => {
+  const loadOffers = async (opts?: { refresh?: boolean }): Promise<string[] | null> => {
     setLoading(true);
     setError(null);
     try {
-      const [offersRes, catalogRes] = await Promise.all([
-        fetch(getApiUrl('api/store/admin/stockroom/offers')),
-        fetch(getApiUrl('api/store/admin/catalog')),
-      ]);
+      const qs = opts?.refresh ? '?refresh=1' : '';
+      const offersRes = await fetch(getApiUrl('api/store/admin/stockroom/offers') + qs);
       const offersData = await offersRes.json();
-      const catalogData = await catalogRes.json();
       if (!offersRes.ok || !offersData.success) throw new Error(offersData.error || 'Failed to load stockroom data');
-      if (!catalogRes.ok || !catalogData.success) throw new Error(catalogData.error || 'Failed to load provisions catalog');
 
       const loadedOffers: OfferMap = offersData.offers || {};
       const loadedOfferOrder: string[] | null = Array.isArray(offersData.offerOrder) ? offersData.offerOrder : null;
-      const loadedCatalog: CatalogMap = catalogData.catalog || {};
+      const loadedCatalog: CatalogMap = offersData.catalog || {};
       const nextPrices: Record<string, number> = {};
       const nextStandalonePrices: Record<string, number> = {};
       for (const [itemId, item] of Object.entries(loadedCatalog)) {
@@ -737,17 +733,9 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
       // The on-chain write may take a moment to be reflected by the read path.
       // Poll a few times so the admin doesn't see the old order "snap back".
       const wantAll = offerIdsToSave.map((s) => String(s));
-      const matchesExactly = (arr: unknown) => {
-        if (!Array.isArray(arr)) return false;
-        if (arr.length !== wantAll.length) return false;
-        for (let i = 0; i < wantAll.length; i++) {
-          if (String(arr[i] ?? '') !== wantAll[i]) return false;
-        }
-        return true;
-      };
       let ok = false;
       for (let attempt = 0; attempt < 6; attempt++) {
-        const current = await loadOffers();
+        const current = await loadOffers({ refresh: true });
         console.log('[STOCKROOM ADMIN] saveCatalogOrder poll read-back', {
           attempt,
           wantCount: wantAll.length,
@@ -755,7 +743,7 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
           gotPreview: Array.isArray(current) ? current.slice(0, 25) : null,
           gotTailPreview: Array.isArray(current) ? current.slice(-10) : null,
         });
-        if (matchesExactly(current)) {
+        if (savedOrderReflectedInReadBack(wantAll, current)) {
           ok = true;
           break;
         }
@@ -1086,7 +1074,7 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
         throw new Error(data.error || 'Failed to save bundle offer');
       }
       alert(`✅ ${data.message}`);
-      await loadOffers();
+      await loadOffers({ refresh: true });
       clearBundleForm();
     } catch (e: unknown) {
       const anyErr = e as any;
@@ -1127,7 +1115,7 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
 
   useEffect(() => {
     if (isAdminWalletConnected) {
-      loadOffers();
+      loadOffers({ refresh: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdminWalletConnected]);
@@ -1142,7 +1130,7 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
       <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '1rem' }}>
         <button
           type="button"
-          onClick={loadOffers}
+          onClick={() => loadOffers({ refresh: true })}
           disabled={!isAdminWalletConnected || loading || initializing}
           style={{
             ...styles.button,
@@ -1406,7 +1394,7 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
                 <div style={{ fontSize: '0.8rem', color: styles.textSecondary }}>
                   This is the order players see in the Credits tab. It’s persisted on-chain in Stockroom `catalog_order`.
                 </div>
-                {sortedCreditPackOfferEntries.length === 0 ? (
+                {sortedCreditTabOfferIds.length === 0 ? (
                   <div style={{ color: styles.textSecondary, fontSize: '0.85rem' }}>None loaded.</div>
                 ) : (
                   sortedCreditTabOfferIds.map((offerId, idx) => {
@@ -1555,7 +1543,7 @@ export function StockroomTab({ isAdminWalletConnected, connectedAddress, adminAd
                 <div style={{ fontSize: '0.8rem', color: styles.textSecondary }}>
                   This is the order players see in the Tickets tab. It’s persisted on-chain in Stockroom `catalog_order`.
                 </div>
-                {sortedTicketPackOfferEntries.length === 0 ? (
+                {sortedTicketTabOfferIds.length === 0 ? (
                   <div style={{ color: styles.textSecondary, fontSize: '0.85rem' }}>None loaded.</div>
                 ) : (
                   sortedTicketTabOfferIds.map((offerId, idx) => {

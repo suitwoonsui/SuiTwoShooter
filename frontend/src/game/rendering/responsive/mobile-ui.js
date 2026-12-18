@@ -484,8 +484,7 @@ const MobileUI = {
     }
     
     if (distanceElement && typeof game !== 'undefined') {
-      const distanceValue = Math.floor(game.distance / 100);
-      distanceElement.textContent = distanceValue;
+      distanceElement.textContent = formatMobileDistance(game.distance);
     }
     
     if (coinsElement && typeof game !== 'undefined') {

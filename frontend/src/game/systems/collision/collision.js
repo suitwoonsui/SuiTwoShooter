@@ -152,7 +152,7 @@ function checkEnemyProjectileCollision() {
         }
         
         // Reset coin streak when force field is hit
-        game.forceField.coinStreak = 0;
+        resetCoinStreak();
         
         // Visual effect for force field hit
         createForceFieldHitEffect(b.x, b.y);
@@ -173,7 +173,7 @@ function checkEnemyProjectileCollision() {
         }
         
         // Reset coin streak when player is hit
-        game.forceField.coinStreak = 0;
+        resetCoinStreak();
         
         return true;
       }

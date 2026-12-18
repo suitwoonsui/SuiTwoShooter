@@ -21,17 +21,116 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
 const StoreGamePassTab = {
   _balanceHydrateInFlightByAddress: new Map(),
 
-  _renderBalanceSectionHTML(gamePassStatus) {
+  _storeContext() {
+    if (typeof getStoreState === 'function') {
+      const state = getStoreState();
+      if (state?.context) return state.context;
+    }
+    if (typeof StoreService !== 'undefined' && StoreService._state) {
+      return StoreService._state.context || 'main-menu';
+    }
+    return 'main-menu';
+  },
+
+  _escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  },
+
+  _escapeJs(value) {
+    return String(value ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  },
+
+  _iconFor(id) {
+    if (typeof storeIconForId === 'function') return storeIconForId(id);
+    if (id === 'tickets') return '🎫';
+    return '🪙';
+  },
+
+  _renderBalanceSectionHTML(gamePassStatus, includeTickets) {
     const hasStatus = !!(gamePassStatus && typeof gamePassStatus === 'object');
     const isLoading = !hasStatus;
     const credits = hasStatus ? (gamePassStatus.gamesRemaining ?? gamePassStatus.credits ?? 0) : 0;
+    const tickets = hasStatus ? (gamePassStatus.ticketCount ?? 0) : 0;
+    const creditText = isLoading ? '…' : credits.toLocaleString();
+    const ticketText = isLoading ? '…' : tickets.toLocaleString();
+    const creditIcon = this._iconFor('credits');
+    const ticketIcon = this._iconFor('tickets');
+    const ticketChip = includeTickets
+      ? `<div class="game-pass-balance-chip game-pass-balance-chip--ticket">
+          <span class="game-pass-balance-icon store-icon--ticket" aria-hidden="true">${ticketIcon}</span>
+          <span id="storeTicketsBalanceTickets">${ticketText}</span>
+        </div>`
+      : '';
     return `
-      <div class="game-pass-status" style="margin-bottom: 1rem;">
-        <div class="game-pass-status-label">Your balance</div>
-        <div class="game-pass-status-line">
-          <span class="game-pass-status-label">Credits:</span>
-          <span class="game-pass-status-value" id="storeGamePassBalanceCredits">${isLoading ? 'Loading…' : credits.toLocaleString()}</span>
+      <div class="game-pass-balance-chip">
+        <span class="game-pass-balance-icon" aria-hidden="true">${creditIcon}</span>
+        <span id="storeGamePassBalanceCredits">${creditText}</span>
+      </div>
+      ${ticketChip}
+    `;
+  },
+
+  _paintBalance(gamePassStatus, includeTickets) {
+    const host = document.getElementById('storeGamePassBalance');
+    if (!host) return;
+    host.hidden = false;
+    host.innerHTML = this._renderBalanceSectionHTML(gamePassStatus, includeTickets);
+  },
+
+  _priceCaption(shelfPrice, badgeDiscount, paymentToken, freshPrices, listPrice) {
+    const shelf = Number(shelfPrice) || 0;
+    const list = Math.max(shelf, Number(listPrice) || 0);
+    const discountedPrice = shelf * (1 - (badgeDiscount / 100));
+    const tokenSymbol = paymentToken === 'sui' ? 'SUI' : (paymentToken === 'usdc' ? 'USDC' : 'MEWS');
+    const tokenPrice = typeof convertUsdToToken === 'function'
+      ? convertUsdToToken(discountedPrice, paymentToken, freshPrices).formatted
+      : 'N/A';
+    let wasFormatted = '';
+    if (list > discountedPrice + 0.0001 && typeof convertUsdToToken === 'function') {
+      const was = convertUsdToToken(list, paymentToken, freshPrices);
+      if (was && was.formatted) wasFormatted = was.formatted;
+    }
+    return `
+      <div class="store-item-caption">
+        <span class="store-item-price">
+          ${storePriceCaptionInnerHtml(
+            `${tokenPrice} ${tokenSymbol}`,
+            wasFormatted,
+            discountedPrice,
+            list
+          )}
+        </span>
+      </div>
+    `;
+  },
+
+  _unitListUsd(packs, qtyKey) {
+    const rows = (Array.isArray(packs) ? packs : [])
+      .filter((pack) => Number(pack?.price) > 0 && Number(pack?.[qtyKey]) > 0)
+      .slice()
+      .sort((a, b) => Number(a[qtyKey]) - Number(b[qtyKey]));
+    const base = rows.find((pack) => pack.isSingle) || rows[0];
+    if (!base) return 0;
+    return Number(base.price) / Math.max(1, Number(base[qtyKey]) || 1);
+  },
+
+  _packPlateHtml(icon, qty, title, priceHtml, purchaseOnClick, tone) {
+    const safeTitle = this._escapeHtml(title);
+    const ticket = tone === 'ticket';
+    return `
+      <div class="store-item-tile store-pass-tile${ticket ? ' store-pass-tile--ticket' : ''}">
+        <div class="store-item-plate" title="${safeTitle}">
+          <div class="inventory-tile-face store-pass-face">
+            <span class="store-item-icon${ticket ? ' store-icon--ticket' : ''}">${icon}</span>
+            <span class="store-pass-amount">×${qty}</span>
+          </div>
         </div>
+        ${priceHtml}
+        <button type="button" class="store-pass-purchase pack-purchase-btn" onclick="${purchaseOnClick}">Purchase</button>
       </div>
     `;
   },
@@ -52,6 +151,8 @@ const StoreGamePassTab = {
         // Update balance section in-place (do not re-render whole tab).
         const creditsEl = document.getElementById('storeGamePassBalanceCredits');
         if (creditsEl) creditsEl.textContent = String((status?.gamesRemaining ?? status?.credits ?? 0).toLocaleString());
+        const ticketsEl = document.getElementById('storeTicketsBalanceTickets');
+        if (ticketsEl) ticketsEl.textContent = String((status?.ticketCount ?? 0).toLocaleString());
       })
       .catch(() => {})
       .finally(() => {
@@ -83,141 +184,107 @@ const StoreGamePassTab = {
       log.warn('STORE GAME PASS TAB', 'Token prices unavailable (StoreDataSources.ensureStoreTokenPrices / GET /prices/tokens)');
     }
 
+    const includeTickets = this._storeContext() !== 'credits-only';
     const PACKS = await (typeof StoreDataSources !== 'undefined' && StoreDataSources.getStoreCreditPacks
       ? StoreDataSources.getStoreCreditPacks()
       : Promise.resolve(null));
+    const ticketPacks = includeTickets && typeof StoreDataSources !== 'undefined' && StoreDataSources.getStoreTicketBundles
+      ? await StoreDataSources.getStoreTicketBundles()
+      : [];
 
-    // Empty store: no packs configured.
-    if (!PACKS || PACKS.length === 0) {
+    const cachedStatus =
+      (typeof window !== 'undefined' && window._preloadedGamePassStatus && walletAddress)
+        ? window._preloadedGamePassStatus[walletAddress]
+        : null;
+    const resolvedStatus = gamePassStatus || cachedStatus || null;
+    this._paintBalance(resolvedStatus, includeTickets);
+    this._hydrateBalanceIfMissing(walletAddress);
+
+    const creditPacks = Array.isArray(PACKS) ? PACKS : [];
+    if (!creditPacks.length && !ticketPacks.length) {
       container.innerHTML = `
         <div class="store-placeholder" style="padding: 2rem; text-align: center; color: #aaa;">
-          <h3 style="margin-bottom: 1rem;">No credit packs available</h3>
+          <h3 style="margin-bottom: 1rem;">No packs available</h3>
           <p style="margin-bottom: 0.5rem;">The store is empty right now.</p>
         </div>
       `;
       return;
     }
 
-    // Resolve status from shared cache if caller didn't pass it.
-    const cachedStatus =
-      (typeof window !== 'undefined' && window._preloadedGamePassStatus && walletAddress)
-        ? window._preloadedGamePassStatus[walletAddress]
-        : null;
-    const resolvedStatus = gamePassStatus || cachedStatus || null;
-    this._hydrateBalanceIfMissing(walletAddress);
-
-    const singleCredit = PACKS.find((pack) => pack?.isSingle && pack?.skuKey === 'credits') || null;
-    const creditPacks = PACKS.filter((pack) => !pack?.isSingle && Number(pack?.type) > 0);
-    const baselinePerGameUsd = creditPacks
-      .filter((pack) => Number(pack?.games) > 0 && Number(pack?.price) > 0)
-      .reduce((min, pack) => {
-        const perGame = Number(pack.price) / Number(pack.games);
-        return perGame > 0 ? Math.min(min, perGame) : min;
-      }, Number.POSITIVE_INFINITY);
-
-    // Calculate prices with discount
-    const packsHTML = creditPacks.map(pack => {
-      const originalPrice = pack.price;
-      const discountedPrice = originalPrice * (1 - badgeDiscount / 100);
-      const games = Number(pack.games || 0);
-      const perGameUsd = games > 0 ? (discountedPrice / games) : 0;
-      const hasBaseline = baselinePerGameUsd > 0 && games > 0;
-      const savingsPct = hasBaseline ? (1 - (perGameUsd / baselinePerGameUsd)) : 0;
-      const savingsPctRounded = savingsPct > 0 ? Math.round(savingsPct * 100) : 0;
-      const savingsLine = savingsPctRounded > 0
-        ? `Save ${savingsPctRounded}% (${typeof formatUsdPrice === 'function' ? formatUsdPrice(perGameUsd) : `$${perGameUsd.toFixed(2)}`} per game)`
-        : (games > 0 ? `${typeof formatUsdPrice === 'function' ? formatUsdPrice(perGameUsd) : `$${perGameUsd.toFixed(2)}`} per game` : '');
-      const descriptionHTML = `<div>${savingsLine}</div>`;
-      
-      // Format USD price (show original and discounted if discount applies)
-      let usdPriceHTML = '';
-      if (badgeDiscount > 0) {
-        const originalUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`;
-        const discountedUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(discountedPrice) : `$${discountedPrice.toFixed(2)}`;
-        usdPriceHTML = `<span style="text-decoration: line-through; opacity: 0.6;">${originalUsd}</span> <span style="color: #39ff14;">${discountedUsd}</span>`;
-      } else {
-        usdPriceHTML = typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`;
-      }
-      
-      // Use discounted price for token conversion
-      const usdPrice = discountedPrice;
-      
-      // Convert USD to token price
-      let tokenPriceDisplay = '';
-      const tokenSymbol = paymentToken === 'sui' ? 'SUI' : (paymentToken === 'usdc' ? 'USDC' : 'MEWS');
-      
-      if (typeof convertUsdToToken === 'function') {
-        // Pass fresh prices to ensure accuracy
-        const tokenConversion = convertUsdToToken(usdPrice, paymentToken, freshPrices);
-        tokenPriceDisplay = tokenConversion.formatted;
-      } else {
-        tokenPriceDisplay = 'N/A';
-      }
-      
-      return `
-        <div class="game-pass-pack-card">
-          <div class="pack-header">
-            <h3>${pack.name}</h3>
-          </div>
-          <div class="pack-description">${descriptionHTML}</div>
-          <div class="pack-pricing">
-            <div class="price-usd">${usdPriceHTML}</div>
-            <div class="price-token">${tokenPriceDisplay} ${tokenSymbol}</div>
-            ${badgeDiscount > 0 ? `<div class="badge-discount-badge" style="font-size: 0.75rem; color: #39ff14; margin-top: 0.25rem;">🎖️ ${badgeDiscount}% off</div>` : ''}
-          </div>
-          <button class="menu-btn primary pack-purchase-btn" 
-                  onclick="StoreGamePassTab.purchasePack('${String(pack.offerId || '')}', '${paymentToken}', ${badgeDiscount}); return false;">
-            <span class="btn-icon">🪙</span> Purchase
-          </button>
-        </div>
-      `;
+    const safeToken = this._escapeJs(paymentToken);
+    const discount = Number(badgeDiscount) || 0;
+    const creditUnit = this._unitListUsd(creditPacks, 'games');
+    const ticketUnit = this._unitListUsd(ticketPacks, 'quantity');
+    const creditPlates = creditPacks.map((pack) => {
+      const qty = Math.max(1, Number(pack.games || 0) || 1);
+      const purchaseOnClick = pack.isSingle
+        ? `StoreGamePassTab.purchaseSingleCredit(event, '${safeToken}', ${discount}); return false;`
+        : `StoreGamePassTab.purchasePack(event, '${this._escapeJs(pack.offerId)}', '${safeToken}', ${discount}); return false;`;
+      const title = pack.name || `${qty} credits`;
+      const list = creditUnit > 0 ? creditUnit * qty : Number(pack.price || 0);
+      return this._packPlateHtml(
+        this._iconFor('credits'),
+        qty,
+        title,
+        this._priceCaption(Number(pack.price || 0), discount, paymentToken, freshPrices, list),
+        purchaseOnClick
+      );
     }).join('');
 
-    const singleCreditCardHTML = singleCredit
-      ? (() => {
-          const originalPrice = Number(singleCredit.price || 0);
-          const discountedPrice = originalPrice * (1 - badgeDiscount / 100);
-          const usdPriceHTML = badgeDiscount > 0
-            ? `<span style="text-decoration: line-through; opacity: 0.6;">${typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`}</span> <span style="color: #39ff14;">${typeof formatUsdPrice === 'function' ? formatUsdPrice(discountedPrice) : `$${discountedPrice.toFixed(2)}`}</span>`
-            : (typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`);
-          const tokenSymbol = paymentToken === 'sui' ? 'SUI' : (paymentToken === 'usdc' ? 'USDC' : 'MEWS');
-          const tokenDisplay = typeof convertUsdToToken === 'function'
-            ? convertUsdToToken(discountedPrice, paymentToken, freshPrices).formatted
-            : 'N/A';
-          return `
-            <div class="game-pass-pack-card">
-              <div class="pack-header"><h3>${singleCredit.name || 'Single Credit'}</h3></div>
-              <div class="pack-description"><div>${typeof formatUsdPrice === 'function' ? formatUsdPrice(discountedPrice) : `$${discountedPrice.toFixed(2)}`} per credit</div></div>
-              <div class="pack-pricing">
-                <div class="price-usd">${usdPriceHTML}</div>
-                <div class="price-token">${tokenDisplay} ${tokenSymbol}</div>
-                ${badgeDiscount > 0 ? `<div class="badge-discount-badge" style="font-size: 0.75rem; color: #39ff14; margin-top: 0.25rem;">🎖️ ${badgeDiscount}% off</div>` : ''}
-              </div>
-              <button class="menu-btn primary pack-purchase-btn"
-                      onclick="StoreGamePassTab.purchaseSingleCredit('${paymentToken}', ${badgeDiscount}); return false;">
-                <span class="btn-icon">🪙</span> Purchase
-              </button>
-            </div>
-          `;
-        })()
+    const ticketPlates = ticketPacks.map((pack) => {
+      const qty = Math.max(1, Number(pack.quantity || 0) || 1);
+      const purchaseOnClick = pack.isSingle
+        ? `StoreTournamentTicketsTab.purchaseSingleTicket(event, '${safeToken}', ${discount}); return false;`
+        : `StoreTournamentTicketsTab.purchaseTickets(event, '${this._escapeJs(pack.offerId)}', '${safeToken}', ${discount}); return false;`;
+      const title = pack.name || `${qty} tickets`;
+      const list = ticketUnit > 0 ? ticketUnit * qty : Number(pack.price || 0);
+      return this._packPlateHtml(
+        this._iconFor('tickets'),
+        qty,
+        title,
+        this._priceCaption(Number(pack.price || 0), discount, paymentToken, freshPrices, list),
+        purchaseOnClick,
+        'ticket'
+      );
+    }).join('');
+
+    const creditsSection = creditPlates
+      ? `<section class="store-item-card store-item-group">
+          <h3 class="store-item-group-label">Credits</h3>
+          <div class="store-item-tile-row">${creditPlates}</div>
+        </section>`
+      : '';
+    const ticketsSection = ticketPlates
+      ? `<section class="store-item-card store-item-group" id="storePassTickets">
+          <h3 class="store-item-group-label">Tickets</h3>
+          <div class="store-item-tile-row">${ticketPlates}</div>
+        </section>`
+      : '';
+
+    const divider = creditsSection && ticketsSection
+      ? '<div class="store-pass-divider" role="separator"></div>'
       : '';
 
     container.innerHTML = `
       <div class="game-pass-tab-content">
-        ${this._renderBalanceSectionHTML(resolvedStatus)}
-        
-        <div class="game-pass-section">
-          <h3>🎮 Credit Packs</h3>
-          <div class="game-pass-packs-grid">
-            ${singleCreditCardHTML}
-            ${packsHTML}
-          </div>
-        </div>
+        ${creditsSection}
+        ${divider}
+        ${ticketsSection}
       </div>
     `;
+
+    if (this._focusSection === 'tickets') {
+      const section = document.getElementById('storePassTickets');
+      if (section && typeof section.scrollIntoView === 'function') {
+        section.scrollIntoView({ block: 'start' });
+      }
+      this._focusSection = null;
+    }
   },
 
-  async purchaseSingleCredit(paymentToken, badgeDiscount) {
+  async purchaseSingleCredit(event, paymentToken, badgeDiscount) {
+    if (typeof beginStorePurchaseClick === 'function') beginStorePurchaseClick(event);
+    try {
     let walletAddress = null;
     if (typeof getWalletAddress === 'function') {
       walletAddress = getWalletAddress();
@@ -240,13 +307,18 @@ const StoreGamePassTab = {
       );
       if (!result.success) throw new Error(result.error || 'Failed to build purchase transaction');
       if (!window.walletAPIInstance || !window.walletAPIInstance.isConnected()) throw new Error('Wallet not connected');
-      const executeResult = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction);
+      const executeResult = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction, {
+        chain: window.GamePassService._storeChain(),
+      });
       if (!executeResult.success) throw new Error(executeResult.error || 'Transaction failed');
       await window.GamePassService.completeStorePurchase(walletAddress, result.items, executeResult.digest);
-
+      if (window.GamePassDisplay?.refreshAfterPurchase) {
+        await window.GamePassDisplay.refreshAfterPurchase(walletAddress);
+      } else if (window.GamePassDisplay) {
+        await window.GamePassDisplay.refresh(walletAddress, true, true);
+      }
       alert('✅ Purchase successful! You now have 1 credit.');
-      if (window.GamePassDisplay) await window.GamePassDisplay.refresh(walletAddress, true, true);
-      const status = await window.GamePassService.getGamePassStatus(walletAddress, true);
+      const status = await window.GamePassService.getGamePassStatus(walletAddress, false);
       if (status.success) {
         if (!window._preloadedGamePassStatus) window._preloadedGamePassStatus = {};
         window._preloadedGamePassStatus[walletAddress] = status;
@@ -256,12 +328,18 @@ const StoreGamePassTab = {
       log.error('STORE GAME PASS TAB', 'Error purchasing single credit', error);
       alert(`Purchase failed: ${error.message || 'Unknown error'}`);
     }
+    } finally {
+      if (typeof endStorePurchaseClick === 'function') endStorePurchaseClick();
+    }
   },
 
   /**
    * Purchase a credit pack
    */
-  async purchasePack(offerId, paymentToken, badgeDiscount) {
+  async purchasePack(event, offerId, paymentToken, badgeDiscount) {
+    if (typeof beginStorePurchaseClick === 'function') beginStorePurchaseClick(event);
+    const purchaseButton = event?.target?.closest?.('.pack-purchase-btn') || null;
+    try {
     let walletAddress = null;
     if (typeof getWalletAddress === 'function') {
       walletAddress = getWalletAddress();
@@ -278,11 +356,9 @@ const StoreGamePassTab = {
       return;
     }
 
-    try {
       // Show loading - find button from the clicked element
-      const btn = (typeof event !== 'undefined' && event?.target) 
-        ? event.target.closest('.pack-purchase-btn')
-        : document.querySelector(`.pack-purchase-btn[onclick*="purchasePack('${String(offerId)}'"]`);
+      const btn = purchaseButton
+        || document.querySelector(`.pack-purchase-btn[onclick*="purchasePack(event, '${String(offerId)}'"]`);
       if (btn) {
         btn.disabled = true;
         btn.innerHTML = '<span class="btn-icon">⏳</span> Processing...';
@@ -305,19 +381,20 @@ const StoreGamePassTab = {
         throw new Error('Wallet not connected');
       }
 
-      const executeResult = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction);
+      const executeResult = await window.walletAPIInstance.signAndExecuteTransaction(result.transaction, {
+        chain: window.GamePassService._storeChain(),
+      });
 
       if (executeResult.success) {
         await window.GamePassService.completeStorePurchase(walletAddress, result.items, executeResult.digest);
-        alert(`✅ Purchase successful!`);
-        
-        // Refresh game pass status
-        if (window.GamePassDisplay) {
+        if (window.GamePassDisplay?.refreshAfterPurchase) {
+          await window.GamePassDisplay.refreshAfterPurchase(walletAddress);
+        } else if (window.GamePassDisplay) {
           await window.GamePassDisplay.refresh(walletAddress, true, true);
         }
+        alert(`✅ Purchase successful!`);
         
-        // Refresh tab content
-        const status = await window.GamePassService.getGamePassStatus(walletAddress, true);
+        const status = await window.GamePassService.getGamePassStatus(walletAddress, false);
         
         // Update cached game pass status so tab switches use fresh data
         if (status.success) {
@@ -355,14 +432,13 @@ const StoreGamePassTab = {
       log.error('STORE GAME PASS TAB', 'Error purchasing pack', error);
       alert(`Purchase failed: ${error.message || 'Unknown error'}`);
     } finally {
-      // Re-enable button
-      const btn = (typeof event !== 'undefined' && event?.target)
-        ? event.target.closest('.pack-purchase-btn')
-        : document.querySelector(`.pack-purchase-btn[onclick*="purchasePack('${String(offerId)}'"]`);
+      const btn = purchaseButton
+        || document.querySelector(`.pack-purchase-btn[onclick*="purchasePack(event, '${String(offerId)}'"]`);
       if (btn) {
         btn.disabled = false;
-        btn.innerHTML = '<span class="btn-icon">🪙</span> Purchase';
+        btn.innerHTML = 'Purchase';
       }
+      if (typeof endStorePurchaseClick === 'function') endStorePurchaseClick();
     }
   },
 

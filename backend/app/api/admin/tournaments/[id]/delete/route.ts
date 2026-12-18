@@ -72,6 +72,8 @@ export const POST = withApiHandler(
       throw new Error(cancelRes?.error || 'Platform failed to cancel event.');
     }
     PlatformLogger.info('Tournament cancelled via platform', { tournamentId, tournamentObjectId, digest: cancelRes.digest });
+    const { patchStoredTournament } = await import('@/lib/cache/public-nonuser-data-cache');
+    patchStoredTournament(tournamentObjectId, (row) => ({ ...row, status: 'cancelled' }));
     return {
       success: true,
       message: `Tournament ${tournamentId} cancelled successfully`,

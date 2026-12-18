@@ -14,8 +14,9 @@ import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors
 import { getProvisions, clearProvisionsCache, DEFAULT_PROVISIONS_SEED } from '@/lib/services/store/catalog/provisions';
 import { getProvisionsService } from '@/lib/services/store/catalog/provisions-service';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions, getCatalogBuildOverrides } from '@/lib/services/platform/client/platform-client';
+import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions, getCatalogBuildOverrides, catalogObjectGraphParams } from '@/lib/services/platform/client/platform-client';
 import { notifyPublicStoreCatalogChanged } from '@/lib/cache/public-nonuser-data-cache';
+import { provisionCategoryToU8 } from '@/lib/services/store/catalog/provision-category';
 
 function toDynamicProvisionKey(rawId: string): string {
   // Contract accepts [a-z0-9_] keys only; fallback IDs are legacy camelCase.
@@ -91,14 +92,13 @@ export const POST = withApiHandler(
     const errors: Array<{ itemId: string; error: string }> = [];
 
     try {
-      const catalogResult = await catalogService.getCatalog();
-      const blockchainCatalog = catalogResult.success && catalogResult.catalog ? catalogResult.catalog : {};
+      const blockchainCatalog = await getProvisions();
 
       const itemsToInitialize: Array<{
         itemId: string;
         name: string;
         description: string;
-        category: 'defensive' | 'offensive' | 'tactical' | 'utility';
+        category: number;
         icon: string;
         levels: Array<{ level: number; effect: string; description: string }>;
       }> = [];
@@ -114,7 +114,7 @@ export const POST = withApiHandler(
           itemId,
           name: item.name,
           description: item.description,
-          category: item.category,
+          category: provisionCategoryToU8(item.category),
           icon: item.icon,
           levels: includeLevels
             ? (item.levels ?? []).map((level) => ({
@@ -162,6 +162,7 @@ export const POST = withApiHandler(
                 gasBudgetMist: 800_000_000,
                 ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
                 ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+                ...catalogObjectGraphParams(catalogOverrides),
               },
             },
           ],

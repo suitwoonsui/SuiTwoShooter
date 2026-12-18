@@ -10,6 +10,7 @@
   let _tokenPricesInFlight = null;
   let _storeCatalogCache = null; // { at, data }
   let _storeCatalogInFlight = null;
+  let _bundleLineRefreshTried = false;
 
   function getShooterGameApiBase() {
     const raw =
@@ -93,7 +94,13 @@
     }
 
     if (!forceFetch && _storeCatalogCache && now - _storeCatalogCache.at < maxAgeMs) {
-      return _storeCatalogCache.data;
+      const staleBundleShape = catalogOffersLackBundleLines(_storeCatalogCache.data) && !_bundleLineRefreshTried;
+      if (staleBundleShape) {
+        _bundleLineRefreshTried = true;
+        _storeCatalogCache = null;
+      } else {
+        return _storeCatalogCache.data;
+      }
     }
     if (_storeCatalogInFlight) return _storeCatalogInFlight;
 
@@ -115,6 +122,17 @@
     })();
 
     return _storeCatalogInFlight;
+  }
+
+  function catalogOffersLackBundleLines(data) {
+    const offers = data?.offers;
+    if (!offers || typeof offers !== 'object') return false;
+    return Object.values(offers).some((def) => {
+      if (!def || Number(def.offerType) !== 1) return false;
+      if (def.active === false) return false;
+      const lines = def.bundleLines;
+      return !Array.isArray(lines) || lines.length === 0;
+    });
   }
 
   function invalidateStoreCatalogCache() {
@@ -249,36 +267,27 @@
     return { balanceKey, amount };
   }
 
+  function bundleLineBaseKey(line) {
+    const raw = normalizeBalanceKey(line);
+    if (!raw) return '';
+    return raw.split(':')[0];
+  }
+
   function isAllowedStoreBundle(def) {
     if (!def || Number(def.offerType) !== 1) return false;
     if (def.active === false) return false;
     const lines = Array.isArray(def.bundleLines) ? def.bundleLines : [];
     if (lines.length === 0) return false;
+    if (!(skuPriceUsd(def) > 0)) return false;
 
-    let creditsCount = 0;
-    let ticketsCount = 0;
-    let otherCount = 0;
-
-    for (const line of lines) {
+    // Credits-only and tickets-only offers stay on the Credits and Tickets screens.
+    // The Bundles screen is for offers that include at least one item line.
+    return lines.some((line) => {
       const amount = parseLineAmount(line);
-      if (amount <= 0) continue;
-      const balanceKey = normalizeBalanceKey(line);
-      if (balanceKey === 'credits') {
-        creditsCount += amount;
-      } else if (balanceKey === 'tickets') {
-        ticketsCount += amount;
-      } else {
-        otherCount += amount;
-      }
-    }
-
-    // Exclude credits-only and tickets-only. Everything else is allowed:
-    // - credits + tickets
-    // - credits/tickets + any other item
-    // - non-credit/ticket bundles
-    const isCreditsOnly = creditsCount > 0 && ticketsCount === 0 && otherCount === 0;
-    const isTicketsOnly = ticketsCount > 0 && creditsCount === 0 && otherCount === 0;
-    return !isCreditsOnly && !isTicketsOnly && (creditsCount + ticketsCount + otherCount) > 0;
+      const baseKey = bundleLineBaseKey(line);
+      if (!(amount > 0) || !baseKey) return false;
+      return baseKey !== 'credits' && baseKey !== 'tickets';
+    });
   }
 
   function buildOfferOrderIndex(catalog) {
@@ -348,17 +357,13 @@
       });
     }
 
-    // Primary ordering: on-chain Stockroom order (Terminal offerOrder).
-    // Fallback: single first, then by pack size.
+    // Stockroom catalog order. Pack size only when two listings are missing from that order.
     const orderIdx = buildOfferOrderIndex(catalog);
     packs.sort((a, b) => {
       const ai = orderIdx.get(String(a.offerId ?? '')) ?? Number.POSITIVE_INFINITY;
       const bi = orderIdx.get(String(b.offerId ?? '')) ?? Number.POSITIVE_INFINITY;
       if (ai !== bi) return ai - bi;
-      const aSingle = a.isSingle ? 0 : 1;
-      const bSingle = b.isSingle ? 0 : 1;
-      if (aSingle !== bSingle) return aSingle - bSingle;
-      return Number(a.type || 0) - Number(b.type || 0);
+      return Number(a.games || 0) - Number(b.games || 0);
     });
     return packs.length ? packs : null;
   }
@@ -432,7 +437,8 @@
   }
 
   /**
-   * Stockroom bundle offer IDs (offerType=1), excluding credits-only and tickets-only bundles.
+   * Stockroom bundle offer IDs that include an item line.
+   * Credits-only and tickets-only offers are excluded.
    * @returns {Promise<string[]>}
    */
   async function getStoreBundleOfferIds() {
@@ -506,6 +512,44 @@
     return Math.max(0, Math.round((1 - (bundlePrice / componentUsd)) * 100));
   }
 
+  function catalogIconIndex(catalog) {
+    const index = new Map();
+    const add = (id, icon) => {
+      const key = String(id || '').trim().toLowerCase();
+      const glyph = typeof icon === 'string' ? icon.trim() : '';
+      if (key && glyph) index.set(key, glyph);
+    };
+    const items = Array.isArray(catalog?.items) ? catalog.items : [];
+    for (const row of items) add(row?.id, row?.icon);
+    const defs = catalog?.definitions;
+    if (defs && typeof defs === 'object') {
+      for (const [key, def] of Object.entries(defs)) add(def?.id || key, def?.icon);
+    }
+    return index;
+  }
+
+  function bundleContentPlates(bundleLines, iconIndex) {
+    const plates = [];
+    for (const line of Array.isArray(bundleLines) ? bundleLines : []) {
+      const qty = parseLineAmount(line);
+      const rawKey = normalizeBalanceKey(line);
+      if (qty <= 0 || !rawKey) continue;
+      const [baseKey, levelPart] = rawKey.split(':');
+      const levelNum = levelPart && /^l\d+$/i.test(levelPart) ? Number(levelPart.slice(1)) : null;
+      const catalogIcon = iconIndex.get(baseKey) || '';
+      plates.push({
+        baseKey,
+        level: Number.isFinite(levelNum) && levelNum > 0 ? levelNum : null,
+        qty,
+        icon: typeof storeIconForId === 'function'
+          ? storeIconForId(baseKey, catalogIcon)
+          : (catalogIcon || '📦'),
+        label: prettyBundleLine(line),
+      });
+    }
+    return plates;
+  }
+
   /**
    * Stockroom bundle rows from an already-loaded catalog (bootstrap prefetch, same payload as GET /store/catalog).
    */
@@ -513,6 +557,7 @@
     if (!catalog?.success) return [];
     const storeSkus = catalog.offers && typeof catalog.offers === 'object' ? catalog.offers : null;
     if (!storeSkus) return [];
+    const iconIndex = catalogIconIndex(catalog);
 
     const bundles = Object.entries(storeSkus)
       .filter(([, def]) => isAllowedStoreBundle(def))
@@ -534,6 +579,7 @@
           name,
           description,
           bundleLineItems: lineItems,
+          bundleContents: bundleContentPlates(def?.bundleLines, iconIndex),
           bundleDiscountPct: Number.isFinite(discountPct) ? discountPct : null,
           icon: '📦',
           category: 'bundle',
@@ -560,7 +606,7 @@
 
     console.log('[STORE DATA SOURCES] bundles retrieval', {
       method: 'store-catalog snapshot',
-      filter: 'offerType=1 && not credits-only && not tickets-only && price>0',
+      filter: 'offerType=1 && includes an item line && price>0',
       storeSkuCount: Object.keys(storeSkus).length,
       retrievedCount: bundles.length,
       retrievedIds: bundles.map((b) => b.id),

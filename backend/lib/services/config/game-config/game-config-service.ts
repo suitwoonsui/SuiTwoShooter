@@ -5,7 +5,7 @@
 
 import { getConfig } from '@/config/config';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
-import { fetchPlatformAppConfig } from '@/lib/services/platform/app-config/platform-app-config';
+import { fetchPlatformAppConfig, invalidatePlatformAppConfigCache } from '@/lib/services/platform/app-config/platform-app-config';
 
 export interface PackConfig {
   packType: number;
@@ -59,10 +59,6 @@ export const GAME_CONFIG_NOT_INITIALIZED_MESSAGE =
  */
 export class GameConfigService {
   private config: ReturnType<typeof getConfig>;
-  // Cache for config to reduce RPC calls
-  private _configCache: GameConfig | null = null;
-  private _configCacheTimestamp: number = 0;
-  private readonly _configCacheTTL = 60000; // 1 minute
 
   constructor() {
     this.config = getConfig();
@@ -139,8 +135,7 @@ export class GameConfigService {
    * Invalidate the config cache
    */
   invalidateCache(): void {
-    this._configCache = null;
-    this._configCacheTimestamp = 0;
+    invalidatePlatformAppConfigCache();
     PlatformLogger.debug('📦 [GAME_CONFIG] Cache invalidated');
   }
 }

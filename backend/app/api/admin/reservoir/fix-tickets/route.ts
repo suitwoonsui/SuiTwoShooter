@@ -16,7 +16,6 @@ export const POST = withApiHandler(async (request: NextRequest) => {
   const body = await getRequestBody<{
     playerAddress: string;
     correctCount: number;
-    contract?: 'new' | 'old';
     adminWalletAddress?: string;
     ecosystemId?: string;
   }>(request);
@@ -28,7 +27,6 @@ export const POST = withApiHandler(async (request: NextRequest) => {
   const result = await platformGamePassClient.fixTickets(
     body.playerAddress,
     body.correctCount,
-    body.contract,
     buildPlatformCallOptions(request, body)
   );
   if (!result.success) {

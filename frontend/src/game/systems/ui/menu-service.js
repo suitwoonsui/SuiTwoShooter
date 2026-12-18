@@ -22,6 +22,47 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
 
 log.info('MENU SERVICE', 'MenuService module loaded');
 
+function refreshMenuStatsAndCredits(address, afterGame) {
+  const steps = [
+    { id: 'stats', label: 'Loading your stats.' },
+    { id: 'credits', label: 'Loading credits and tickets.' },
+  ];
+  if (typeof MenuPanelLoading !== 'undefined' && typeof MenuPanelLoading.beginSteps === 'function') {
+    MenuPanelLoading.beginSteps(steps, { activeIds: ['stats', 'credits'] });
+  }
+  const statsP = (typeof updateMenuStats === 'function'
+    ? updateMenuStats({ forceRefresh: afterGame })
+    : Promise.resolve()
+  ).finally(() => {
+    if (typeof MenuPanelLoading !== 'undefined' && typeof MenuPanelLoading.completeStep === 'function') {
+      MenuPanelLoading.completeStep('stats');
+    }
+  });
+  const creditsP = (window.GamePassDisplay && typeof window.GamePassDisplay.refresh === 'function'
+    ? window.GamePassDisplay.refresh(address, true, false, !afterGame)
+    : Promise.resolve()
+  ).finally(() => {
+    if (typeof MenuPanelLoading !== 'undefined' && typeof MenuPanelLoading.completeStep === 'function') {
+      MenuPanelLoading.completeStep('credits');
+    }
+  });
+  const settled = Promise.allSettled([statsP, creditsP]);
+  // A hung stats or credits read must not leave this card up. The requests keep going
+  // and still paint the menu when they return.
+  const finished = new Promise((resolve) => {
+    const timer = setTimeout(resolve, 12000);
+    settled.finally(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  return finished.finally(() => {
+    if (typeof MenuPanelLoading !== 'undefined' && typeof MenuPanelLoading.hide === 'function') {
+      MenuPanelLoading.hide();
+    }
+  });
+}
+
 const MenuService = {
   // State
   _isVisible: false,
@@ -132,7 +173,7 @@ const MenuService = {
     
     try {
     if (fromMenuPanel && typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-      MenuPanelLoading.show('Returning to menu... Please wait');
+      MenuPanelLoading.show('Returning to the menu.');
       menuReturnLoaderShown = true;
     }
 
@@ -228,13 +269,7 @@ const MenuService = {
         const address = window.walletAPIInstance.getAddress();
         this._updateWalletUI(address);
         // Stats + credits: cache until stale unless returning from a game session
-        const statsP = typeof updateMenuStats === 'function'
-          ? updateMenuStats({ forceRefresh: afterGame })
-          : Promise.resolve();
-        const creditsP = (window.GamePassDisplay && typeof window.GamePassDisplay.refresh === 'function')
-          ? window.GamePassDisplay.refresh(address, true, false, !afterGame)
-          : Promise.resolve();
-        await Promise.allSettled([statsP, creditsP]);
+        await refreshMenuStatsAndCredits(address, afterGame);
         if (this._gameDataFlow.onReturnToMenu) {
           this._gameDataFlow.onReturnToMenu({ force: afterGame, afterGame });
         }
@@ -285,10 +320,11 @@ const MenuService = {
         if (typeof updateMenuStats === 'function') {
           updateMenuStats().catch(() => {});
         }
-        // Hide badge display when wallet disconnected
-        const badgeDisplay = document.getElementById('menuBadgeDisplay');
-        if (badgeDisplay) {
-          badgeDisplay.style.display = 'none';
+        if (typeof window.clearBadgePlates === 'function') {
+          window.clearBadgePlates();
+        } else {
+          const badgeDisplay = document.getElementById('menuBadgeDisplay');
+          if (badgeDisplay) badgeDisplay.style.display = 'none';
         }
         if (this._gameDataFlow.onWalletDisconnected) {
           this._gameDataFlow.onWalletDisconnected();
@@ -299,13 +335,7 @@ const MenuService = {
       if (window.walletAPIInstance?.isConnected()) {
         const address = window.walletAPIInstance.getAddress();
         this._updateWalletUI(address);
-        const statsP = typeof updateMenuStats === 'function'
-          ? updateMenuStats({ forceRefresh: afterGame })
-          : Promise.resolve();
-        const creditsP = (window.GamePassDisplay && typeof window.GamePassDisplay.refresh === 'function')
-          ? window.GamePassDisplay.refresh(address, true, false, !afterGame)
-          : Promise.resolve();
-        await Promise.allSettled([statsP, creditsP]);
+        await refreshMenuStatsAndCredits(address, afterGame);
         if (typeof window !== 'undefined' && typeof window.prefetchTournamentsIfStale === 'function') {
           window.prefetchTournamentsIfStale();
         }
@@ -331,10 +361,11 @@ const MenuService = {
         if (typeof updateMenuStats === 'function') {
           updateMenuStats().catch(() => {});
         }
-        // Hide badge display when wallet disconnected
-        const badgeDisplay = document.getElementById('menuBadgeDisplay');
-        if (badgeDisplay) {
-          badgeDisplay.style.display = 'none';
+        if (typeof window.clearBadgePlates === 'function') {
+          window.clearBadgePlates();
+        } else {
+          const badgeDisplay = document.getElementById('menuBadgeDisplay');
+          if (badgeDisplay) badgeDisplay.style.display = 'none';
         }
         
         // Hide leaderboard claim badge when wallet disconnected
@@ -356,7 +387,7 @@ const MenuService = {
       this._isShowing = false;
       this._isVisible = false;
     } finally {
-      if (menuReturnLoaderShown && typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
+      if ((menuReturnLoaderShown || afterGame) && typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
         MenuPanelLoading.hide();
       }
     }

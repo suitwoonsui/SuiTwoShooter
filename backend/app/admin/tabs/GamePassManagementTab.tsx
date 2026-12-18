@@ -40,7 +40,7 @@ interface TicketInfo {
 function normalizeTicketInfo(raw: unknown): TicketInfo[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((t: any) => ({
-    ticketId: Number(t?.ticketId ?? t?.ticket_id ?? 0),
+    ticketId: Number(t?.ticketId ?? t?.unitId ?? t?.ticket_id ?? t?.unit_id ?? 0),
     valuePaidUsdCents: Number(t?.valuePaidUsdCents ?? t?.value_paid_usd_cents ?? 0),
     purchasedAt: Number(t?.purchasedAt ?? t?.purchased_at ?? 0),
   })).filter(t => t.ticketId > 0);
@@ -53,9 +53,6 @@ function normalizeTicketInfo(raw: unknown): TicketInfo[] {
  * game-specific ticket management features integrated into the wallet discovery view.
  */
 export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress, adminAddress, styles }: GamePassManagementTabProps) {
-  // Contract selection (new or old)
-  const [contractSelection, setContractSelection] = useState<'new' | 'old'>('new');
-  
   // Expanded wallets (Set of addresses)
   const [expandedWallets, setExpandedWallets] = useState<Set<string>>(new Set());
   
@@ -69,6 +66,7 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
   // Ticket management state (game-specific extension)
   const [walletTicketData, setWalletTicketData] = useState<Record<string, {
     ticketInfo: TicketInfo[] | null;
+    ticketCount?: number;
     loading: boolean;
     error: string | null;
   }>>({});
@@ -85,8 +83,7 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
   // Check if wallet has a game pass
   const checkWalletExists = async (address: string): Promise<boolean> => {
     try {
-      const contractParam = contractSelection;
-      const response = await fetch(getApiUrl(`api/game-pass/${address}?contract=${contractParam}`));
+      const response = await fetch(getApiUrl(`api/game-pass/${address}`));
       const data = await response.json();
       return response.ok && data.success && data.hasPass;
     } catch {
@@ -101,7 +98,6 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
     adminAddress,
     discoveryType: 'game-pass',
     checkWalletExists,
-    contract: contractSelection,
     onWalletsDiscovered: () => {
       setWalletGamePasses({});
       setExpandedWallets(new Set());
@@ -120,22 +116,6 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
     },
   });
 
-  // Refresh all game passes and ticket data when contract selection changes
-  useEffect(() => {
-    if (walletDiscovery.discoveredWallets.length > 0) {
-      // Refresh game pass and ticket data for all discovered wallets when contract selection changes
-      // refreshWalletGamePass and refreshWalletTicketData already use the current contractSelection value from closure
-      walletDiscovery.discoveredWallets.forEach(address => {
-        refreshWalletGamePass(address);
-        // Also refresh ticket data if wallet is expanded
-        if (expandedWallets.has(address)) {
-          refreshWalletTicketData(address);
-        }
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contractSelection]); // Only depend on contractSelection - refresh functions use it from closure
-
   // Toggle wallet expansion (uses hook's toggle - onWalletExpanded callback handles data loading)
   const toggleWalletExpansion = (address: string) => {
     walletDiscovery.toggleWalletExpansion(address);
@@ -149,9 +129,7 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
     }));
 
     try {
-      // Include contract selection in the API call
-      const contractParam = contractSelection;
-      const response = await fetch(getApiUrl(`api/game-pass/${address}?contract=${contractParam}`));
+      const response = await fetch(getApiUrl(`api/game-pass/${address}`));
       const data = await response.json();
 
       if (response.ok && data.success) {
@@ -326,23 +304,22 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
     }));
 
     try {
-      const contractParam = contractSelection;
       const infoResponse = await fetch(getApiUrl('api/admin/tournaments/ticket-info'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playerAddress: address, contract: contractParam }),
+        body: JSON.stringify({ playerAddress: address }),
       });
       if (!infoResponse.ok) {
         throw new Error(`Ticket info failed: ${infoResponse.status} ${infoResponse.statusText}`);
       }
       const infoData = await infoResponse.json();
-      const rawTickets = infoData.tickets ?? infoData.ticketInfo ?? infoData.data?.tickets ?? [];
-      const tickets = normalizeTicketInfo(Array.isArray(rawTickets) ? rawTickets : []);
+      const ticketInfo = normalizeTicketInfo(infoData.tickets);
 
       setWalletTicketData(prev => ({
         ...prev,
         [address]: {
-          ticketInfo: tickets,
+          ticketInfo,
+          ticketCount: ticketInfo.length,
           loading: false,
           error: infoData.error || null,
         }
@@ -415,25 +392,25 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
     }
   };
 
-  const handleRemoveTicket = async (address: string, ticketId: number) => {
-    if (!confirm(`Remove ticket ${ticketId} from ${address.substring(0, 10)}...?`)) {
+  const handleRemoveTicket = async (address: string, unitId: number) => {
+    if (!confirm(`Remove ticket ${unitId} from ${address.substring(0, 10)}...?`)) {
       return;
     }
     
     setTicketOperations(prev => ({
       ...prev,
-      [address]: { ...getTicketOperations(address), removing: true, removingTicketId: ticketId, removeResult: null }
+      [address]: { ...getTicketOperations(address), removing: true, removingTicketId: unitId, removeResult: null }
     }));
 
     try {
-      // Call platform backend for ticket management (tickets are stored in platform game pass system)
       const response = await fetch(getApiUrl('api/admin/game-pass/tickets/remove'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           playerAddress: address,
-          ticketId: ticketId,
-          adminWalletAddress: adminAddress, // Include for authentication
+          unitId,
+          ticketId: unitId,
+          adminWalletAddress: adminAddress,
         }),
       });
 
@@ -490,9 +467,6 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
         searchingWallet={walletDiscovery.searchingWallet}
         discoveringWallets={walletDiscovery.discoveringWallets}
         discoveredWalletsCount={walletDiscovery.discoveredWallets.length}
-        contractSelection={contractSelection}
-        setContractSelection={setContractSelection}
-        contractSelectionEnvVar="OLD_GAME_PASS_SYSTEM_OBJECT_ID_TESTNET"
       />
 
       {/* Wallet List with Game Pass Details */}
@@ -752,50 +726,43 @@ export function GamePassManagementTab({ isAdminWalletConnected, connectedAddress
                                   <>
                                     {/* Ticket Info Table */}
                                     {ticketData.ticketInfo && ticketData.ticketInfo.length > 0 ? (
-                                      <div style={{ marginBottom: '1rem' }}>
-                                        <h6 style={{ marginBottom: '0.5rem', color: styles.text, fontSize: '0.9rem' }}>
-                                          Ticket Details ({ticketData.ticketInfo.length} tickets)
-                                        </h6>
-                                        <div style={{ maxHeight: '200px', overflowY: 'auto', border: `1px solid ${styles.border}`, borderRadius: '4px' }}>
-                                          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                                            <thead>
-                                              <tr style={{ borderBottom: `2px solid ${styles.border}`, backgroundColor: styles.bgSecondary }}>
-                                                <th style={{ position: 'sticky', top: 0, zIndex: 1, padding: '0.5rem', textAlign: 'left', color: styles.text, fontSize: '0.85rem', backgroundColor: styles.bgSecondary }}>Ticket #</th>
-                                                <th style={{ position: 'sticky', top: 0, zIndex: 1, padding: '0.5rem', textAlign: 'center', color: styles.text, fontSize: '0.85rem', backgroundColor: styles.bgSecondary }}>Value ($)</th>
-                                                <th style={{ position: 'sticky', top: 0, zIndex: 1, padding: '0.5rem', textAlign: 'center', color: styles.text, fontSize: '0.85rem', backgroundColor: styles.bgSecondary }}>Purchased</th>
-                                                <th style={{ position: 'sticky', top: 0, zIndex: 1, padding: '0.5rem', textAlign: 'center', color: styles.text, fontSize: '0.85rem', backgroundColor: styles.bgSecondary }}>Actions</th>
-                                              </tr>
-                                            </thead>
-                                            <tbody>
-                                              {[...ticketData.ticketInfo].sort((a, b) => a.ticketId - b.ticketId).map((ticket) => {
-                                                const isRemoving = ops.removing && ops.removingTicketId === ticket.ticketId;
-                                                return (
-                                                  <tr key={ticket.ticketId} style={{ borderBottom: `1px solid ${styles.border}` }}>
-                                                    <td style={{ padding: '0.5rem', color: styles.text, fontWeight: 'bold', fontSize: '0.85rem' }}>{ticket.ticketId}</td>
-                                                    <td style={{ padding: '0.5rem', textAlign: 'center', color: styles.text, fontSize: '0.85rem' }}>
-                                                      ${(ticket.valuePaidUsdCents / 100).toFixed(2)}
-                                                    </td>
-                                                    <td style={{ padding: '0.5rem', textAlign: 'center', color: styles.textSecondary, fontSize: '0.85rem' }}>
-                                                      {new Date(ticket.purchasedAt).toLocaleString()}
-                                                    </td>
-                                                    <td style={{ padding: '0.5rem', textAlign: 'center' }}>
-                                                      <button
-                                                        type="button"
-                                                        onClick={() => handleRemoveTicket(address, ticket.ticketId)}
-                                                        disabled={ops.removing}
-                                                        className="admin-button-small admin-button-danger"
-                                                        style={{ fontSize: '0.75rem', padding: '0.25rem 0.5rem' }}
-                                                      >
-                                                        {isRemoving ? 'Removing...' : '➖ Remove'}
-                                                      </button>
-                                                    </td>
-                                                  </tr>
-                                                );
-                                              })}
-                                            </tbody>
-                                          </table>
+                                      <div style={{ marginBottom: '1rem', maxHeight: '240px', overflowY: 'auto' }}>
+                                        <div style={{ color: styles.text, fontSize: '0.95rem', marginBottom: '0.5rem' }}>
+                                          Tickets: <strong>{ticketData.ticketInfo.length}</strong>
                                         </div>
+                                        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                                          <thead>
+                                            <tr style={{ borderBottom: `1px solid ${styles.border}` }}>
+                                              <th style={{ textAlign: 'left', padding: '0.35rem', color: styles.text }}>Unit</th>
+                                              <th style={{ textAlign: 'right', padding: '0.35rem', color: styles.text }}>Value</th>
+                                              <th style={{ textAlign: 'right', padding: '0.35rem', color: styles.text }}>Purchased</th>
+                                              <th style={{ padding: '0.35rem' }} />
+                                            </tr>
+                                          </thead>
+                                          <tbody>
+                                            {ticketData.ticketInfo.map((ticket) => (
+                                              <tr key={ticket.ticketId} style={{ borderBottom: `1px solid ${styles.border}` }}>
+                                                <td style={{ padding: '0.35rem', color: styles.text }}>{ticket.ticketId}</td>
+                                                <td style={{ padding: '0.35rem', textAlign: 'right', color: styles.text }}>${(ticket.valuePaidUsdCents / 100).toFixed(2)}</td>
+                                                <td style={{ padding: '0.35rem', textAlign: 'right', color: styles.textSecondary }}>{ticket.purchasedAt ? new Date(ticket.purchasedAt).toLocaleString() : '—'}</td>
+                                                <td style={{ padding: '0.35rem', textAlign: 'right' }}>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => handleRemoveTicket(address, ticket.ticketId)}
+                                                    disabled={ops.removing}
+                                                    className="admin-button-small admin-button-danger"
+                                                    style={{ fontSize: '0.75rem', padding: '0.25rem 0.5rem' }}
+                                                  >
+                                                    {ops.removing && ops.removingTicketId === ticket.ticketId ? 'Removing...' : 'Remove'}
+                                                  </button>
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
                                       </div>
+                                    ) : ticketData.ticketInfo ? (
+                                      <div style={{ marginBottom: '1rem', color: styles.textSecondary }}>No tickets.</div>
                                     ) : (
                                       <div style={{ marginBottom: '1rem', padding: '0.75rem', backgroundColor: styles.bgSecondary, borderRadius: '4px', border: `1px solid ${styles.border}`, fontSize: '0.9rem', color: styles.textSecondary }}>
                                         No ticket details loaded. Click &quot;Refresh Ticket Data&quot; below to try again.

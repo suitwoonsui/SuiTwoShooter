@@ -213,7 +213,8 @@ function renderSlowTimeEffects(ctx) {
   ctx.font = 'bold 20px Arial';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  ctx.fillText(`⏱️ ${remainingSeconds}s`, game.width / 2, 10);
+  const slowTimeIcon = typeof storeIconForId === 'function' ? storeIconForId('slow_time') : '⏱️';
+  ctx.fillText(`${slowTimeIcon} ${remainingSeconds}s`, game.width / 2, 10);
   ctx.restore();
 }
 

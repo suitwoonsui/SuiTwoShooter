@@ -11,6 +11,7 @@ import {
   getPublicBootstrapCacheDiagnostics,
   PUBLIC_LEADERBOARD_BOOTSTRAP_LIMIT,
 } from '@/lib/cache/public-nonuser-data-cache';
+import { toPublicStoreCatalogPayload } from '@/lib/services/store/terminal-store-catalog';
 
 let bootstrapInFlight: Promise<Record<string, unknown>> | null = null;
 
@@ -40,7 +41,7 @@ export const GET = withApiHandler(
         normalizedMilestones,
         leaderboardData,
       ] = await Promise.all([
-        getOrLoadStoreCatalogPayload() as Promise<Record<string, unknown>>,
+        getOrLoadStoreCatalogPayload().then(toPublicStoreCatalogPayload),
         getOrLoadTournamentsPublicList('activeAndUpcoming'),
         getOrLoadGameConfigResponse(),
         getOrLoadNormalizedMilestoneDefinitions(undefined),

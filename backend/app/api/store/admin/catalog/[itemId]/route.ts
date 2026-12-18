@@ -12,7 +12,7 @@ import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors
 import { clearProvisionsCache } from '@/lib/services/store/catalog/provisions';
 import { getProvisionsService } from '@/lib/services/store/catalog/provisions-service';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { buildBatchViaChannel, buildPlatformCallOptions, getCatalogBuildOverrides } from '@/lib/services/platform/client/platform-client';
+import { buildBatchViaChannel, buildPlatformCallOptions, getCatalogBuildOverrides, catalogObjectGraphParams } from '@/lib/services/platform/client/platform-client';
 import { getProvisions } from '@/lib/services/store/catalog/provisions';
 import { callPlatformBackend } from '@/lib/services/platform/client/platform-client';
 import { platformRemoveStockroomItemListing, platformRemoveStockroomOffer } from '@/lib/services/platform/app-config/platform-app-config';
@@ -121,6 +121,7 @@ export async function DELETE(
                 corridorAdminCapId: catalogOverrides.catalogAdminCapId,
                 ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
                 ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+                ...catalogObjectGraphParams(catalogOverrides),
               },
             }],
           },

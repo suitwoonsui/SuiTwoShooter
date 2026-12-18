@@ -31,10 +31,12 @@ export const GET = withApiHandler(async (request: NextRequest) => {
     Math.max(1, parseInt(searchParams.get('limit') ?? String(DEFAULT_LIMIT), 10) || DEFAULT_LIMIT)
   );
 
+  const scanCursor = searchParams.get('scanCursor')?.trim() || undefined;
   const result = await platformGamePassClient.listPlayers({
     ...buildPlatformCallOptions(request),
     offset,
     limit,
+    scanCursor,
   });
 
   if (!result.success) {
@@ -43,12 +45,15 @@ export const GET = withApiHandler(async (request: NextRequest) => {
 
   const players = result.players ?? [];
   const wallets = players.map((p) => p.address).filter(Boolean);
-  const totalCount = result.totalCount ?? 0;
 
   return {
     success: true,
     wallets,
     count: wallets.length,
-    totalCount,
+    totalCount: result.totalCount ?? wallets.length,
+    matchCount: result.matchCount,
+    truncated: result.truncated ?? false,
+    nextScanCursor: result.nextScanCursor ?? null,
+    source: result.source ?? 'wallet-holdings',
   };
 });

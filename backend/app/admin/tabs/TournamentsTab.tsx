@@ -8,7 +8,6 @@ import { useState, useEffect, useRef } from 'react';
 import { TournamentWizardStep, AdminStyles } from '../types';
 import { getApiUrl } from '../utils/get-api-url';
 import { TicketManagement } from '../components/TicketManagement';
-import { ContractSelectionUI } from '../components/ContractSelectionUI';
 import { CopyableAddress } from '../components/CopyableAddress';
 import { TournamentCreationFeeEditor } from '../components/TournamentCreationFeeEditor';
 import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
@@ -18,6 +17,7 @@ import {
   type AdminInventoryItemInput,
 } from '@/lib/services/inventory/admin-inventory-item';
 import type { DefaultRewardConfig } from '@/lib/services/tournament/rewards-config/default-rewards-constants';
+import { MAX_TOURNAMENT_DURATION_MS } from '@/lib/services/tournament/payout-rules';
 
 const PROVISION_ITEM_OPTIONS = [
   { id: 'extra_lives', label: '❤️ Extra Lives' },
@@ -100,9 +100,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
     error?: string;
   } | null>(null);
   
-  // Contract selection (new or old only)
-  const [contractSelection, setContractSelection] = useState<'new' | 'old'>('new');
-  
   // Tournament management state
   const [allTournaments, setAllTournaments] = useState<Array<{
     tournamentId: number;
@@ -117,7 +114,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
     objectId: string;
     rewardToken?: 'SUI' | 'MEWS' | 'USDC';
     createdBy?: string;
-    isOldContract?: boolean; // Flag to indicate tournament is from old contract
     poolVaultId?: string;
   }>>([]);
   const [loadingAllTournaments, setLoadingAllTournaments] = useState(false);
@@ -141,12 +137,12 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
   const [autoDistribute, setAutoDistribute] = useState<boolean>(false);
   const [maxRetries, setMaxRetries] = useState<number | ''>('');
   const [maxConcurrentDistributions, setMaxConcurrentDistributions] = useState<number | ''>('');
-  const [tideCallbackUrl, setTideCallbackUrl] = useState<string>('');
   const [creatorRewardEnabled, setCreatorRewardEnabled] = useState<boolean>(false);
   const [creatorRewardCreationFeeUsdCents, setCreatorRewardCreationFeeUsdCents] = useState<number | ''>('');
   const [creatorRewardBoostPct, setCreatorRewardBoostPct] = useState<number | ''>('');
   const [creatorRewardStandardPct, setCreatorRewardStandardPct] = useState<number | ''>('');
   const [creatorRewardToken, setCreatorRewardToken] = useState<'MEWS' | 'SUI' | 'USDC' | ''>('');
+  const [creationFeeRefundPercent, setCreationFeeRefundPercent] = useState<number | ''>('');
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsMessage, setSettingsMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -191,13 +187,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
     entryFeeTickets?: number;
     category?: string;
   }>({});
-  // Old contract query state (kept for backward compatibility)
-  const [oldQueryPlayerAddress, setOldQueryPlayerAddress] = useState('');
-  const [oldQueryTicketId, setOldQueryTicketId] = useState<string>('');
-  const [oldQueryPackageId, setOldQueryPackageId] = useState('');
-  const [oldQuerySystemId, setOldQuerySystemId] = useState('');
-  const [queryingOldTickets, setQueryingOldTickets] = useState(false);
-  const [oldTicketQueryResult, setOldTicketQueryResult] = useState<any>(null);
 
   const stepNames = { name: 'Name', category: 'Category', schedule: 'Schedule', entry: 'Entry Fee', rewards: 'Rewards', review: 'Review' };
   const stepIndex = (['name', 'category', 'schedule', 'entry', 'rewards', 'review'] as TournamentWizardStep[]).indexOf(wizardStep);
@@ -267,27 +256,39 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
     }
   };
 
-  const retryDistributionForTournament = async (tournamentId: number) => {
-    if (!connectedAddress || !adminAddress || connectedAddress.toLowerCase() !== adminAddress.toLowerCase()) {
-      setSettingsMessage({ type: 'error', text: 'Connect admin wallet to retry distribution.' });
-      return;
-    }
+  const clearDistributionFailureForTournament = async (tournamentId: number) => {
     setRetryingTournamentId(tournamentId);
     try {
       const response = await fetch(getApiUrl(`api/admin/tournaments/${tournamentId}/retry-distribution`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ adminWalletAddress: connectedAddress }),
+        body: JSON.stringify({
+          ...(connectedAddress ? { adminWalletAddress: connectedAddress } : {}),
+        }),
       });
       const data = await response.json();
       if (data?.success) {
-        setSettingsMessage({ type: 'success', text: `Tournament ${tournamentId} queued for retry.` });
+        const clearedRetry = data?.distribution?.retryCount ?? 0;
+        const clearedState = data?.distribution?.state ?? 'SCHEDULED';
+        // Apply immediately so Failed (N) does not linger until a full status refresh.
+        setPlatformStatusMap((prev) => ({
+          ...prev,
+          [tournamentId]: {
+            state: clearedState,
+            retryCount: clearedRetry,
+            lastError: undefined,
+          },
+        }));
+        setSettingsMessage({
+          type: 'success',
+          text: `Tournament ${tournamentId}: cleared (attempts → ${clearedRetry}, ${clearedState}). The lifecycle cycle will pick it up again.`,
+        });
         await loadPlatformDistributionStatus();
       } else {
-        setSettingsMessage({ type: 'error', text: data?.error ?? 'Retry failed.' });
+        setSettingsMessage({ type: 'error', text: data?.error ?? 'Clear failed.' });
       }
     } catch (e) {
-      setSettingsMessage({ type: 'error', text: e instanceof Error ? e.message : 'Retry failed.' });
+      setSettingsMessage({ type: 'error', text: e instanceof Error ? e.message : 'Clear failed.' });
     } finally {
       setRetryingTournamentId(null);
     }
@@ -413,6 +414,14 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
     if (editFormData.startDate && editFormData.startTime && editFormData.endDate && editFormData.endTime) {
       const startDateTime = new Date(`${editFormData.startDate}T${editFormData.startTime}`);
       const endDateTime = new Date(`${editFormData.endDate}T${editFormData.endTime}`);
+      if (!(endDateTime > startDateTime)) {
+        alert('End time must be after start time');
+        return;
+      }
+      if (endDateTime.getTime() - startDateTime.getTime() > MAX_TOURNAMENT_DURATION_MS) {
+        alert('A tournament can run for at most 30 days.');
+        return;
+      }
       updates.startTime = startDateTime.getTime();
       updates.endTime = endDateTime.getTime();
     }
@@ -474,8 +483,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
         else setMaxRetries('');
         if (typeof data.settings.max_concurrent_distributions === 'number') setMaxConcurrentDistributions(data.settings.max_concurrent_distributions);
         else setMaxConcurrentDistributions('');
-        if (typeof data.settings.tideCallbackUrl === 'string') setTideCallbackUrl(data.settings.tideCallbackUrl);
-        else setTideCallbackUrl('');
         if (typeof data.settings.creator_reward_enabled === 'boolean') setCreatorRewardEnabled(data.settings.creator_reward_enabled);
         if (typeof data.settings.creator_reward_creation_fee_usd_cents === 'number') setCreatorRewardCreationFeeUsdCents(data.settings.creator_reward_creation_fee_usd_cents);
         else setCreatorRewardCreationFeeUsdCents('');
@@ -485,6 +492,8 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
         else setCreatorRewardStandardPct('');
         if (data.settings.creator_reward_token === 'MEWS' || data.settings.creator_reward_token === 'SUI' || data.settings.creator_reward_token === 'USDC') setCreatorRewardToken(data.settings.creator_reward_token);
         else setCreatorRewardToken('');
+        if (typeof data.settings.creationFeeRefundPercent === 'number') setCreationFeeRefundPercent(data.settings.creationFeeRefundPercent);
+        else setCreationFeeRefundPercent('');
       }
     } catch {
       setSettingsMessage({ type: 'error', text: 'Failed to load tournament settings.' });
@@ -510,12 +519,12 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
           auto_distribute: autoDistribute,
           ...(typeof maxRetries === 'number' && maxRetries >= 0 && { max_retries: maxRetries }),
           ...(typeof maxConcurrentDistributions === 'number' && maxConcurrentDistributions >= 0 && { max_concurrent_distributions: maxConcurrentDistributions }),
-          tideCallbackUrl: (tideCallbackUrl || '').trim(),
           creator_reward_enabled: creatorRewardEnabled,
           ...(typeof creatorRewardCreationFeeUsdCents === 'number' && creatorRewardCreationFeeUsdCents >= 0 && { creator_reward_creation_fee_usd_cents: creatorRewardCreationFeeUsdCents }),
           ...(typeof creatorRewardBoostPct === 'number' && creatorRewardBoostPct >= 0 && { creator_reward_boost_percentage: creatorRewardBoostPct }),
           ...(typeof creatorRewardStandardPct === 'number' && creatorRewardStandardPct >= 0 && { creator_reward_standard_percentage: creatorRewardStandardPct }),
           ...(creatorRewardToken === 'MEWS' || creatorRewardToken === 'SUI' || creatorRewardToken === 'USDC' ? { creator_reward_token: creatorRewardToken } : {}),
+          creationFeeRefundPercent: creationFeeRefundPercent === '' ? null : Math.max(0, Math.min(100, Math.round(creationFeeRefundPercent))),
         }),
       });
       const data = await response.json();
@@ -583,9 +592,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
       const now = Date.now();
       const allTournamentsList: any[] = [];
       
-      // 1. Fetch from current (new) contract (if selected)
-      if (contractSelection === 'new') {
-        try {
+      try {
           // api/tournaments (no status) returns upcoming + active merged; past is separate
           const [upcomingAndActiveResponse, pastResponse] = await Promise.all([
             fetch(getApiUrl('api/tournaments')),
@@ -612,7 +619,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                 objectId: t.objectId,
                 rewardToken: t.rewardToken,
                 createdBy: t.createdBy,
-                isOldContract: false,
                 poolVaultId: t.poolVaultId,
                 poolVaultBalanceRaw: t.poolVaultBalanceRaw,
                 poolVaultCoinTypeId: t.poolVaultCoinTypeId,
@@ -639,48 +645,12 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                 poolVaultId: t.poolVaultId,
                 poolVaultBalanceRaw: t.poolVaultBalanceRaw,
                 poolVaultCoinTypeId: t.poolVaultCoinTypeId,
-                isOldContract: false,
               });
             });
           }
         } catch (error) {
-          console.warn('Error fetching tournaments from current contract:', error);
+          console.warn('Error fetching tournaments:', error);
         }
-      }
-      
-      // 2. Fetch from old contract (if selected)
-      if (contractSelection === 'old') {
-        try {
-          const oldResponse = await fetch(getApiUrl('api/tournaments/migrate'));
-          const oldData = await oldResponse.json();
-          
-          if (oldResponse.ok && oldData.success && oldData.tournamentIds) {
-            // Old tournaments only have IDs, not full details
-            oldData.tournamentIds.forEach((tournamentId: number) => {
-              // Check if we already have this tournament from the new contract
-              const existing = allTournamentsList.find(t => t.tournamentId === tournamentId && !t.isOldContract);
-              if (!existing) {
-                // Add as old contract tournament with limited info
-                allTournamentsList.push({
-                  tournamentId,
-                  name: `Tournament #${tournamentId} (Old Contract)`,
-                  category: 'unknown',
-                  startTime: 0,
-                  endTime: 0,
-                  status: 'ended' as const,
-                  participants: 0,
-                  prizePoolUsdCents: 0,
-                  distributionStatus: 0,
-                  objectId: '',
-                  isOldContract: true,
-                });
-              }
-            });
-          }
-        } catch (error) {
-          console.warn('Error fetching tournaments from old contract:', error);
-        }
-      }
       
       // Sort by tournament ID (newest first)
       allTournamentsList.sort((a, b) => b.tournamentId - a.tournamentId);
@@ -689,7 +659,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
       // Also load platform distribution state for ended tournaments so Manage tab categories are accurate.
       // (Distribution state is stored off-chain on the platform and can differ from on-chain rewardsDistributed until mark completes.)
       try {
-        const ended = allTournamentsList.filter((t) => !t.isOldContract && t.status === 'ended' && t.tournamentId != null);
+        const ended = allTournamentsList.filter((t) => t.status === 'ended' && t.tournamentId != null);
         const results = await Promise.all(
           ended.map(async (t: any) => {
             try {
@@ -735,7 +705,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
   };
 
   const isPendingDistribution = (t: (typeof allTournaments)[number]): boolean => {
-    if (t.isOldContract) return false;
     if (t.status !== 'ended') return false;
     // If already processed on-chain (Distributed/No participants/No rewards), treat as ended (not pending distribution).
     if ((t as any).distributionStatus != null && (t as any).distributionStatus > 0) return false;
@@ -744,7 +713,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
   };
 
   const isEndedDone = (t: (typeof allTournaments)[number]): boolean => {
-    if (t.isOldContract) return true;
     if (t.status !== 'ended') return false;
     // Any "processed" terminal-ish on-chain status counts as ended for admin UX.
     if ((t as any).distributionStatus != null && (t as any).distributionStatus > 0) return true;
@@ -812,7 +780,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
       const data = await response.json();
       if (data.success && data.config) {
         setDefaultRewardConfig(normalizeDefaultRewardConfig(data.config));
-        setDefaultRewardsFromChain(true);
+        setDefaultRewardsFromChain(data.source === 'helm');
       } else {
         setDefaultRewardConfig(null);
         setDefaultRewardsFromChain(false);
@@ -829,7 +797,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
   // Initialize default rewards on-chain (code-defined defaults, same pattern as Game Config)
   const handleInitializeDefaultRewards = async () => {
     if (!connectedAddress) {
-      alert('Please connect your admin wallet to initialize default sustain config on-chain');
+      alert('Please connect your admin wallet to save the built-in default rewards');
       return;
     }
     setInitDefaultRewardsLoading(true);
@@ -864,7 +832,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
 
   const handleSaveDefaultRewards = async () => {
     if (!connectedAddress) {
-      alert('Please connect your admin wallet to save default sustain config on-chain');
+      alert('Please connect your admin wallet to save default rewards');
       return;
     }
     if (!defaultRewardConfig) {
@@ -1262,6 +1230,15 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                 <input
                   type="date"
                   value={tournamentEndDate}
+                  max={(() => {
+                    if (!tournamentStartDate || !tournamentStartTime) return undefined;
+                    const start = new Date(`${tournamentStartDate}T${tournamentStartTime}`);
+                    if (Number.isNaN(start.getTime())) return undefined;
+                    const latest = new Date(start.getTime() + MAX_TOURNAMENT_DURATION_MS);
+                    const month = String(latest.getMonth() + 1).padStart(2, '0');
+                    const day = String(latest.getDate()).padStart(2, '0');
+                    return `${latest.getFullYear()}-${month}-${day}`;
+                  })()}
                   onChange={(e) => setTournamentEndDate(e.target.value)}
                   style={{
                     padding: '0.75rem',
@@ -1288,6 +1265,9 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                   }}
                 />
               </div>
+              <p style={{ marginTop: '0.5rem', fontSize: '0.9rem', color: styles.textSecondary }}>
+                A tournament can run for at most 30 days.
+              </p>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '1.5rem' }}>
               <button
@@ -1311,10 +1291,12 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                   if (tournamentStartDate && tournamentStartTime && tournamentEndDate && tournamentEndTime) {
                     const start = new Date(`${tournamentStartDate}T${tournamentStartTime}`);
                     const end = new Date(`${tournamentEndDate}T${tournamentEndTime}`);
-                    if (end > start) {
-                      setWizardStep('entry');
-                    } else {
+                    if (!(end > start)) {
                       alert('End time must be after start time');
+                    } else if (end.getTime() - start.getTime() > MAX_TOURNAMENT_DURATION_MS) {
+                      alert('A tournament can run for at most 30 days.');
+                    } else {
+                      setWizardStep('entry');
                     }
                   } else {
                     alert('Please fill in all date and time fields');
@@ -1826,6 +1808,14 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
 
                   const start = new Date(`${tournamentStartDate}T${tournamentStartTime}`);
                   const end = new Date(`${tournamentEndDate}T${tournamentEndTime}`);
+                  if (!(end > start)) {
+                    alert('End time must be after start time');
+                    return;
+                  }
+                  if (end.getTime() - start.getTime() > MAX_TOURNAMENT_DURATION_MS) {
+                    alert('A tournament can run for at most 30 days.');
+                    return;
+                  }
                   
                   setTournamentCreating(true);
                   setTournamentResult(null);
@@ -1987,245 +1977,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
           styles={styles}
           title="Tournament Ticket Management"
         />
-                  )}
-
-      {/* Old Contract Query Section (kept for backward compatibility) */}
-      {activeSection === 'tickets' && (
-        <div style={{ marginTop: '2rem', padding: '1.5rem', backgroundColor: styles.bgSecondary, borderRadius: '8px', border: `1px solid ${styles.border}` }}>
-          <h2 style={{ marginBottom: '1.5rem', color: styles.text, fontSize: '1.5rem' }}>🔍 Query Old Contract Tickets</h2>
-          <div style={{ marginTop: '2rem', padding: '1rem', backgroundColor: styles.bgTertiary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
-            <h3 style={{ marginBottom: '1rem', color: styles.text, fontSize: '1.2rem' }}>🔍 Query Old Contract Tickets</h3>
-            <p style={{ marginBottom: '1rem', color: styles.textSecondary, fontSize: '0.9rem' }}>
-              Query tickets directly from the old contract to verify if ticket values were stored.
-            </p>
-            
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1rem' }}>
-              <div>
-                <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
-                  Player Address: *
-                </label>
-                <input
-                  type="text"
-                  value={oldQueryPlayerAddress}
-                  onChange={(e) => setOldQueryPlayerAddress(e.target.value)}
-                  placeholder="0x..."
-                  style={{
-                    width: '100%',
-                    padding: '0.5rem',
-                    border: `1px solid ${styles.border}`,
-                    borderRadius: '4px',
-                    backgroundColor: styles.inputBg,
-                    color: styles.text,
-                    fontFamily: 'monospace',
-                  }}
-                />
-              </div>
-              <div>
-                <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
-                  Ticket ID (optional, leave empty for all tickets):
-                </label>
-                <input
-                  type="number"
-                  value={oldQueryTicketId}
-                  onChange={(e) => setOldQueryTicketId(e.target.value)}
-                  placeholder="Leave empty for all"
-                  min="1"
-                  style={{
-                    width: '100%',
-                    padding: '0.5rem',
-                    border: `1px solid ${styles.border}`,
-                    borderRadius: '4px',
-                    backgroundColor: styles.inputBg,
-                    color: styles.text,
-                    fontFamily: 'monospace',
-                  }}
-                />
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem', marginBottom: '1rem' }}>
-              <div>
-                <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
-                  Old Package ID (optional, uses env var if empty):
-                </label>
-                <input
-                  type="text"
-                  value={oldQueryPackageId}
-                  onChange={(e) => setOldQueryPackageId(e.target.value)}
-                  placeholder="0x... (or leave empty)"
-                  style={{
-                    width: '100%',
-                    padding: '0.5rem',
-                    border: `1px solid ${styles.border}`,
-                    borderRadius: '4px',
-                    backgroundColor: styles.inputBg,
-                    color: styles.text,
-                    fontFamily: 'monospace',
-                    fontSize: '0.9rem',
-                  }}
-                />
-              </div>
-              <div>
-                <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
-                  Old Game Pass System ID (optional, uses env var if empty):
-                </label>
-                <input
-                  type="text"
-                  value={oldQuerySystemId}
-                  onChange={(e) => setOldQuerySystemId(e.target.value)}
-                  placeholder="0x... (or leave empty)"
-                  style={{
-                    width: '100%',
-                    padding: '0.5rem',
-                    border: `1px solid ${styles.border}`,
-                    borderRadius: '4px',
-                    backgroundColor: styles.inputBg,
-                    color: styles.text,
-                    fontFamily: 'monospace',
-                    fontSize: '0.9rem',
-                  }}
-                />
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={async () => {
-                if (!oldQueryPlayerAddress.trim()) {
-                  alert('Please enter a player address');
-                  return;
-                }
-
-                setQueryingOldTickets(true);
-                setOldTicketQueryResult(null);
-
-                try {
-                  const requestBody: any = {
-                    playerAddress: oldQueryPlayerAddress.trim(),
-                  };
-                  
-                  if (oldQueryTicketId.trim() && !isNaN(Number(oldQueryTicketId)) && Number(oldQueryTicketId) > 0) {
-                    requestBody.ticketId = Number(oldQueryTicketId);
-                  }
-                  
-                  if (oldQueryPackageId.trim()) {
-                    requestBody.oldPackageId = oldQueryPackageId.trim();
-                  }
-                  
-                  if (oldQuerySystemId.trim()) {
-                    requestBody.oldGamePassSystemId = oldQuerySystemId.trim();
-                  }
-
-                  const response = await fetch(getApiUrl('api/admin/legacy/tournaments/query-old-tickets'), {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(requestBody),
-                  });
-
-                  const data = await response.json();
-                  if (data.success) {
-                    setOldTicketQueryResult(data);
-                  } else {
-                    alert(data.error || 'Failed to query old tickets');
-                  }
-                } catch (error) {
-                  alert(error instanceof Error ? error.message : 'Unknown error');
-                } finally {
-                  setQueryingOldTickets(false);
-                }
-              }}
-              disabled={queryingOldTickets || !oldQueryPlayerAddress.trim()}
-              style={{
-                padding: '0.75rem 1.5rem',
-                backgroundColor: (queryingOldTickets || !oldQueryPlayerAddress.trim()) ? styles.buttonDisabled : styles.buttonPrimary,
-                color: 'white',
-                border: 'none',
-                borderRadius: '4px',
-                cursor: (queryingOldTickets || !oldQueryPlayerAddress.trim()) ? 'not-allowed' : 'pointer',
-                fontWeight: 'bold',
-                fontSize: '1rem',
-              }}
-            >
-              {queryingOldTickets ? 'Querying...' : 'Query Old Contract'}
-            </button>
-
-            {oldTicketQueryResult && (
-              <div style={{ marginTop: '1.5rem', padding: '1rem', backgroundColor: styles.bgSecondary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
-                <h4 style={{ marginBottom: '0.5rem', color: styles.text }}>Query Results</h4>
-                <div style={{ marginBottom: '0.5rem', fontSize: '0.9rem', color: styles.textSecondary }}>
-                  <strong>Package ID:</strong> <CopyableAddress value={oldTicketQueryResult.oldPackageId || ''} styles={styles} /><br />
-                  <strong>System ID:</strong> <CopyableAddress value={oldTicketQueryResult.oldGamePassSystemId || ''} styles={styles} /><br />
-                  <strong>Ticket ID:</strong> <CopyableAddress value={String(oldTicketQueryResult.ticketId ?? '')} styles={styles} /><br />
-                  <strong>Total Results:</strong> {oldTicketQueryResult.results?.length || 0}
-                </div>
-                
-                {oldTicketQueryResult.summary && (
-                  <div style={{ marginBottom: '1rem', padding: '0.5rem', backgroundColor: styles.bgTertiary, borderRadius: '4px' }}>
-                    <strong style={{ color: styles.text }}>Summary:</strong>
-                    <ul style={{ margin: '0.5rem 0', paddingLeft: '1.5rem', color: styles.textSecondary }}>
-                      <li>Total Tickets: {oldTicketQueryResult.summary.totalTickets}</li>
-                      <li>Tickets with Values &gt; $0: {oldTicketQueryResult.summary.ticketsWithValues}</li>
-                      <li>Tickets with $0.00: {oldTicketQueryResult.summary.ticketsWithZeroValues}</li>
-                    </ul>
-                  </div>
-                )}
-
-                {oldTicketQueryResult.results && oldTicketQueryResult.results.length > 0 && (
-                  <div style={{ maxHeight: '400px', overflowY: 'auto' }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                      <thead>
-                        <tr style={{ borderBottom: `2px solid ${styles.border}` }}>
-                          <th style={{ padding: '0.5rem', textAlign: 'left', color: styles.text }}>Method</th>
-                          <th style={{ padding: '0.5rem', textAlign: 'left', color: styles.text }}>Ticket ID</th>
-                          <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Value (USD cents)</th>
-                          <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Purchased At</th>
-                          <th style={{ padding: '0.5rem', textAlign: 'left', color: styles.text }}>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {oldTicketQueryResult.results.map((result: any, index: number) => (
-                          <tr key={index} style={{ borderBottom: `1px solid ${styles.border}` }}>
-                            <td style={{ padding: '0.5rem', color: styles.text, fontSize: '0.9rem' }}>
-                              {result.method || 'unknown'}
-                            </td>
-                            <td style={{ padding: '0.5rem', color: styles.text, fontWeight: 'bold' }}>
-                              {result.ticketId || result.ticketIdValue || 'N/A'}
-                            </td>
-                            <td style={{ padding: '0.5rem', textAlign: 'center', color: styles.textSecondary }}>
-                              {result.error ? (
-                                <span style={{ color: 'red' }}>Error</span>
-                              ) : (
-                                `$${(result.valuePaidUsdCents / 100).toFixed(2)}`
-                              )}
-                            </td>
-                            <td style={{ padding: '0.5rem', textAlign: 'center', color: styles.textSecondary }}>
-                              {result.error ? (
-                                <span style={{ color: 'red' }}>N/A</span>
-                              ) : result.purchasedAt > 0 ? (
-                                new Date(result.purchasedAt).toLocaleString()
-                              ) : (
-                                'N/A'
-                              )}
-                            </td>
-                            <td style={{ padding: '0.5rem', color: result.error ? 'red' : styles.textSecondary, fontSize: '0.85rem' }}>
-                              {result.error ? `Error: ${result.error}` : 'Success'}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {oldTicketQueryResult.results && oldTicketQueryResult.results.length === 0 && (
-                  <div style={{ padding: '1rem', textAlign: 'center', color: styles.textSecondary }}>
-                    No tickets found in old contract for this player.
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
       )}
 
       {/* Reward Distribution Section */}
@@ -2269,7 +2020,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
             </div>
             <h3 style={{ marginBottom: '0.5rem', color: styles.text, fontSize: '1.1rem' }}>🤖 Auto distribute</h3>
             <p style={{ marginBottom: '0.75rem', color: styles.textSecondary, fontSize: '0.9rem' }}>
-              When enabled, the platform (Tide) will automatically queue and run reward distribution for ended tournaments after the grace period. Requires platform Tide to be running.
+              When enabled, the app lifecycle cycle automatically runs reward distribution for ended tournaments after the grace period. The cycle runs from the host scheduler (GET /api/cron/lifecycle).
             </p>
             <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '1rem' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.text, cursor: 'pointer' }}>
@@ -2310,53 +2061,31 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
               </label>
             </div>
 
-            <h3 style={{ marginBottom: '0.5rem', marginTop: '1rem', color: styles.text, fontSize: '1.1rem' }}>🌐 Tide callback URL</h3>
+            <h3 style={{ marginBottom: '0.5rem', marginTop: '1rem', color: styles.text, fontSize: '1.1rem' }}>Under-filled tournaments</h3>
             <p style={{ marginBottom: '0.75rem', color: styles.textSecondary, fontSize: '0.9rem' }}>
-              Base URL Tide will POST lifecycle/distribution callbacks to for this app (stored in Helm as <code>tide_callback_config</code>).
-              In production this should be your deployed game backend URL.
+              Ranked rewards pay only when at least 3 different wallets have entered. Fewer than that returns each player&apos;s entry deposit and returns the full ante to the creator. This percent is the share of the creation fee the app pays back to the creator. Leave it blank to keep the creation fee.
             </p>
             <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap', marginBottom: '1rem' }}>
-              <input
-                type="text"
-                value={tideCallbackUrl}
-                onChange={(e) => setTideCallbackUrl(e.target.value)}
-                placeholder={typeof window !== 'undefined' ? window.location.origin : 'https://your-game-backend.com'}
-                disabled={loadingSettings}
-                style={{
-                  minWidth: '18rem',
-                  flex: '1 1 18rem',
-                  padding: '0.5rem',
-                  borderRadius: '4px',
-                  border: `1px solid ${styles.border}`,
-                  backgroundColor: styles.bgSecondary,
-                  color: styles.text,
-                  fontSize: '0.95rem',
-                }}
-              />
-              <button
-                onClick={() => {
-                  try {
-                    if (typeof window !== 'undefined' && window.location?.origin) {
-                      setTideCallbackUrl(window.location.origin);
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', color: styles.text }}>
+                <span style={{ fontSize: '0.9rem' }}>Creation fee returned (%):</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={creationFeeRefundPercent}
+                  onChange={(e) => {
+                    if (e.target.value === '') {
+                      setCreationFeeRefundPercent('');
+                      return;
                     }
-                  } catch {
-                    /* ignore */
-                  }
-                }}
-                disabled={loadingSettings}
-                style={{
-                  padding: '0.5rem 0.75rem',
-                  borderRadius: '6px',
-                  border: `1px solid ${styles.border}`,
-                  backgroundColor: loadingSettings ? styles.buttonDisabled : styles.bgSecondary,
-                  color: styles.text,
-                  cursor: loadingSettings ? 'not-allowed' : 'pointer',
-                  fontWeight: 600,
-                }}
-                title="Set Tide callback URL to the current admin page origin."
-              >
-                Autofill from current origin
-              </button>
+                    const n = Math.max(0, Math.min(100, parseInt(e.target.value, 10) || 0));
+                    setCreationFeeRefundPercent(n);
+                  }}
+                  placeholder="0"
+                  disabled={loadingSettings}
+                  style={{ width: '4rem', padding: '0.35rem', borderRadius: '4px', border: `1px solid ${styles.border}`, backgroundColor: styles.bgSecondary, color: styles.text }}
+                />
+              </label>
             </div>
             <h3 style={{ marginBottom: '0.5rem', marginTop: '1rem', color: styles.text, fontSize: '1.1rem' }}>👤 Creator reward (from pool)</h3>
             <p style={{ marginBottom: '0.75rem', color: styles.textSecondary, fontSize: '0.9rem' }}>
@@ -2492,7 +2221,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
               {loadingPlatformStatus ? 'Loading...' : '📋 Load platform status'}
             </button>
             <span style={{ color: styles.textSecondary, fontSize: '0.9rem' }}>
-              Showing ended tournaments only | Distribution is triggered by the platform (Tide).
+              Showing ended tournaments only | Distribution is run by the app lifecycle cycle.
             </span>
           </div>
 
@@ -2609,20 +2338,21 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                           {tournament.distributionStatus === 0 && (platformStatusMap[tournament.tournamentId]?.state === 'FAILED' || platformStatusMap[tournament.tournamentId]?.state === 'PENDING') && (
                             <button
                               type="button"
-                              onClick={() => retryDistributionForTournament(tournament.tournamentId)}
-                              disabled={retryingTournamentId === tournament.tournamentId || !isAdminWalletConnected}
+                              onClick={() => clearDistributionFailureForTournament(tournament.tournamentId)}
+                              disabled={retryingTournamentId === tournament.tournamentId}
+                              title="Clear Failed retry count so the lifecycle cycle runs distribution again"
                               style={{
                                 padding: '0.5rem 1rem',
-                                backgroundColor: (retryingTournamentId === tournament.tournamentId || !isAdminWalletConnected) ? styles.buttonDisabled : '#FF9800',
+                                backgroundColor: retryingTournamentId === tournament.tournamentId ? styles.buttonDisabled : '#FF9800',
                                 color: 'white',
                                 border: 'none',
                                 borderRadius: '4px',
-                                cursor: (retryingTournamentId === tournament.tournamentId || !isAdminWalletConnected) ? 'not-allowed' : 'pointer',
+                                cursor: retryingTournamentId === tournament.tournamentId ? 'not-allowed' : 'pointer',
                                 fontWeight: 'bold',
                                 fontSize: '0.9rem',
                               }}
                             >
-                              {retryingTournamentId === tournament.tournamentId ? 'Retrying...' : 'Retry'}
+                              {retryingTournamentId === tournament.tournamentId ? 'Clearing...' : 'Clear'}
                             </button>
                           )}
                         </div>
@@ -2787,14 +2517,6 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
       {activeSection === 'manage' && (
         <div style={{ padding: '1.5rem', backgroundColor: styles.bgSecondary, borderRadius: '8px', border: `1px solid ${styles.border}` }}>
           <h2 style={{ marginBottom: '1.5rem', color: styles.text, fontSize: '1.5rem' }}>📋 Tournament Event Management</h2>
-          
-          {/* Contract Selection */}
-          <ContractSelectionUI
-            styles={styles}
-            contractSelection={contractSelection}
-            setContractSelection={setContractSelection}
-            envVarName="OLD_TOURNAMENT_REGISTRY_OBJECT_ID_TESTNET"
-          />
 
           {/* Filter and Refresh Controls */}
           <div style={{ marginBottom: '1.5rem', display: 'flex', gap: '1rem', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -2855,20 +2577,39 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
               No tournaments found.
             </div>
           ) : (
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <div style={{ width: '100%', minWidth: 0 }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', fontSize: '0.85rem' }}>
+                <colgroup>
+                  <col style={{ width: '6%' }} />
+                  <col style={{ width: '13%' }} />
+                  <col style={{ width: '10%' }} />
+                  <col style={{ width: '15%' }} />
+                  <col style={{ width: '9%' }} />
+                  <col style={{ width: '8%' }} />
+                  <col style={{ width: '10%' }} />
+                  <col style={{ width: '10%' }} />
+                  <col style={{ width: '12%' }} />
+                  <col style={{ width: '17%' }} />
+                </colgroup>
                 <thead>
                   <tr style={{ borderBottom: `2px solid ${styles.border}` }}>
-                    <th style={{ padding: '0.75rem', textAlign: 'left', color: styles.text }}>ID</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'left', color: styles.text }}>Name</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'left', color: styles.text }}>Category</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'left', color: styles.text }}>Schedule</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'right', color: styles.text }}>Prize Pool</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'center', color: styles.text }}>Participants</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'center', color: styles.text }}>Status</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'center', color: styles.text }}>Distribution</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'left', color: styles.text }}>Pool vault</th>
-                    <th style={{ padding: '0.75rem', textAlign: 'center', color: styles.text }}>Actions</th>
+                    {['ID', 'Name', 'Category', 'Schedule', 'Prize Pool', 'Players', 'Status', 'Distribution', 'Pool vault', 'Actions'].map((label) => (
+                      <th
+                        key={label}
+                        style={{
+                          padding: '0.4rem 0.3rem',
+                          textAlign: label === 'Prize Pool' ? 'right' : label === 'Players' || label === 'Status' || label === 'Distribution' || label === 'Actions' ? 'center' : 'left',
+                          color: styles.text,
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          whiteSpace: 'normal',
+                          overflowWrap: 'break-word',
+                          verticalAlign: 'bottom',
+                        }}
+                      >
+                        {label}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
@@ -2876,59 +2617,33 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                     .filter(matchesTournamentFilter)
                     .map((tournament) => (
                     <tr id={tournament.objectId ? `tournament-row-${tournament.objectId}` : undefined} key={tournament.tournamentId} style={{ borderBottom: `1px solid ${styles.border}` }}>
-                      <td style={{ padding: '0.75rem', color: styles.text, fontWeight: 'bold' }}>
+                      <td style={{ padding: '0.4rem 0.3rem', color: styles.text, fontWeight: 'bold', overflowWrap: 'anywhere' }}>
                         #{tournament.tournamentId}
-                        {tournament.isOldContract && (
-                          <span style={{ marginLeft: '0.5rem', fontSize: '0.75rem', color: '#FF9800', fontWeight: 'normal' }}>
-                            (Old)
-                          </span>
-                        )}
                       </td>
-                      <td style={{ padding: '0.75rem', color: styles.text }}>
+                      <td style={{ padding: '0.4rem 0.3rem', color: styles.text, overflowWrap: 'anywhere' }}>
                         {tournament.name}
-                        {tournament.isOldContract && (
-                          <span style={{ marginLeft: '0.5rem', fontSize: '0.85rem', color: styles.textSecondary, fontStyle: 'italic' }}>
-                            (Limited details - use migration tab for full info)
-                          </span>
+                      </td>
+                      <td style={{ padding: '0.4rem 0.3rem', color: styles.textSecondary, textTransform: 'capitalize', overflowWrap: 'anywhere' }}>
+                        {tournament.category}
+                      </td>
+                      <td style={{ padding: '0.4rem 0.3rem', color: styles.textSecondary, fontSize: '0.78rem', overflowWrap: 'anywhere' }}>
+                        <div>{new Date(tournament.startTime).toLocaleDateString()}</div>
+                        <div style={{ fontSize: '0.85rem', color: styles.textSecondary }}>
+                          {new Date(tournament.startTime).toLocaleTimeString()} - {new Date(tournament.endTime).toLocaleTimeString()}
+                        </div>
+                      </td>
+                      <td style={{ padding: '0.4rem 0.3rem', textAlign: 'right', color: styles.text, fontWeight: 'bold', overflowWrap: 'anywhere' }}>
+                        ${(tournament.prizePoolUsdCents / 100).toFixed(2)}
+                        {tournament.rewardToken && (
+                          <div style={{ fontSize: '0.75rem', color: styles.textSecondary, fontWeight: 'normal' }}>
+                            ({tournament.rewardToken})
+                          </div>
                         )}
                       </td>
-                      <td style={{ padding: '0.75rem', color: styles.textSecondary, textTransform: 'capitalize' }}>
-                        {tournament.isOldContract ? 'N/A' : tournament.category}
+                      <td style={{ padding: '0.4rem 0.3rem', textAlign: 'center', color: styles.text }}>
+                        {tournament.participants}
                       </td>
-                      <td style={{ padding: '0.75rem', color: styles.textSecondary, fontSize: '0.9rem' }}>
-                        {tournament.isOldContract ? (
-                          <span style={{ fontStyle: 'italic', color: styles.textSecondary }}>N/A</span>
-                        ) : (
-                          <>
-                            <div>{new Date(tournament.startTime).toLocaleDateString()}</div>
-                            <div style={{ fontSize: '0.85rem', color: styles.textSecondary }}>
-                              {new Date(tournament.startTime).toLocaleTimeString()} - {new Date(tournament.endTime).toLocaleTimeString()}
-                            </div>
-                          </>
-                        )}
-                      </td>
-                      <td style={{ padding: '0.75rem', textAlign: 'right', color: styles.text, fontWeight: 'bold' }}>
-                        {tournament.isOldContract ? (
-                          <span style={{ fontStyle: 'italic', color: styles.textSecondary }}>N/A</span>
-                        ) : (
-                          <>
-                            ${(tournament.prizePoolUsdCents / 100).toFixed(2)}
-                            {tournament.rewardToken && (
-                              <div style={{ fontSize: '0.85rem', color: styles.textSecondary, fontWeight: 'normal' }}>
-                                ({tournament.rewardToken})
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </td>
-                      <td style={{ padding: '0.75rem', textAlign: 'center', color: styles.text }}>
-                        {tournament.isOldContract ? (
-                          <span style={{ fontStyle: 'italic', color: styles.textSecondary }}>N/A</span>
-                        ) : (
-                          tournament.participants
-                        )}
-                      </td>
-                      <td style={{ padding: '0.75rem', textAlign: 'center' }}>
+                      <td style={{ padding: '0.4rem 0.3rem', textAlign: 'center', overflowWrap: 'anywhere' }}>
                         {tournament.status === 'upcoming' && (
                           <span style={{ color: '#2196F3', fontWeight: 'bold' }}>⏰ Upcoming</span>
                         )}
@@ -2943,11 +2658,8 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                           </span>
                         )}
                       </td>
-                      <td style={{ padding: '0.75rem', textAlign: 'center', fontSize: '0.9rem' }}>
-                        {tournament.isOldContract ? (
-                          <span style={{ color: styles.textSecondary }}>—</span>
-                        ) : (
-                          (() => {
+                      <td style={{ padding: '0.4rem 0.3rem', textAlign: 'center', fontSize: '0.75rem', overflowWrap: 'anywhere' }}>
+                        {(() => {
                             const state = getPlatformDistributionState(tournament.tournamentId, tournament.distributionStatus);
                             const title = platformStatusMap[tournament.tournamentId]?.lastError ?? '';
                             return (
@@ -2961,25 +2673,23 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                                 {state === 'PENDING' && '⏳ Pending'}
                               </span>
                             );
-                          })()
-                        )}
+                          })()}
                       </td>
-                      <td style={{ padding: '0.75rem', fontSize: '0.85rem', color: styles.textSecondary }}>
-                        {tournament.isOldContract ? (
-                          '—'
-                        ) : tournament.poolVaultId ? (
-                          <CopyableAddress value={tournament.poolVaultId} styles={styles} compact />
+                      <td style={{ padding: '0.4rem 0.3rem', fontSize: '0.75rem', color: styles.textSecondary, overflowWrap: 'anywhere' }}>
+                        {tournament.poolVaultId ? (
+                          <CopyableAddress
+                            value={tournament.poolVaultId}
+                            displayText={`${tournament.poolVaultId.slice(0, 6)}…${tournament.poolVaultId.slice(-4)}`}
+                            styles={styles}
+                            compact
+                            style={{ maxWidth: '100%', flexWrap: 'wrap' }}
+                          />
                         ) : (
                           '—'
                         )}
                       </td>
-                      <td style={{ padding: '0.75rem', textAlign: 'center' }}>
-                        <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-                          {tournament.isOldContract ? (
-                            <span style={{ fontSize: '0.85rem', color: styles.textSecondary, fontStyle: 'italic' }}>
-                              Use Migration tab for details
-                            </span>
-                          ) : (
+                      <td style={{ padding: '0.4rem 0.3rem', textAlign: 'center' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', alignItems: 'stretch' }}>
                             <button
                               type="button"
                               onClick={() => {
@@ -2987,19 +2697,22 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                                 loadTournamentLeaderboard(tournament.objectId);
                               }}
                               style={{
-                                padding: '0.5rem 1rem',
+                                width: '100%',
+                                boxSizing: 'border-box',
+                                padding: '0.3rem 0.25rem',
                                 backgroundColor: styles.buttonPrimary,
                                 color: 'white',
                                 border: 'none',
                                 borderRadius: '4px',
                                 cursor: 'pointer',
                                 fontWeight: 'bold',
-                                fontSize: '0.9rem',
+                                fontSize: '0.72rem',
+                                lineHeight: 1.2,
+                                whiteSpace: 'normal',
                               }}
                             >
                               View Details
                             </button>
-                          )}
                           {tournament.status === 'upcoming' && (
                             <>
                               <button
@@ -3007,7 +2720,9 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                                 onClick={() => startEditTournament(tournament)}
                                 disabled={editingTournament === tournament.tournamentId || deletingTournament === tournament.tournamentId}
                                 style={{
-                                  padding: '0.5rem 1rem',
+                                  width: '100%',
+                                  boxSizing: 'border-box',
+                                  padding: '0.3rem 0.25rem',
                                   backgroundColor: (editingTournament === tournament.tournamentId || deletingTournament === tournament.tournamentId)
                                     ? styles.buttonDisabled
                                     : '#2196F3',
@@ -3016,7 +2731,9 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                                   borderRadius: '4px',
                                   cursor: (editingTournament === tournament.tournamentId || deletingTournament === tournament.tournamentId) ? 'not-allowed' : 'pointer',
                                   fontWeight: 'bold',
-                                  fontSize: '0.9rem',
+                                  fontSize: '0.72rem',
+                                  lineHeight: 1.2,
+                                  whiteSpace: 'normal',
                                 }}
                               >
                                 Edit
@@ -3026,7 +2743,9 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                                 onClick={() => deleteTournament(tournament.tournamentId, tournament.objectId)}
                                 disabled={editingTournament === tournament.tournamentId || deletingTournament === tournament.tournamentId}
                                 style={{
-                                  padding: '0.5rem 1rem',
+                                  width: '100%',
+                                  boxSizing: 'border-box',
+                                  padding: '0.3rem 0.25rem',
                                   backgroundColor: (editingTournament === tournament.tournamentId || deletingTournament === tournament.tournamentId)
                                     ? styles.buttonDisabled
                                     : '#f44336',
@@ -3035,7 +2754,9 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                                   borderRadius: '4px',
                                   cursor: (editingTournament === tournament.tournamentId || deletingTournament === tournament.tournamentId) ? 'not-allowed' : 'pointer',
                                   fontWeight: 'bold',
-                                  fontSize: '0.9rem',
+                                  fontSize: '0.72rem',
+                                  lineHeight: 1.2,
+                                  whiteSpace: 'normal',
                                 }}
                               >
                                 {deletingTournament === tournament.tournamentId ? 'Deleting...' : 'Delete'}
@@ -3043,25 +2764,62 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                             </>
                           )}
                           {tournament.status === 'ended' && tournament.distributionStatus === 0 && (
-                            <button
-                              type="button"
-                              onClick={() => distributeRewards(tournament.tournamentId)}
-                              disabled={distributingRewards === tournament.tournamentId}
-                              style={{
-                                padding: '0.5rem 1rem',
-                                backgroundColor: distributingRewards === tournament.tournamentId 
-                                  ? styles.buttonDisabled 
-                                  : '#4CAF50',
-                                color: 'white',
-                                border: 'none',
-                                borderRadius: '4px',
-                                cursor: distributingRewards === tournament.tournamentId ? 'not-allowed' : 'pointer',
-                                fontWeight: 'bold',
-                                fontSize: '0.9rem',
-                              }}
-                            >
-                              {distributingRewards === tournament.tournamentId ? 'Distributing...' : 'Distribute'}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => distributeRewards(tournament.tournamentId)}
+                                disabled={distributingRewards === tournament.tournamentId}
+                                style={{
+                                  width: '100%',
+                                  boxSizing: 'border-box',
+                                  padding: '0.3rem 0.25rem',
+                                  backgroundColor: distributingRewards === tournament.tournamentId
+                                    ? styles.buttonDisabled
+                                    : '#4CAF50',
+                                  color: 'white',
+                                  border: 'none',
+                                  borderRadius: '4px',
+                                  cursor: distributingRewards === tournament.tournamentId ? 'not-allowed' : 'pointer',
+                                  fontWeight: 'bold',
+                                  fontSize: '0.72rem',
+                                  lineHeight: 1.2,
+                                  whiteSpace: 'normal',
+                                }}
+                              >
+                                {distributingRewards === tournament.tournamentId ? 'Distributing...' : 'Distribute'}
+                              </button>
+                              {(platformStatusMap[tournament.tournamentId]?.state === 'FAILED' ||
+                                platformStatusMap[tournament.tournamentId]?.state === 'PENDING') && (
+                                <button
+                                  type="button"
+                                  onClick={() => clearDistributionFailureForTournament(tournament.tournamentId)}
+                                  disabled={retryingTournamentId === tournament.tournamentId}
+                                  title="Clear Failed retry count so the lifecycle cycle runs distribution again"
+                                  style={{
+                                    width: '100%',
+                                    boxSizing: 'border-box',
+                                    padding: '0.3rem 0.25rem',
+                                    backgroundColor:
+                                      retryingTournamentId === tournament.tournamentId
+                                        ? styles.buttonDisabled
+                                        : '#FF9800',
+                                    color: 'white',
+                                    border: 'none',
+                                    borderRadius: '4px',
+                                    cursor:
+                                      retryingTournamentId === tournament.tournamentId
+                                        ? 'not-allowed'
+                                        : 'pointer',
+                                    fontWeight: 'bold',
+                                    fontSize: '0.72rem',
+                                    lineHeight: 1.2,
+                                    whiteSpace: 'normal',
+                                  }}
+                                >
+                                  {retryingTournamentId === tournament.tournamentId ? 'Clearing...' : 'Clear'}
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </td>
@@ -3195,6 +2953,15 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                     <input
                       type="date"
                       value={editFormData.endDate || ''}
+                      max={(() => {
+                        if (!editFormData.startDate || !editFormData.startTime) return undefined;
+                        const start = new Date(`${editFormData.startDate}T${editFormData.startTime}`);
+                        if (Number.isNaN(start.getTime())) return undefined;
+                        const latest = new Date(start.getTime() + MAX_TOURNAMENT_DURATION_MS);
+                        const month = String(latest.getMonth() + 1).padStart(2, '0');
+                        const day = String(latest.getDate()).padStart(2, '0');
+                        return `${latest.getFullYear()}-${month}-${day}`;
+                      })()}
                       onChange={(e) => setEditFormData({ ...editFormData, endDate: e.target.value })}
                       style={{
                         width: '100%',
@@ -3518,15 +3285,15 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
       {/* Default Sustain Config (Sustain Rain) Section */}
       {activeSection === 'defaultRewards' && (
         <div style={{ padding: '1.5rem', backgroundColor: styles.bgSecondary, borderRadius: '8px', border: `1px solid ${styles.border}` }}>
-          <h2 style={{ marginBottom: '1.5rem', color: styles.text, fontSize: '1.5rem' }}>⚙️ Default Sustain Config (Sustain Rain)</h2>
+          <h2 style={{ marginBottom: '1.5rem', color: styles.text, fontSize: '1.5rem' }}>⚙️ Default rewards</h2>
           <p style={{ color: styles.textSecondary, marginBottom: '1.5rem' }}>
-            Configure the default sustain (reward) structure that will be used when users create tournaments without custom rewards.
-            Values are read from the platform (on-chain). Initialize pushes code defaults on-chain.
+            These defaults are copied onto each new tournament as that event&apos;s reward config.
+            A tournament can still override them when it is created.
           </p>
 
           {!loadingDefaultRewards && defaultRewardsFromChain === false && (
             <p style={{ padding: '0.75rem 1rem', background: '#3d2c1a', border: '1px solid #8b6914', borderRadius: '4px', color: '#e6c84a', marginBottom: '1.5rem', fontSize: '0.9rem' }}>
-              Not initialized on-chain. Click Initialize (defaults) above to push code defaults to the platform.
+              Showing built-in defaults. Save to use this configuration for new tournaments.
             </p>
           )}
 
@@ -3561,7 +3328,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
                 fontWeight: 'bold',
               }}
             >
-              {saveDefaultRewardsLoading ? 'Saving...' : 'Save to Chain'}
+              {saveDefaultRewardsLoading ? 'Saving...' : 'Save defaults'}
             </button>
             {initDefaultRewardsResult && (
               <span style={{
@@ -3589,7 +3356,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
 
           {loadingDefaultRewards ? (
             <div style={{ padding: '2rem', textAlign: 'center', color: styles.textSecondary }}>
-              Loading default sustain config...
+              Loading default rewards...
             </div>
           ) : defaultRewardConfig ? (
             <DefaultRewardsConfigEditor
@@ -3599,7 +3366,7 @@ export function TournamentsTab({ isAdminWalletConnected, connectedAddress, admin
             />
           ) : (
             <div style={{ padding: '2rem', textAlign: 'center', color: styles.textSecondary }}>
-              No default rewards on-chain. Click Initialize (defaults) above to push code defaults to the platform.
+              No default rewards loaded. Click Initialize (defaults) to fill the form from the built-in defaults.
             </div>
           )}
         </div>

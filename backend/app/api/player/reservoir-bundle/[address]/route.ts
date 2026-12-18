@@ -64,12 +64,11 @@ export const GET = withApiHandler(
       };
     }
 
-    const contract = new URL(request.url).searchParams.get('contract') || 'new';
     const url = new URL(request.url);
     const forceRefresh = url.searchParams.has('_refresh');
-    const platformOptions = buildPlatformCallOptions(request, undefined, { contract });
+    const platformOptions = buildPlatformCallOptions(request);
     const capKey = (platformOptions.corridorCapabilityObjectId || '').trim();
-    const cacheKey = `${address.toLowerCase()}|${contract}|${capKey}`;
+    const cacheKey = `${address.toLowerCase()}|${capKey}`;
 
     if (forceRefresh) {
       bundleCacheByKey.delete(cacheKey);

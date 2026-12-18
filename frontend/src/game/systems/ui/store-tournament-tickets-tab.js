@@ -122,12 +122,13 @@ const StoreTournamentTicketsTab = {
 
     // Calculate prices with discount
     const bundlesHTML = ticketBundles.map(bundle => {
-      // Apply bundle discount first (built into bundle price)
-      const bundleDiscountedPrice = bundle.price;
-      
-      // Then apply badge discount
-      const finalPrice = bundleDiscountedPrice * (1 - badgeDiscount / 100);
-      const originalPrice = bundle.price;
+      // Pack price may already be below the single-ticket price. Badge discount applies after that.
+      const shelfPrice = Number(bundle.price) || 0;
+      const qtyForList = Number(bundle.quantity || 0);
+      const singlesList = baselinePerTicketUsd > 0 && qtyForList > 0 ? baselinePerTicketUsd * qtyForList : shelfPrice;
+      const listPrice = Math.max(shelfPrice, singlesList);
+      const finalPrice = shelfPrice * (1 - badgeDiscount / 100);
+      const originalPrice = shelfPrice;
       const qty = Number(bundle.quantity || 0);
       const perTicketUsd = storePerTicketUsdFromBundleTotal(finalPrice, qty);
       const hasBaseline = baselinePerTicketUsd > 0 && qty > 0;
@@ -139,11 +140,12 @@ const StoreTournamentTicketsTab = {
       const descriptionHTML = `<div>${savingsLine}</div>`;
       
       // Format USD price (show original and discounted if discount applies)
+      const discountLabel = typeof storeDiscountLabel === 'function' ? storeDiscountLabel(listPrice, finalPrice) : '';
       let usdPriceHTML = '';
-      if (badgeDiscount > 0) {
-        const originalUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`;
+      if (discountLabel) {
+        const originalUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(listPrice) : `$${listPrice.toFixed(2)}`;
         const discountedUsd = typeof formatUsdPrice === 'function' ? formatUsdPrice(finalPrice) : `$${finalPrice.toFixed(2)}`;
-        usdPriceHTML = `<span style="text-decoration: line-through; opacity: 0.6;">${originalUsd}</span> <span style="color: #39ff14;">${discountedUsd}</span>`;
+        usdPriceHTML = `<span style="text-decoration: line-through; opacity: 0.6;">${originalUsd}</span> <span style="color: #7dffa8;">${discountedUsd}</span>`;
       } else {
         usdPriceHTML = typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`;
       }
@@ -173,7 +175,7 @@ const StoreTournamentTicketsTab = {
           <div class="pack-pricing">
             <div class="price-usd">${usdPriceHTML}</div>
             <div class="price-token">${tokenPriceDisplay} ${tokenSymbol}</div>
-            ${badgeDiscount > 0 ? `<div class="badge-discount-badge" style="font-size: 0.75rem; color: #39ff14; margin-top: 0.25rem;">🎖️ ${badgeDiscount}% off</div>` : ''}
+            ${discountLabel ? `<div class="store-item-price-save" style="font-size: 0.75rem; margin-top: 0.25rem;">${discountLabel}</div>` : ''}
           </div>
           <button class="menu-btn primary pack-purchase-btn" 
                   onclick="${bundle?.isSingle ? `StoreTournamentTicketsTab.purchaseSingleTicket(event, '${paymentToken}', ${badgeDiscount});` : `StoreTournamentTicketsTab.purchaseTickets(event, '${String(bundle.offerId || '')}', '${paymentToken}', ${badgeDiscount});`} return false;">
@@ -214,6 +216,9 @@ const StoreTournamentTicketsTab = {
    * Purchase tournament tickets
    */
   async purchaseTickets(event, offerId, paymentToken, badgeDiscount) {
+    if (typeof beginStorePurchaseClick === 'function') beginStorePurchaseClick(event);
+    const purchaseButton = event?.target?.closest?.('.pack-purchase-btn') || null;
+    try {
     let walletAddress = null;
     if (typeof getWalletAddress === 'function') {
       walletAddress = getWalletAddress();
@@ -232,9 +237,10 @@ const StoreTournamentTicketsTab = {
 
     try {
       // Show loading - find button from the clicked element
-      const btn = (event && event.target) 
-        ? event.target.closest('.pack-purchase-btn')
-        : document.querySelector(`.pack-purchase-btn[onclick*="purchaseTickets(event, '${String(offerId)}'"]`);
+      const btn = purchaseButton
+        || ((event && event.target)
+          ? event.target.closest('.pack-purchase-btn')
+          : document.querySelector(`.pack-purchase-btn[onclick*="purchaseTickets(event, '${String(offerId)}'"]`));
       if (btn) {
         btn.disabled = true;
         btn.innerHTML = '<span class="btn-icon">⏳</span> Processing...';
@@ -290,7 +296,7 @@ const StoreTournamentTicketsTab = {
             const state = getStoreState();
             context = state.context || 'main-menu';
           }
-          updateStoreButtons('tickets', context);
+          updateStoreButtons('gamePass', context);
         }
         
         // Refresh the tab to show updated ticket count
@@ -328,8 +334,9 @@ const StoreTournamentTicketsTab = {
           window._preloadedGamePassStatus[walletAddress] = status;
         }
         
-        // Re-render tab
-        await this.render(walletAddress, currentPaymentToken, currentBadgeDiscount, status);
+        if (window.StoreGamePassTab && typeof window.StoreGamePassTab.render === 'function') {
+          await window.StoreGamePassTab.render(walletAddress, currentPaymentToken, currentBadgeDiscount, status);
+        }
       } else {
         throw new Error(executeResult.error || 'Transaction failed');
       }
@@ -338,17 +345,22 @@ const StoreTournamentTicketsTab = {
       alert(`❌ Purchase failed: ${error.message || 'Unknown error'}`);
       
       // Reset button
-      const btn = (event && event.target) 
-        ? event.target.closest('.pack-purchase-btn')
-        : document.querySelector(`.pack-purchase-btn[onclick*="purchaseTickets(event, '${String(offerId)}'"]`);
+      const btn = purchaseButton
+        || document.querySelector(`.pack-purchase-btn[onclick*="purchaseTickets(event, '${String(offerId)}'"]`);
       if (btn) {
         btn.disabled = false;
-        btn.innerHTML = '<span class="btn-icon">🎫</span> Purchase';
+        btn.innerHTML = 'Purchase';
       }
+    }
+    } finally {
+      if (typeof endStorePurchaseClick === 'function') endStorePurchaseClick();
     }
   },
 
   async purchaseSingleTicket(event, paymentToken, badgeDiscount) {
+    if (typeof beginStorePurchaseClick === 'function') beginStorePurchaseClick(event);
+    const purchaseButton = event?.target?.closest?.('.pack-purchase-btn') || null;
+    try {
     let walletAddress = null;
     if (typeof getWalletAddress === 'function') {
       walletAddress = getWalletAddress();
@@ -403,18 +415,22 @@ const StoreTournamentTicketsTab = {
         if (!window._preloadedGamePassStatus) window._preloadedGamePassStatus = {};
         window._preloadedGamePassStatus[walletAddress] = status;
       }
-      await this.render(walletAddress, paymentToken, badgeDiscount, status);
+      if (window.StoreGamePassTab && typeof window.StoreGamePassTab.render === 'function') {
+        await window.StoreGamePassTab.render(walletAddress, paymentToken, badgeDiscount, status);
+      }
     } catch (error) {
       log.error('STORE TOURNAMENT TICKETS TAB', 'Error purchasing single ticket', error);
       alert(`❌ Purchase failed: ${error.message || 'Unknown error'}`);
     } finally {
-      const btn = (event && event.target)
-        ? event.target.closest('.pack-purchase-btn')
-        : document.querySelector(`.pack-purchase-btn[onclick*="purchaseSingleTicket"]`);
+      const btn = purchaseButton
+        || document.querySelector('.pack-purchase-btn[onclick*="purchaseSingleTicket"]');
       if (btn) {
         btn.disabled = false;
-        btn.innerHTML = '<span class="btn-icon">🎫</span> Purchase';
+        btn.innerHTML = 'Purchase';
       }
+    }
+    } finally {
+      if (typeof endStorePurchaseClick === 'function') endStorePurchaseClick();
     }
   },
 };

@@ -23,7 +23,6 @@ export const POST = withApiHandler(
 
     const body = await getRequestBody<{
       action: 'mint' | 'burn' | 'cleanup' | 'update-image';
-      contract?: 'new' | 'old';
       playerAddress?: string;
       tier?: number;
       badgeId?: string;
@@ -57,14 +56,6 @@ export const POST = withApiHandler(
       throw new PlatformError(PlatformErrorCode.INVALID_INPUT, 'action must be mint, burn, or cleanup');
     }
 
-    const contract = body.contract ?? 'new';
-    if (contract === 'old') {
-      throw new PlatformError(
-        PlatformErrorCode.INVALID_INPUT,
-        'Old on-chain badge contract is not supported for admin mint/burn/cleanup. Use Shipyard (new) only.'
-      );
-    }
-
     const badgeService = getBadgeService();
 
     if (action === 'mint') {
@@ -88,14 +79,23 @@ export const POST = withApiHandler(
           message: result.error,
         };
       }
+      const mintedToAdmin = playerAddress.toLowerCase() !== adminWallet.getAddress().toLowerCase();
+      const insigniaNote = result.insigniaSynced
+        ? mintedToAdmin
+          ? ' Insignia was updated for the admin wallet that owns the badge.'
+          : ' Insignia status was set to this tier and linked to the badge.'
+        : result.insigniaError
+          ? ` Insignia status was not updated: ${result.insigniaError}`
+          : '';
       return {
         success: true,
         digest: result.digest,
+        badgeId: result.badgeId,
         message: `Badge minted to game admin wallet (tier ${tier}).${
           playerAddress.toLowerCase() !== adminWallet.getAddress().toLowerCase()
             ? ` Grant target (metadata): ${playerAddress}.`
             : ''
-        }`,
+        }${insigniaNote}`,
       };
     }
 

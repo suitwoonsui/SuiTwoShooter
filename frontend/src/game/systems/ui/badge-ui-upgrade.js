@@ -87,7 +87,7 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
       showUpgradeError('Please connect your wallet first.');
       if (btn) {
         btn.disabled = false;
-        btn.textContent = 'Upgrade Badge';
+        btn.textContent = 'Upgrade badge · $0.10 in SUI';
       }
       if (window.BadgeUIService) {
         window.BadgeUIService.setTransactionInProgress('upgrade', false);
@@ -101,7 +101,7 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
       showUpgradeError('Missing upgrade data. Please try again.');
       if (btn) {
         btn.disabled = false;
-        btn.textContent = 'Upgrade Badge';
+        btn.textContent = 'Upgrade badge · $0.10 in SUI';
       }
       if (window.BadgeUIService) {
         window.BadgeUIService.setTransactionInProgress('upgrade', false);
@@ -132,13 +132,13 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
     // Sign and execute transaction (result.transaction is base64 string, like mint)
     let txResult;
     try {
-      txResult = await window.BadgeService.signAndExecuteBadgeTransaction(result.transaction);
+      txResult = await window.BadgeService.signAndExecuteBadgeTransaction(result.transaction, { hasBadge: true, tier: newTier });
     } catch (error) {
       log.error('❌ [BADGE UPGRADE] Transaction execution error:', error);
       // Reset button state on error
       if (btn) {
         btn.disabled = false;
-        btn.textContent = 'Upgrade Badge ($0.10)';
+        btn.textContent = 'Upgrade badge · $0.10 in SUI';
       }
       if (errorMessage) {
         errorMessage.style.display = 'block';
@@ -199,8 +199,13 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
       
       // Wait for transaction to be indexed on blockchain using smart polling
       // Show loading modal during this wait and badge reload
-      if (typeof showLoadingModal === 'function') {
-        showLoadingModal('Waiting for transaction to be indexed... Please wait', 'gameDataLoadingModal');
+      if (typeof LoadingManager !== 'undefined' && typeof LoadingManager.beginSteps === 'function') {
+        LoadingManager.beginSteps([
+          { id: 'confirm', label: 'Confirming your upgrade.' },
+          { id: 'reload', label: 'Loading your badge.' },
+        ]);
+      } else if (typeof showLoadingModal === 'function') {
+        showLoadingModal('Confirming your upgrade.', 'gameDataLoadingModal');
       }
       log.debug('⏳ [BADGE UPGRADE] Waiting for transaction to be indexed...');
       
@@ -223,7 +228,7 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
             context: 'Badge Upgrade Indexing',
             onCheck: (checkCount, elapsed) => {
               if (typeof updateLoadingModalMessage === 'function') {
-                updateLoadingModalMessage(`Waiting for transaction to be indexed... (${Math.round(elapsed / 1000)}s)`, 'gameDataLoadingModal');
+                updateLoadingModalMessage('Upgrading your badge.', 'gameDataLoadingModal');
               }
             }
           });
@@ -254,8 +259,8 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
       }
       
       // Update loading message for badge reload
-      if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Loading badge data... Please wait', 'gameDataLoadingModal');
+      if (typeof LoadingManager !== 'undefined' && typeof LoadingManager.goToStep === 'function') {
+        LoadingManager.goToStep('reload');
       }
       
       // Retry badge reload up to 3 times to ensure we get the updated tier
@@ -344,7 +349,7 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
       // Reset button state before showing error
       if (btn) {
         btn.disabled = false;
-        btn.textContent = 'Upgrade Badge ($0.10)';
+        btn.textContent = 'Upgrade badge · $0.10 in SUI';
       }
       
       showUpgradeError(userFriendlyError);
@@ -356,7 +361,7 @@ async function handleBadgeUpgrade(upgradeData, onComplete = null) {
     // Reset button state on error (always reset, even if already reset)
     if (btn) {
       btn.disabled = false;
-      btn.textContent = 'Upgrade Badge ($0.10)';
+      btn.textContent = 'Upgrade badge · $0.10 in SUI';
     }
     
     // Hide loading modal on error

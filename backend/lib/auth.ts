@@ -9,7 +9,7 @@ import { getCorsHeaders } from './cors';
 import { getPlatformApiKeyForCall } from '@/lib/services/platform/client/platform-client';
 
 const SERVER_KEY_HINT =
-  'Set ECOSYSTEM_<id>_APP_<app>_API_KEY (preferred), ECOSYSTEM_<id>_API_KEY, or legacy API_KEY / ADMIN_API_KEY in backend/.env';
+  'Set AQUEDUCT_API_KEY, ECOSYSTEM_<id>_APP_<app>_API_KEY, ECOSYSTEM_<id>_API_KEY, or legacy API_KEY / ADMIN_API_KEY in backend/.env';
 
 /**
  * Keys the game backend may use for outbound platform calls and optional inbound admin auth.

@@ -183,13 +183,8 @@
     }
     
     .enter-game-btn:hover {
-      transform: translateY(-2px);
       box-shadow: 0 6px 20px rgba(0, 212, 255, 0.5);
       background: linear-gradient(45deg, #4ecdc4, #00d4ff);
-    }
-    
-    .enter-game-btn:active {
-      transform: translateY(0);
     }
 
     .start-screen-progress {
@@ -390,14 +385,24 @@
     <div class="main-menu-overlay main-menu-overlay-hidden" id="mainMenuOverlay">
       <div class="main-menu-content">
         <div class="game-title">
-          <div class="game-title-left">
-            <h1><img src="assets/SuiTwo_Profile.webp" alt="SuiTwo" class="title-profile-image"> SuiTwo</h1>
-            <div class="version-badge">Alpha v0.1</div>
+          <div class="menu-header-left" id="menuHeaderLeft">
+            <button type="button" class="menu-header-settings" onclick="showSettings()" onmouseover="playMenuHoverSound()" aria-label="Settings" title="Settings">⚙️</button>
           </div>
-          <!-- Badge Display (if player has badge) - Left of wallet section -->
-          <div id="menuBadgeDisplay" class="menu-badge-display" style="display: none;"></div>
-          <!-- Wallet Connection Section - Upper Right (like Insomnia) -->
-          <div class="wallet-connection-section" id="walletConnectionSection">
+          <div class="game-title-left">
+            <div class="game-title-brand">
+              <h1><img src="assets/SuiTwo_Profile.webp" alt="SuiTwo" class="title-profile-image"> SuiTwo</h1>
+              <div class="version-badge">Alpha v0.1</div>
+            </div>
+          </div>
+          <div class="menu-header-tools">
+            <div class="menu-badge-slot" id="menuBadgeCornerSlot">
+              <div id="menuBadgeDisplay" class="menu-badge-display" style="display: none;"></div>
+              <div class="menu-badge-sample" id="menuBadgeSample" aria-hidden="true">
+                <span class="menu-badge-sample-mark">🎖️</span>
+                <span>Your badge</span>
+              </div>
+            </div>
+            <div class="wallet-connection-section" id="walletConnectionSection">
             <div class="wallet-status" id="walletStatus">
               <div class="wallet-status-text" id="walletStatusText" style="display: none;">
                 <span class="wallet-icon">🔒</span>
@@ -408,7 +413,7 @@
             <div class="wallet-button-container">
               <button class="wallet-connect-btn" id="connectWalletBtn" onclick="handleConnectWallet()" onmouseover="playMenuHoverSound()">
                 <span class="btn-icon">🔗</span>
-                <span id="connectWalletBtnText">Connect</span>
+                <span class="wallet-connect-btn-text" id="connectWalletBtnText">Connect</span>
               </button>
               <div class="wallet-connected-state wallet-connect-btn" id="walletConnectedState" style="display: none;">
                 <div class="wallet-connected-info">
@@ -417,14 +422,8 @@
                 <button class="wallet-disconnect-btn-compact" onclick="handleDisconnectWallet()" title="Disconnect">✕</button>
               </div>
             </div>
-            <!-- Balance display - below the button -->
             <div class="wallet-balance-display" id="mewsBalanceDisplay" style="display: none;">
               <span class="wallet-balance-value" id="mewsBalance">--</span>
-            </div>
-            <!-- Minimum requirement notice -->
-            <div class="wallet-minimum-notice" id="walletMinimumNotice">
-              <span class="minimum-notice-icon">⚠️</span>
-              <span class="minimum-notice-text" id="minimumNoticeText">Loading minimum requirement...</span>
             </div>
             <!-- Legacy display elements (for backward compatibility) -->
             <div class="wallet-address-display" id="walletAddressDisplay" style="display: none;">
@@ -433,60 +432,105 @@
               <button class="wallet-disconnect-btn" onclick="handleDisconnectWallet()" title="Disconnect">✕</button>
             </div>
           </div>
+          </div>
         </div>
-        
-        <div class="menu-buttons">
-          <button class="menu-btn primary" id="startGameBtn" onclick="startGame()" onmouseover="playMenuHoverSound()" disabled>
-            <span class="btn-icon">▶️</span>
-            Start Game
+
+        <div class="menu-stages">
+          <section class="menu-stage menu-stage--play" aria-label="Play">
+            <div class="menu-play-switch" id="menuPlaySwitch" role="group" aria-label="Game or demo" hidden>
+              <button type="button" id="menuPlayModeGame" onclick="setMenuPlayMode('game')">Game</button>
+              <button type="button" id="menuPlayModeDemo" onclick="setMenuPlayMode('demo')">Demo</button>
+            </div>
+            <button class="menu-btn primary menu-start" id="startGameBtn" onclick="startGame()" onmouseover="playMenuHoverSound()" disabled>
+              <span class="btn-icon">▶️</span>
+              Play demo
+            </button>
+            <p class="menu-demo-note" id="menuDemoNote">First level. No credits used.</p>
+            <p class="menu-start-reason" id="startGameReason" hidden>Connect a wallet</p>
+            <div class="wallet-minimum-notice" id="walletMinimumNotice" style="display: none;">
+              <span class="minimum-notice-icon">⚠️</span>
+              <span class="minimum-notice-text" id="minimumNoticeText">Loading minimum requirement...</span>
+            </div>
+          </section>
+          <div class="menu-tournament-slot" id="menuTournamentSlot">
+            <button type="button" class="menu-tournament-offset" id="menuTournamentOffset" onclick="showTournaments()" onmouseover="playMenuHoverSound()">
+              <span class="menu-stage-title">Tournaments</span>
+              <span class="menu-stage-ticket">
+                <span class="menu-ticket-icon" aria-hidden="true">🎫</span>
+                <span id="menuTournamentTicketsValue">--</span>
+              </span>
+            </button>
+            <section class="menu-tournament-panel" id="menuTournamentPanel" aria-label="Tournaments">
+              <div class="menu-tournament-panel-head">
+                <span class="menu-stage-title">Tournaments</span>
+                <span class="menu-stage-ticket">
+                  <span class="menu-ticket-icon" aria-hidden="true">🎫</span>
+                  <span id="menuTournamentTicketsMirror">--</span>
+                </span>
+              </div>
+              <div id="menuTournamentPanelBody" class="menu-tournament-panel-body">
+                <p class="menu-tournament-empty">No tournaments right now.</p>
+              </div>
+              <button type="button" class="menu-tournament-enter" onclick="showTournaments()" onmouseover="playMenuHoverSound()">Enter</button>
+            </section>
+          </div>
+        </div>
+
+        <div class="menu-plates">
+          <div class="menu-plate menu-plate-split" role="group" aria-label="Gear">
+            <button type="button" class="menu-btn menu-plate-half" onclick="showInventory()" onmouseover="playMenuHoverSound()">
+              <span class="menu-plate-icon" aria-hidden="true">🎒</span>
+              <span class="menu-plate-label">Inventory</span>
+            </button>
+            <button type="button" class="menu-btn menu-plate-half" onclick="showStore()" onmouseover="playMenuHoverSound()">
+              <span class="menu-plate-icon" aria-hidden="true">🛒</span>
+              <span class="menu-plate-label">Store</span>
+            </button>
+          </div>
+          <div class="menu-plate menu-plate-split" role="group" aria-label="Stats">
+            <button type="button" class="menu-btn menu-plate-half" id="leaderboardMenuBtn" onclick="showLeaderboard()" onmouseover="playMenuHoverSound()">
+              <span class="menu-plate-icon" aria-hidden="true">🏆</span>
+              <span class="menu-plate-label">Leaderboard</span>
+            </button>
+            <button type="button" class="menu-btn menu-plate-half" id="milestonesMenuBtn" onclick="showMilestones()" onmouseover="playMenuHoverSound()">
+              <span class="menu-plate-icon" aria-hidden="true">⭐</span>
+              <span class="menu-plate-label">Milestones</span>
+              <span class="claim-count-badge" id="leaderboardClaimCountBadge" style="display: none;">0</span>
+            </button>
+          </div>
+          <button class="menu-btn menu-plate" onclick="showInstructions()" onmouseover="playMenuHoverSound()">
+            <span class="menu-plate-icon" aria-hidden="true">📖</span>
+            <span class="menu-plate-label">How to Play</span>
           </button>
-          <button class="menu-btn" id="startGameTestBtn" onclick="startGameTest()" onmouseover="playMenuHoverSound()" style="background: linear-gradient(135deg, #ff6b6b 0%, #ee5a6f 100%); border-color: #ff4444; opacity: 0.5;" title="Test Mode: Bypass gatekeeping (for development/testing)" disabled>
+        </div>
+
+        <div class="menu-dev-tools">
+          <button class="menu-btn" id="startGameTestBtn" onclick="startGameTest()" style="background: linear-gradient(135deg, #ff6b6b 0%, #ee5a6f 100%); border-color: #ff4444; opacity: 0.5;" title="Test Mode: Bypass gatekeeping (for development/testing)" disabled>
             <span class="btn-icon">🧪</span>
             Start Game (Test Mode)
           </button>
-          <button class="menu-btn" onclick="showSettings()" onmouseover="playMenuHoverSound()">
-            <span class="btn-icon">⚙️</span>
-            Settings
-          </button>
-          <button class="menu-btn" onclick="showInstructions()" onmouseover="playMenuHoverSound()">
-            <span class="btn-icon">📖</span>
-            How to Play
-          </button>
-          <button class="menu-btn" id="leaderboardMenuBtn" onclick="showLeaderboard()" onmouseover="playMenuHoverSound()">
-            <span class="btn-icon">🏆</span>
-            Leaderboard & Milestones
-            <span class="claim-count-badge" id="leaderboardClaimCountBadge" style="display: none;">0</span>
-          </button>
-          <button class="menu-btn" onclick="showTournaments()" onmouseover="playMenuHoverSound()">
-            <span class="btn-icon">🎯</span>
-            Tournaments
-          </button>
-          <button class="menu-btn" onclick="showStore()" onmouseover="playMenuHoverSound()">
-            <span class="btn-icon">🛒</span>
-            Inventory & Store
-          </button>
-          <button class="menu-btn" onclick="showSoundTest()" onmouseover="playMenuHoverSound()">
+          <button class="menu-btn" onclick="showSoundTest()">
             <span class="btn-icon">🔊</span>
             Sound Test
           </button>
         </div>
-        
+
         <div class="menu-footer">
           <div class="game-stats">
             <div class="stat-item">
-              <span class="stat-label">Best Score:</span>
+              <span class="stat-label">Best Score</span>
               <span class="stat-value" id="bestScoreDisplay">--</span>
             </div>
             <div class="stat-item">
-              <span class="stat-label">Games Played:</span>
+              <span class="stat-label">Games Played</span>
               <span class="stat-value" id="gamesPlayedDisplay">--</span>
             </div>
             <div class="stat-item" id="gamePassCreditsDisplay">
-              <span class="stat-label">Credits:</span>
+              <span class="menu-stat-icon" aria-hidden="true">🪙</span>
               <span class="stat-value" id="gamePassCreditsValue">--</span>
             </div>
             <div class="stat-item" id="gamePassTicketsDisplay">
-              <span class="stat-label">Tickets:</span>
+              <span class="menu-stat-icon menu-ticket-icon" aria-hidden="true">🎫</span>
               <span class="stat-value" id="gamePassTicketsValue">--</span>
             </div>
           </div>
@@ -496,79 +540,65 @@
 
     <!-- Settings Panel -->
     <div class="settings-panel settings-panel-hidden" id="settingsPanel">
-      <div class="settings-content">
         <div class="settings-header">
-          <h2>⚙️ Game Settings</h2>
-          <button class="close-btn" onclick="hideSettings()">✕</button>
+          <h2>Settings</h2>
+          <button type="button" class="close-btn" onclick="hideSettings()" aria-label="Close">✕</button>
         </div>
-        
+
         <div class="settings-section controls-section">
-          <h3>🎮 Controls</h3>
+          <h3>Controls</h3>
           <div class="setting-item">
-            <label for="mouseSensitivity">Mouse Sensitivity:</label>
+            <label for="mouseSensitivity">Mouse Sensitivity</label>
             <input type="range" id="mouseSensitivity" min="0.1" max="0.5" step="0.05" value="0.2">
             <span id="mouseSensitivityValue">0.2</span>
           </div>
         </div>
-        
+
         <div class="settings-section">
-          <h3>🎨 Graphics</h3>
+          <h3>Graphics</h3>
           <div class="setting-item">
-            <label for="particleEffects">Particle Effects:</label>
+            <label for="particleEffects">Particle Effects</label>
             <input type="checkbox" id="particleEffects" checked>
           </div>
           <div class="setting-item">
-            <label for="screenShake">Screen Shake:</label>
+            <label for="screenShake">Screen Shake</label>
             <input type="checkbox" id="screenShake" checked>
           </div>
           <div class="setting-item">
-            <label for="trailEffects">Player Trail:</label>
+            <label for="trailEffects">Player Trail</label>
             <input type="checkbox" id="trailEffects" checked>
           </div>
         </div>
-        
+
         <div class="settings-section">
-          <h3>🔊 Audio</h3>
+          <h3>Audio</h3>
           <div class="setting-item">
-            <label for="masterVolume">Master Volume:</label>
+            <label for="masterVolume">Master</label>
             <input type="range" id="masterVolume" min="0" max="100" step="10" value="70">
             <span id="masterVolumeValue">70%</span>
           </div>
-          <div class="setting-item">
-            <label for="soundEffectsVolume">Sound Effects Volume:</label>
+          <div class="setting-item setting-item--paired">
+            <label for="soundEffectsVolume">Sound Effects</label>
             <input type="range" id="soundEffectsVolume" min="0" max="100" step="10" value="80">
             <span id="soundEffectsVolumeValue">80%</span>
+            <input type="checkbox" id="soundEffects" checked aria-label="Sound effects on">
           </div>
-          <div class="setting-item">
-            <label for="backgroundMusicVolume">Background Music Volume:</label>
+          <div class="setting-item setting-item--paired">
+            <label for="backgroundMusicVolume">Music</label>
             <input type="range" id="backgroundMusicVolume" min="0" max="100" step="10" value="60">
             <span id="backgroundMusicVolumeValue">60%</span>
-          </div>
-          <div class="setting-item">
-            <label for="soundEffects">Sound Effects:</label>
-            <input type="checkbox" id="soundEffects" checked>
-          </div>
-          <div class="setting-item">
-            <label for="backgroundMusic">Background Music:</label>
-            <input type="checkbox" id="backgroundMusic" checked>
+            <input type="checkbox" id="backgroundMusic" checked aria-label="Music on">
           </div>
         </div>
-        
+
         <div class="settings-buttons">
-          <button class="menu-btn" onclick="resetSettings()">Reset to Default</button>
-          <button class="menu-btn primary" onclick="saveSettings()">Save Settings</button>
+          <button type="button" class="settings-reset" onclick="resetSettings()">Reset to Default</button>
         </div>
-      </div>
     </div>
 
     <!-- Instructions Panel -->
     <div class="instructions-panel instructions-panel-hidden" id="instructionsPanel">
       <div class="instructions-content">
-        <div class="instructions-header">
-          <h2>📖 How to Play</h2>
-          <button class="close-btn" onclick="hideInstructions()">✕</button>
-        </div>
-        
         <div class="instructions-section">
           <h3>🎯 Objective</h3>
           <p>Survive as long as possible, defeat bosses, and achieve the highest score!</p>
@@ -610,10 +640,6 @@
             <li>Defeat bosses: 5000 points × tier</li>
             <li>Survival bonus: Continuous points based on speed</li>
           </ul>
-        </div>
-        
-        <div class="instructions-buttons">
-          <button class="menu-btn primary" onclick="hideInstructions()">Got it!</button>
         </div>
       </div>
     </div>

@@ -19,24 +19,25 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
     };
 
 /**
- * Load balance for wallet address
- * NOTE: Gatekeeping/display uses MAINNET MEWS (separate from testnet store testing).
- * @param {string} address - Wallet address
+ * Load balance for wallet address on the game network (testnet unless GAME_CONFIG.NETWORK is mainnet).
  * @param {{ silent?: boolean }} [opts] - If silent, do not touch LoadingManager (use after main load modal is dismissed)
  * @returns {Promise<Object>}
  */
 async function loadBalance(address, opts = {}) {
-  if (!window.walletAPIInstance) {
-    throw new Error('Wallet API not available');
+  if (!window.TokenBalanceUtils || typeof window.TokenBalanceUtils.fetchMewsGate !== 'function') {
+    throw new Error('Token balance utility not available');
   }
+
+  const network =
+    String(window.GAME_CONFIG?.NETWORK || '').trim().toLowerCase() === 'mainnet' ? 'mainnet' : 'testnet';
   
   GameDataState.setLoadingBalance(true);
   if (!opts.silent) {
-    LoadingManager.update('Checking balance... Please wait');
+    LoadingManager.update('Checking your balance.');
   }
   
   try {
-    const result = await window.walletAPIInstance.checkMEWSBalance(address, 'mainnet');
+    const result = await window.TokenBalanceUtils.fetchMewsGate(address, network);
     
     if (!result.success) {
       throw new Error(result.error || 'Balance check failed');
@@ -61,7 +62,7 @@ async function loadStats(address, options = {}) {
   
   GameDataState.setLoadingStats(true);
   if (options.updateLoadingMessage !== false) {
-    LoadingManager.update('Loading game stats... Please wait');
+    LoadingManager.update('Loading your stats.');
   }
   
   try {
@@ -179,7 +180,7 @@ async function loadBadge(address) {
   }
 
   GameDataState.setLoadingBadge(true);
-  LoadingManager.update('Loading badge... Please wait');
+  LoadingManager.update('Loading your badge.');
 
   try {
     const badgeData = await window.BadgeService.getBadge(address, { includePendingUpgrade: true });

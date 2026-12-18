@@ -1,9 +1,8 @@
 // ==========================================
 // PLAYER INVENTORY CACHE (menu + store item selection)
 // ==========================================
-// Populated via GET /api/inventory/:addr (normalized keys, 15m TTL).
+// Populated when the wallet connects. Kept until that wallet disconnects or a write stores a new snapshot.
 // Store modal may call the game backend combined snapshot route (inventory + game pass in one response) when needed — see store-modal fallback fetch.
-// TTL 15 minutes; invalidated on purchase; after each successful on-chain consume we force-refetch from /inventory.
 
 const PLAYER_INVENTORY_TTL_MS = 15 * 60 * 1000;
 
@@ -41,7 +40,7 @@ const PlayerInventoryCache = {
 
   isFreshForAddress(address) {
     if (!address || !this._entry || this._entry.address !== address) return false;
-    return Date.now() - this._entry.at < PLAYER_INVENTORY_TTL_MS;
+    return true;
   },
 
   /**
@@ -68,7 +67,7 @@ const PlayerInventoryCache = {
     };
     window.__prefetchedInventory = { address, inventory, at };
     if (window.apiRequestCache) {
-      window.apiRequestCache.set(`inventory:${address}`, inventory, PLAYER_INVENTORY_TTL_MS, address);
+      window.apiRequestCache.set(`inventory:${address}`, inventory, null, address);
     }
   },
 
@@ -218,7 +217,7 @@ const PlayerInventoryCache = {
       at: this._entry.at,
     };
     if (window.apiRequestCache) {
-      window.apiRequestCache.set(`inventory:${address}`, this._entry.inventory, PLAYER_INVENTORY_TTL_MS, address);
+      window.apiRequestCache.set(`inventory:${address}`, this._entry.inventory, null, address);
     }
   },
 };

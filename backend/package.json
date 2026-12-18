@@ -10,12 +10,21 @@
     "build": "next build",
     "start": "next start -p 3001",
     "lint": "next lint",
-    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json"
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "bootstrap:commerce-seed": "node scripts/bootstrap-commerce-seed.mjs",
+    "bootstrap:estuary-grants": "node scripts/bootstrap-estuary-grants.mjs --execute",
+    "bootstrap:shared-resource-policy-ops": "node scripts/bootstrap-shared-resource-policy-ops.mjs --execute",
+    "bootstrap:transfer-app-executor-cap-to-game-wallet": "node scripts/transfer-app-executor-cap-to-game-wallet.mjs --execute",
+    "smoke:purchase-e2e": "node scripts/purchase-e2e.mjs",
+    "smoke:reservoir-consume-e2e": "node scripts/reservoir-consume-e2e.mjs",
+    "smoke:reservoir-shared-e2e": "node scripts/reservoir-shared-e2e.mjs",
+    "verify:executor-cap-owner": "node scripts/verify-executor-cap-owner.mjs",
+    "verify:corridor-admin-cap-owner": "node scripts/verify-corridor-admin-cap-owner.mjs"
   },
   "dependencies": {
+    "@aqueduct/wallet-connect": "file:../../../Aqueduct Platform/packages/aqueduct-wallet-connect",
     "@mysten/bcs": "^1.9.2",
     "@mysten/sui": "^1.44.0",
-    "@vercel/kv": "^3.0.0",
     "bech32": "^2.0.0",
     "next": "^15.1.0",
     "patch-package": "^8.0.1",

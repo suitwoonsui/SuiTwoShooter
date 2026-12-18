@@ -217,6 +217,12 @@
   grid-auto-rows: minmax(auto, 1fr); /* Allow rows to grow based on button content */
 }
 
+.wallet-connection-section {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
 /* Wallet Connection Section - Compact, Upper Right (like Insomnia) */
 .game-title .wallet-connection-section {
   display: flex;
@@ -583,14 +589,14 @@
 }
 
 .wallet-connect-btn:hover {
-  transform: scale(1.05);
-  box-shadow: 0 4px 12px rgba(77, 162, 255, 0.5);
+  transform: none;
+  box-shadow: 0 0 12px rgba(77, 162, 255, 0.45);
   background: #3A7BD5; /* Darker blue on hover */
   border-color: #3A7BD5;
 }
 
 .wallet-connect-btn:active {
-  transform: scale(0.95);
+  transform: none;
   background: #2E5FA3; /* Even darker on active */
 }
 
@@ -616,6 +622,7 @@
   -webkit-background-clip: border-box;
 }
 
+.wallet-connect-btn .wallet-connect-btn-text,
 .wallet-connect-btn #connectWalletBtnText {
   color: #ffffff;
   -webkit-text-fill-color: #ffffff;
@@ -684,7 +691,8 @@
 .wallet-disconnect-btn-compact:hover {
   background: rgba(255, 0, 0, 0.2);
   border-color: #ff4444;
-  transform: scale(1.1);
+  box-shadow: 0 0 12px rgba(255, 68, 68, 0.35);
+  transform: none;
 }
 
 .wallet-address-display {
@@ -732,7 +740,8 @@
 .wallet-disconnect-btn:hover {
   background: rgba(255, 0, 0, 0.2);
   border-color: #ff4444;
-  transform: scale(1.1);
+  box-shadow: 0 0 12px rgba(255, 68, 68, 0.35);
+  transform: none;
 }
 
 .menu-btn:disabled {
@@ -762,43 +771,6 @@
   .menu-buttons { grid-template-columns: repeat(
     clamp(1, calc(100cqw / 420), 2)
   , 1fr); }
-}
-
-.menu-btn::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: -100%;
-  width: 100%;
-  height: 100%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.1), transparent);
-  transition: left 0.5s ease;
-}
-
-.menu-btn:hover::before {
-  left: 100%;
-}
-
-.menu-btn:hover {
-  transform: translateY(-3px);
-  border-color: #4DA2FF;
-  box-shadow: 0 8px 25px rgba(77, 162, 255, 0.3);
-  background: linear-gradient(135deg, rgba(77, 162, 255, 0.2) 0%, rgba(58, 123, 213, 0.2) 100%);
-}
-
-.menu-btn:active {
-  transform: translateY(-1px);
-}
-
-.menu-btn.primary {
-  background: linear-gradient(135deg, #4DA2FF, #3A7BD5);
-  border-color: #4DA2FF;
-  box-shadow: 0 4px 15px rgba(77, 162, 255, 0.4);
-}
-
-.menu-btn.primary:hover {
-  background: linear-gradient(135deg, #5db3ff, #4a8be6);
-  box-shadow: 0 8px 25px rgba(77, 162, 255, 0.5);
 }
 
 /* Icon size now governed by global `.btn-icon` */

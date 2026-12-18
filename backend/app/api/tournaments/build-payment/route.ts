@@ -274,10 +274,38 @@ export const POST = withApiHandler(
       };
     }
 
-    // 4) Convert USD cents to payment token using the same quote snapshot.
-    const totalTokenAmountRaw = toRawByUsd(totalUSDCents, paymentToken, prices);
+    // 4) Fee and custom rewards use the selected token. Ante is always MEWS.
+    //    When the selected token is already MEWS, both amounts share one payment.
+    const anteToken = 'MEWS' as const;
+    const feeAndRewardUSDCents = creationFeeUSDCents + rewardCostUSDCents;
+    const paymentParts: Array<{ token: 'SUI' | 'MEWS' | 'USDC'; usdCents: number; purpose: string }> = [];
+    if (feeAndRewardUSDCents > 0) {
+      paymentParts.push({
+        token: paymentToken,
+        usdCents: feeAndRewardUSDCents,
+        purpose: 'creation fee and custom rewards',
+      });
+    }
+    if (startingAnteUSDCents > 0) {
+      const sameToken = paymentParts.find((part) => part.token === anteToken);
+      if (sameToken) {
+        sameToken.usdCents += startingAnteUSDCents;
+        sameToken.purpose = 'creation fee, custom rewards, and starting ante';
+      } else {
+        paymentParts.push({
+          token: anteToken,
+          usdCents: startingAnteUSDCents,
+          purpose: 'starting ante',
+        });
+      }
+    }
 
-    // 5) Build Channel PTB: player pays game admin (Channel is the payment service; SUI only for gas)
+    const paymentLegs = paymentParts.map((part) => ({
+      ...part,
+      amountRaw: toRawByUsd(part.usdCents, part.token, prices),
+    }));
+
+    // 5) One Channel transaction. Each coin is a leg in that transaction; SUI also pays gas.
     const adminWallet = getAdminWalletService();
     const adminAddress = adminWallet.getAddress();
     const opts = buildPlatformCallOptions();
@@ -290,8 +318,11 @@ export const POST = withApiHandler(
             params: {
               senderAddress: playerAddress,
               recipientAddress: adminAddress,
-              tokenType: paymentToken,
-              amount: totalTokenAmountRaw,
+              legs: paymentLegs.map((leg) => ({
+                tokenType: leg.token,
+                amount: leg.amountRaw,
+                recipientAddress: adminAddress,
+              })),
             },
           },
         ],
@@ -299,8 +330,8 @@ export const POST = withApiHandler(
       opts
     );
 
-    if (!buildRes.success || !buildRes.transactions?.length) {
-      const err = buildRes.error || buildRes.errors?.[0] || 'Failed to build player payment transaction';
+    if (buildRes.errors?.length || !buildRes.success || buildRes.transactions?.length !== 1) {
+      const err = buildRes.errors?.join('; ') || buildRes.error || 'Failed to build player payment transaction';
       PlatformLogger.error('🏆 [BUILD PAYMENT] Channel build failed', { error: err });
       throw new PlatformError(PlatformErrorCode.INVALID_ADDRESS, err);
     }
@@ -311,7 +342,9 @@ export const POST = withApiHandler(
       success: true,
       requiresPayment: true,
       transactionBytesBase64,
+      transactionsBase64: buildRes.transactions,
       paymentToken,
+      paymentLegs,
       payment: {
         creationFeeUSDCents,
         startingAnteUSDCents,
@@ -338,7 +371,7 @@ export const POST = withApiHandler(
           USDC: prices.usdc,
         },
       },
-      totalTokenAmountRaw,
+      totalTokenAmountRaw: paymentLegs.find((leg) => leg.token === paymentToken)?.amountRaw ?? '0',
     };
   }
 );

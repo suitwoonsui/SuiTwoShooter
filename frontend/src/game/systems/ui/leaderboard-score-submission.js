@@ -20,12 +20,48 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
 
 log.info('LEADERBOARD SCORE SUBMISSION', 'Leaderboard score submission module loaded');
 
+function showScoreSaveLoading(recordingOnChain) {
+  if (!recordingOnChain) return;
+  const steps = [{ id: 'chain', label: 'Recording your score.' }];
+  if (typeof LoadingManager !== 'undefined' && typeof LoadingManager.beginSteps === 'function') {
+    LoadingManager.beginSteps(steps);
+    return;
+  }
+  const message = steps[0].label;
+  if (typeof showLoadingModal === 'function') {
+    showLoadingModal(message, 'saveScoreLoadingModal');
+  } else {
+    log.warn('LEADERBOARD SCORE', 'Loading modal functions not available');
+  }
+}
+
+/**
+ * After a recorded score lands on a badge threshold, show mint before the next screen.
+ * The menu (or tournament list) opens when that window closes.
+ * @param {object|null} result
+ * @returns {boolean}
+ */
+function offerMintBeforeNextScreen(result) {
+  const badge = result && result.badge;
+  if (!badge || badge.offerMintAfterScore !== true) return false;
+  if (typeof window.showBadgeMintingModal !== 'function') return false;
+  window.__continueAfterMintOffer = function () {
+    window.__continueAfterMintOffer = null;
+    returnToAppropriateScreen();
+  };
+  const reason = Number(badge.totalGames) === 1 ? 'first-game' : 'menu';
+  try {
+    void window.showBadgeMintingModal(null, { reason });
+  } catch (_) {
+    window.__continueAfterMintOffer = null;
+    return false;
+  }
+  return true;
+}
+
 /** After on-chain score write: bust stats + leaderboard caches so menu and board pick up changes immediately. */
 function afterScoreRecordedOnChain() {
   try {
-    if (typeof window.invalidateMenuStatsCacheForConnectedWallet === 'function') {
-      window.invalidateMenuStatsCacheForConnectedWallet();
-    }
     if (window.apiRequestCache?.invalidateByPattern) {
       window.apiRequestCache.invalidateByPattern('leaderboard:');
     }
@@ -40,7 +76,6 @@ function afterScoreRecordedOnChain() {
       // Bust them so the next render/refetch reflects updated hasEntered/rank/score.
       if (typeof window !== 'undefined' && tid) {
         window.__prefetchedTournaments = null;
-        window.__prefetchedMyTournaments = null;
       }
     } catch (_) {}
     try {
@@ -190,16 +225,14 @@ async function saveScore() {
   
   // Mark as submitting to prevent duplicate calls
   saveScore._submitting = true;
-  
-  // Show loading modal while saving score
-  // Use LoadingManager if available, otherwise fallback to showLoadingModal
-  if (typeof LoadingManager !== 'undefined' && LoadingManager.show) {
-    LoadingManager.show('Saving score... Please wait');
-  } else if (typeof showLoadingModal === 'function') {
-    showLoadingModal('Saving score... Please wait', 'saveScoreLoadingModal');
-  } else {
-    log.warn('LEADERBOARD SCORE', 'Loading modal functions not available');
-  }
+  let recordedResult = null;
+
+  const willRecordOnChain = !!(
+    typeof window.submitScoreToBlockchain === 'function' &&
+    window.walletAPIInstance &&
+    window.walletAPIInstance.isConnected()
+  );
+  showScoreSaveLoading(willRecordOnChain);
   
   try {
     if (!window.LeaderboardService) {
@@ -244,33 +277,13 @@ async function saveScore() {
       log.debug('LEADERBOARD SCORE', 'Submitting game stats to blockchain', statsToSubmit);
       
       try {
-        // Update loading message for blockchain submission
-        // CRITICAL: Ensure loading modal is still visible and update message
-        log.debug('LEADERBOARD SCORE', 'Updating loading modal message to "Saving score to blockchain..."');
-        if (typeof LoadingManager !== 'undefined' && LoadingManager.update) {
-          // Check if loading modal is currently showing
-          if (!LoadingManager.isShowing()) {
-            log.warn('LEADERBOARD SCORE', 'Loading modal not showing, re-showing it...');
-            LoadingManager.show('Saving score to blockchain... Please wait');
-          } else {
-            LoadingManager.update('Saving score to blockchain... Please wait');
-          }
-        } else if (typeof updateLoadingModalMessage === 'function') {
-          updateLoadingModalMessage('Saving score to blockchain... Please wait', 'saveScoreLoadingModal');
-        } else {
-          // Fallback: Re-show loading modal if update function not available
-          log.warn('LEADERBOARD SCORE', 'LoadingManager.update not available, using fallback show');
-          if (typeof LoadingManager !== 'undefined' && LoadingManager.show) {
-            LoadingManager.show('Saving score to blockchain... Please wait');
-          } else if (typeof showLoadingModal === 'function') {
-            showLoadingModal('Saving score to blockchain... Please wait', 'saveScoreLoadingModal');
-          }
-        }
+        showScoreSaveLoading(true);
         
         // Wait for blockchain submission to complete
         const result = await window.submitScoreToBlockchain(statsToSubmit, name || '');
         
         if (result.success) {
+          recordedResult = result;
           log.info('LEADERBOARD SCORE', 'Score submitted successfully!', result.digest);
           // Milestones/eligibility only change after a game is recorded; invalidate and refresh in background.
           try {
@@ -284,16 +297,22 @@ async function saveScore() {
               void window.updateClaimCountBadge(null, true);
             }
           } catch (_) {}
+          await window.commitPlayerSlicesAfterWrite(window.walletAPIInstance.getAddress(), {
+            playerCopy: result.playerCopy,
+            stats: !result.isTournament,
+            tournamentScore: !!result.isTournament,
+            entered: !!result.isTournament,
+          });
           afterScoreRecordedOnChain();
           // Show success toast
           if (typeof window.showToast === 'function') {
-            window.showToast('Score saved to blockchain!', 'success');
+            window.showToast('Score recorded.', 'success');
           }
         } else {
           log.warn('LEADERBOARD SCORE', 'Score submission failed', result.error);
           // Show error toast
           if (typeof window.showToast === 'function') {
-            window.showToast('Failed to save score to blockchain. Your score was saved locally.', 'error');
+            window.showToast('Could not record your score.', 'error');
           }
         }
       } catch (error) {
@@ -320,8 +339,10 @@ async function saveScore() {
       hideLoadingModal('saveScoreLoadingModal');
     }
     
-    // Return to appropriate screen AFTER loading modal is hidden
-    returnToAppropriateScreen();
+    // Mint sits between the recorded score and the next screen.
+    if (!offerMintBeforeNextScreen(recordedResult)) {
+      returnToAppropriateScreen();
+    }
     
   } catch (error) {
     log.error('LEADERBOARD SCORE', 'Error saving score', error);
@@ -354,18 +375,9 @@ async function skipSave() {
     return;
   }
   skipSave._processing = true;
+  let recordedResult = null;
   
   hideNameInput();
-  
-  // Show loading modal while saving score (same as saveScore flow)
-  // Use LoadingManager if available, otherwise fallback to showLoadingModal
-  if (typeof LoadingManager !== 'undefined' && LoadingManager.show) {
-    LoadingManager.show('Saving score... Please wait');
-  } else if (typeof showLoadingModal === 'function') {
-    showLoadingModal('Saving score... Please wait', 'saveScoreLoadingModal');
-  } else {
-    log.warn('LEADERBOARD SCORE', 'Loading modal functions not available');
-  }
   
   if (!window.LeaderboardService) {
     log.warn('LEADERBOARD SCORE', 'LeaderboardService not available');
@@ -384,6 +396,15 @@ async function skipSave() {
       }
     : null;
 
+  showScoreSaveLoading(
+    !!(
+      statsToSubmit &&
+      typeof window.submitScoreToBlockchain === 'function' &&
+      window.walletAPIInstance &&
+      window.walletAPIInstance.isConnected()
+    )
+  );
+
   try {
     if (statsToSubmit &&
         typeof window.submitScoreToBlockchain === 'function' && 
@@ -392,32 +413,13 @@ async function skipSave() {
       
       log.debug('LEADERBOARD SCORE', 'Submitting game stats to blockchain (skipped name)', statsToSubmit);
       
-      // Update loading message for blockchain submission
-      log.debug('LEADERBOARD SCORE', 'Updating loading modal message to "Saving score to blockchain..."');
-      if (typeof LoadingManager !== 'undefined' && LoadingManager.update) {
-        // Check if loading modal is currently showing
-        if (!LoadingManager.isShowing()) {
-          log.warn('LEADERBOARD SCORE', 'Loading modal not showing, re-showing it...');
-          LoadingManager.show('Saving score to blockchain... Please wait');
-        } else {
-          LoadingManager.update('Saving score to blockchain... Please wait');
-        }
-      } else if (typeof updateLoadingModalMessage === 'function') {
-        updateLoadingModalMessage('Saving score to blockchain... Please wait', 'saveScoreLoadingModal');
-      } else {
-        // Fallback: Re-show loading modal if update function not available
-        log.warn('LEADERBOARD SCORE', 'LoadingManager.update not available, using fallback show');
-        if (typeof LoadingManager !== 'undefined' && LoadingManager.show) {
-          LoadingManager.show('Saving score to blockchain... Please wait');
-        } else if (typeof showLoadingModal === 'function') {
-          showLoadingModal('Saving score to blockchain... Please wait', 'saveScoreLoadingModal');
-        }
-      }
+      showScoreSaveLoading(true);
       
       // Wait for blockchain submission to complete (same as saveScore flow)
       const result = await window.submitScoreToBlockchain(statsToSubmit, ''); // Empty name when skipped
       
       if (result.success) {
+        recordedResult = result;
         log.info('LEADERBOARD SCORE', 'Score submitted successfully!', result.digest);
         // Milestones/eligibility only change after a game is recorded; invalidate and refresh in background.
         try {
@@ -431,16 +433,22 @@ async function skipSave() {
             void window.updateClaimCountBadge(null, true);
           }
         } catch (_) {}
+        await window.commitPlayerSlicesAfterWrite(window.walletAPIInstance.getAddress(), {
+          playerCopy: result.playerCopy,
+          stats: !result.isTournament,
+          tournamentScore: !!result.isTournament,
+          entered: !!result.isTournament,
+        });
         afterScoreRecordedOnChain();
         // Show success toast
         if (typeof window.showToast === 'function') {
-          window.showToast('Score saved to blockchain!', 'success');
+          window.showToast('Score recorded.', 'success');
         }
       } else {
         log.warn('LEADERBOARD SCORE', 'Score submission failed', result.error);
         // Show error toast
         if (typeof window.showToast === 'function') {
-          window.showToast('Failed to save score to blockchain. Your score was saved locally.', 'error');
+          window.showToast('Could not record your score.', 'error');
         }
       }
     } else {
@@ -470,8 +478,10 @@ async function skipSave() {
       skipSave._processing = false;
     }, 1000);
     
-    // Return to appropriate screen AFTER loading modal is hidden
-    returnToAppropriateScreen();
+    // Mint sits between the recorded score and the next screen.
+    if (!offerMintBeforeNextScreen(recordedResult)) {
+      returnToAppropriateScreen();
+    }
   }
 }
 
@@ -630,6 +640,7 @@ function onGameOver(gameStatsOrScore) {
 
   window.LeaderboardService.setCurrentGameStats(gameStatsOrScore);
   const finalScore = gameStatsOrScore.score;
+
   log.debug('LEADERBOARD SCORE', 'Game Over - Stats object received', gameStatsOrScore);
   
   // Update game stats
@@ -662,13 +673,13 @@ function onGameOver(gameStatsOrScore) {
   log.debug('LEADERBOARD SCORE', 'Waiting minimum time before accepting user input', minGameOverDisplayTime);
   
   // Function to actually proceed after delays
-  function actuallyProceed() {
+  async function actuallyProceed() {
     if (hasProceeded) {
       log.debug('LEADERBOARD SCORE', 'Already proceeded - ignoring duplicate call');
       return;
     }
     hasProceeded = true;
-    
+
     log.debug('LEADERBOARD SCORE', 'Minimum display time passed - proceeding');
     
     // Stop game loop - we're moving to name input modal or main menu

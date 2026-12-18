@@ -1,7 +1,9 @@
 // ==========================================
 // Single in-memory cache for non-user-specific data (store, tournaments, game-config,
 // milestone definitions, leaderboard). Menu bootstrap and public API routes read/write here.
-// TTLs align with former bootstrap slices; override with PUBLIC_DATA_*_TTL_MS (milliseconds).
+// A stored slice is served until a write replaces it. Process start fills a slice that is empty.
+// The copy and the in-flight loads live on globalThis so the startup compile and the API
+// routes share one walk.
 // ==========================================
 
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
@@ -16,12 +18,15 @@ import {
 import { loadGameConfigApiResponse } from '@/lib/services/config/game-config-public-response';
 import { loadLeaderboardApiResponse } from '@/lib/services/stats/leaderboard-public-load';
 import { getTournamentService } from '@/lib/services/tournament/core/tournament-service';
+import { ensureLeaderboardHistoryFilled, leaderboardStoreIsWarm } from '@/lib/cache/leaderboard-kv-store';
+import { commitPublicCopy } from '@/lib/cache/commit-public-copy';
+import { rememberPlayerEnteredTournament } from '@/lib/cache/player-entered-store';
 import {
-  deleteStoreCatalogKvSnapshot,
-  isStoreCatalogKvConfigured,
-  readStoreCatalogKvSnapshot,
-  writeStoreCatalogKvSnapshot,
-} from '@/lib/cache/store-catalog-kv-sync';
+  clearPlatformAppConfigFillCache,
+  isPlatformAppConfigCacheFresh,
+} from '@/lib/services/platform/app-config/platform-app-config';
+
+export { PUBLIC_GAME_CONFIG_TTL_MS } from '@/lib/cache/game-config-ttl';
 
 function readMsFromEnv(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -37,140 +42,180 @@ function readAchievementMilestoneDefinitionsTtlMs(): number {
 // Store catalog changes infrequently; keep a longer default TTL. Override with PUBLIC_DATA_STORE_CATALOG_TTL_MS if needed.
 export const PUBLIC_STORE_CATALOG_TTL_MS = readMsFromEnv('PUBLIC_DATA_STORE_CATALOG_TTL_MS', 60 * 60 * 1000);
 export const PUBLIC_TOURNAMENTS_TTL_MS = readMsFromEnv('PUBLIC_DATA_TOURNAMENTS_TTL_MS', 2 * 60 * 1000);
-// Game config rarely changes; keep a long default TTL. Override with PUBLIC_DATA_GAME_CONFIG_TTL_MS if needed.
-export const PUBLIC_GAME_CONFIG_TTL_MS = readMsFromEnv('PUBLIC_DATA_GAME_CONFIG_TTL_MS', 6 * 60 * 60 * 1000);
 export const PUBLIC_MILESTONE_DEFINITIONS_TTL_MS = readMsFromEnv(
   'PUBLIC_DATA_MILESTONE_DEFINITIONS_TTL_MS',
   readAchievementMilestoneDefinitionsTtlMs()
 );
 export const PUBLIC_LEADERBOARD_TTL_MS = readMsFromEnv('PUBLIC_DATA_LEADERBOARD_TTL_MS', 2 * 60 * 1000);
 
-/** Default limit for menu bootstrap leaderboard slice (keep in sync with bootstrap route). */
-// IMPORTANT: use the same cap as `/api/leaderboard` so opening the modal does not need a second fetch.
+/** Display window for the menu bootstrap board. The stored list is not capped at this number. */
 export const PUBLIC_LEADERBOARD_BOOTSTRAP_LIMIT = 200;
 
-// --- Store catalog ---
+// --- Shared copy ---
+// Next compiles instrumentation and the API routes separately. Module locals in those
+// copies are not the same memory. This bag is the one copy both of them read.
 
-let storeCatalogEntry: { at: number; data: StoreCatalogPayload } | null = null;
-let storeCatalogInFlight: Promise<StoreCatalogPayload> | null = null;
-/** Bumped when the merged catalog snapshot must be discarded (invalidate / notify / forceRefresh). */
-let storeCatalogLastInvalidatedAt = 0;
+type TournamentListPayload = { success: boolean; tournaments: unknown[]; prizeModel?: string };
+
+const TICKET_PRIZE_MODEL = 'tickets-plus-ante';
+
+type PublicCacheState = {
+  storeCatalogEntry: { at: number; data: StoreCatalogPayload } | null;
+  storeCatalogInFlight: Promise<StoreCatalogPayload> | null;
+  /** Bumped when the merged catalog snapshot must be discarded (invalidate / notify / forceRefresh). */
+  storeCatalogLastInvalidatedAt: number;
+  tournamentEntries: Map<string, { at: number; data: TournamentListPayload }>;
+  tournamentInFlight: Map<string, Promise<TournamentListPayload>>;
+  tournamentFetchGen: Map<string, number>;
+  gameConfigEntry: Record<string, unknown> | null;
+  gameConfigInFlight: Promise<Record<string, unknown>> | null;
+  milestoneDefinitionsEntry: { at: number; data: NormalizedMilestoneDefinitions } | null;
+  milestoneDefinitionsInFlight: Promise<NormalizedMilestoneDefinitions> | null;
+  milestoneDefinitionsFetchGen: number;
+  leaderboardEntries: Map<string, { at: number; data: Record<string, unknown> }>;
+  leaderboardInFlight: Map<string, Promise<Record<string, unknown>>>;
+  leaderboardFetchGen: Map<string, number>;
+};
+
+const PUBLIC_CACHE_SLOT = '__shooterPublicNonuserCache';
+
+function sharedPublicCache(): PublicCacheState {
+  const slot = globalThis as typeof globalThis & { [PUBLIC_CACHE_SLOT]?: PublicCacheState };
+  if (!slot[PUBLIC_CACHE_SLOT]) {
+    slot[PUBLIC_CACHE_SLOT] = {
+      storeCatalogEntry: null,
+      storeCatalogInFlight: null,
+      storeCatalogLastInvalidatedAt: 0,
+      tournamentEntries: new Map(),
+      tournamentInFlight: new Map(),
+      tournamentFetchGen: new Map(),
+      gameConfigEntry: null,
+      gameConfigInFlight: null,
+      milestoneDefinitionsEntry: null,
+      milestoneDefinitionsInFlight: null,
+      milestoneDefinitionsFetchGen: 0,
+      leaderboardEntries: new Map(),
+      leaderboardInFlight: new Map(),
+      leaderboardFetchGen: new Map(),
+    };
+  }
+  return slot[PUBLIC_CACHE_SLOT];
+}
+
+const pub = sharedPublicCache();
 
 export async function getOrLoadStoreCatalogPayload(options?: {
   forceRefresh?: boolean;
 }): Promise<StoreCatalogPayload> {
-  const kvOn = isStoreCatalogKvConfigured();
-
   if (options?.forceRefresh) {
     invalidateStoreCatalogPublicCache();
   }
 
-  const now = Date.now();
-
-  if (!options?.forceRefresh && kvOn) {
-    const fromKv = await readStoreCatalogKvSnapshot(PUBLIC_STORE_CATALOG_TTL_MS);
-    if (fromKv) {
-      storeCatalogEntry = { at: now, data: fromKv };
-      PlatformLogger.debug('[PUBLIC CACHE] store catalog kv hit');
-      return fromKv;
-    }
-    storeCatalogEntry = null;
-  }
-
-  if (!options?.forceRefresh && !kvOn && storeCatalogEntry && now - storeCatalogEntry.at < PUBLIC_STORE_CATALOG_TTL_MS) {
+  if (!options?.forceRefresh && pub.storeCatalogEntry) {
     PlatformLogger.debug('[PUBLIC CACHE] store catalog hit');
-    return storeCatalogEntry.data;
+    return pub.storeCatalogEntry.data;
   }
 
-  if (storeCatalogInFlight) return storeCatalogInFlight;
+  if (pub.storeCatalogInFlight) return pub.storeCatalogInFlight;
 
-  storeCatalogInFlight = (async () => {
+  pub.storeCatalogInFlight = (async () => {
     try {
       let fetchStartedAt = Date.now();
       let fresh = await fetchCompleteStoreCatalogWithRetry();
-      if (fetchStartedAt < storeCatalogLastInvalidatedAt) {
+      if (fetchStartedAt < pub.storeCatalogLastInvalidatedAt) {
         fetchStartedAt = Date.now();
         fresh = await fetchCompleteStoreCatalogWithRetry();
       }
-      const mayWriteKv = fetchStartedAt >= storeCatalogLastInvalidatedAt;
-
-      const prev = storeCatalogEntry?.data ?? null;
+      const prev = pub.storeCatalogEntry?.data ?? null;
       let served: StoreCatalogPayload;
       if (!prev) {
         served = fresh;
-        storeCatalogEntry = { at: Date.now(), data: served };
+        pub.storeCatalogEntry = { at: Date.now(), data: served };
       } else if (shouldAcceptAsNewSnapshot(fresh, prev)) {
         served = fresh;
-        storeCatalogEntry = { at: Date.now(), data: served };
+        pub.storeCatalogEntry = { at: Date.now(), data: served };
       } else {
         served = prev;
       }
 
-      if (kvOn && mayWriteKv) {
-        try {
-          await writeStoreCatalogKvSnapshot(served, PUBLIC_STORE_CATALOG_TTL_MS);
-        } catch (e) {
-          PlatformLogger.warn('[PUBLIC CACHE] store catalog KV write failed', {
-            message: e instanceof Error ? e.message : String(e),
-          });
-        }
-      }
-
       return served;
     } catch (e) {
-      if (storeCatalogEntry) return storeCatalogEntry.data;
+      if (pub.storeCatalogEntry) return pub.storeCatalogEntry.data;
       throw e;
     } finally {
-      storeCatalogInFlight = null;
+      pub.storeCatalogInFlight = null;
     }
   })();
-  return storeCatalogInFlight;
+  return pub.storeCatalogInFlight;
 }
 
 export function invalidateStoreCatalogPublicCache(): void {
-  storeCatalogEntry = null;
-  storeCatalogInFlight = null;
-  storeCatalogLastInvalidatedAt = Date.now();
+  pub.storeCatalogEntry = null;
+  pub.storeCatalogInFlight = null;
+  pub.storeCatalogLastInvalidatedAt = Date.now();
 }
 
 /**
- * Call after any admin change that affects the merged public store catalog (definitions, stockroom, prices).
- * Deletes the cross-instance KV snapshot (if configured) then clears this instance’s in-memory catalog cache.
+ * Call after any admin change that affects the merged public store catalog.
+ * Refetches the merged catalog and stores that snapshot in this process.
+ * A failed refetch leaves the previous snapshot in place.
  */
 export async function notifyPublicStoreCatalogChanged(meta?: { reason?: string }): Promise<void> {
   PlatformLogger.info('[PUBLIC CACHE] store catalog changed', meta ?? {});
-  await deleteStoreCatalogKvSnapshot();
   invalidateStoreCatalogPublicCache();
+  try {
+    const fresh = await fetchCompleteStoreCatalogWithRetry();
+    pub.storeCatalogEntry = { at: Date.now(), data: fresh };
+  } catch (e) {
+    PlatformLogger.warn('[PUBLIC CACHE] store catalog snapshot replace failed', {
+      message: e instanceof Error ? e.message : String(e),
+    });
+  }
 }
 
 // --- Tournaments (anonymous list only; same branches as GET /api/tournaments) ---
 
-export type TournamentListBranch = 'activeAndUpcoming' | 'upcoming' | 'active';
+export type TournamentListBranch = 'activeAndUpcoming' | 'upcoming' | 'active' | 'ended';
 
-const tournamentEntries = new Map<
-  TournamentListBranch,
-  { at: number; data: { success: boolean; tournaments: unknown[] } }
->();
-const tournamentInFlight = new Map<TournamentListBranch, Promise<{ success: boolean; tournaments: unknown[] }>>();
-const tournamentFetchGen = new Map<TournamentListBranch, number>();
+/** Phase for the menu comes from the times stored on the snapshot. */
+function withClockPhase(row: unknown): unknown {
+  if (!row || typeof row !== 'object') return row;
+  const t = row as { startTime?: number; endTime?: number; status?: string };
+  if (t.status === 'cancelled' || t.status === 'removed') return row;
+  const start = Number(t.startTime);
+  const end = Number(t.endTime);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return row;
+  const now = Date.now();
+  const status = now < start ? 'upcoming' : now <= end ? 'active' : 'ended';
+  return { ...t, status };
+}
+
+function phaseList(payload: TournamentListPayload): TournamentListPayload {
+  return {
+    success: payload.success,
+    prizeModel: payload.prizeModel,
+    tournaments: Array.isArray(payload.tournaments) ? payload.tournaments.map(withClockPhase) : [],
+  };
+}
 
 export async function getOrLoadTournamentsPublicList(
   branch: TournamentListBranch,
   options?: { forceRefresh?: boolean }
 ): Promise<{ success: boolean; tournaments: unknown[] }> {
   if (options?.forceRefresh) {
-    tournamentEntries.delete(branch);
-    tournamentFetchGen.set(branch, (tournamentFetchGen.get(branch) ?? 0) + 1);
-    tournamentInFlight.delete(branch);
+    pub.tournamentEntries.delete(branch);
+    pub.tournamentFetchGen.set(branch, (pub.tournamentFetchGen.get(branch) ?? 0) + 1);
+    pub.tournamentInFlight.delete(branch);
   }
-  const genAtStart = tournamentFetchGen.get(branch) ?? 0;
-  const now = Date.now();
-  const hit = tournamentEntries.get(branch);
-  if (hit && now - hit.at < PUBLIC_TOURNAMENTS_TTL_MS) {
+  const genAtStart = pub.tournamentFetchGen.get(branch) ?? 0;
+  const hit = pub.tournamentEntries.get(branch);
+  if (hit && hit.data.prizeModel !== TICKET_PRIZE_MODEL) {
+    pub.tournamentEntries.delete(branch);
+  } else if (hit) {
     PlatformLogger.debug('[PUBLIC CACHE] tournaments hit', { branch });
-    return hit.data;
+    return phaseList(hit.data);
   }
-  const inflight = tournamentInFlight.get(branch);
+  const inflight = pub.tournamentInFlight.get(branch);
   if (inflight) return inflight;
 
   const p = (async () => {
@@ -182,15 +227,17 @@ export async function getOrLoadTournamentsPublicList(
         tournaments = await tournamentService.getUpcomingTournaments(forceRefresh);
       } else if (branch === 'active') {
         tournaments = await tournamentService.getActiveTournamentsOnly(forceRefresh);
+      } else if (branch === 'ended') {
+        tournaments = await tournamentService.getPastTournaments(200);
       } else {
         tournaments = await tournamentService.getActiveTournaments(forceRefresh);
       }
-      if ((tournamentFetchGen.get(branch) ?? 0) !== genAtStart) {
-        const stale = tournamentEntries.get(branch);
+      if ((pub.tournamentFetchGen.get(branch) ?? 0) !== genAtStart) {
+        const stale = pub.tournamentEntries.get(branch);
         return stale?.data ?? { success: true as const, tournaments: [] as unknown[] };
       }
-      const data = { success: true as const, tournaments };
-      tournamentEntries.set(branch, { at: Date.now(), data });
+      const data = { success: true as const, tournaments, prizeModel: TICKET_PRIZE_MODEL };
+      pub.tournamentEntries.set(branch, { at: Date.now(), data });
       return data;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -198,115 +245,227 @@ export async function getOrLoadTournamentsPublicList(
         errorMessage.includes('Tournament registry not configured') ||
         errorMessage.includes('not configured')
       ) {
-        if ((tournamentFetchGen.get(branch) ?? 0) !== genAtStart) {
-          const stale = tournamentEntries.get(branch);
+        if ((pub.tournamentFetchGen.get(branch) ?? 0) !== genAtStart) {
+          const stale = pub.tournamentEntries.get(branch);
           return stale?.data ?? { success: true as const, tournaments: [] as unknown[] };
         }
         const data = { success: true as const, tournaments: [] as unknown[] };
-        tournamentEntries.set(branch, { at: Date.now(), data });
+        pub.tournamentEntries.set(branch, { at: Date.now(), data });
         return data;
       }
       throw error;
     } finally {
-      tournamentInFlight.delete(branch);
+      pub.tournamentInFlight.delete(branch);
     }
   })();
-  tournamentInFlight.set(branch, p);
+  pub.tournamentInFlight.set(branch, p);
   return p;
+}
+
+/**
+ * Refetch the public tournament lists from Station and store that directory in this process.
+ * Called from create, enter, score, close, and distribute. Menu reads use the snapshot.
+ */
+export async function replaceTournamentsPublicSnapshot(): Promise<void> {
+  const tournamentService = getTournamentService();
+  const [activeAndUpcoming, upcoming, active] = await Promise.all([
+    tournamentService.getActiveTournaments(true),
+    tournamentService.getUpcomingTournaments(true),
+    tournamentService.getActiveTournamentsOnly(true),
+  ]);
+    const branches: Partial<Record<TournamentListBranch, TournamentListPayload>> = {
+    activeAndUpcoming: { success: true, tournaments: activeAndUpcoming, prizeModel: TICKET_PRIZE_MODEL },
+    upcoming: { success: true, tournaments: upcoming, prizeModel: TICKET_PRIZE_MODEL },
+    active: { success: true, tournaments: active, prizeModel: TICKET_PRIZE_MODEL },
+  };
+  for (const branch of ['activeAndUpcoming', 'upcoming', 'active'] as TournamentListBranch[]) {
+    const data = branches[branch];
+    if (data) pub.tournamentEntries.set(branch, { at: Date.now(), data });
+  }
+  PlatformLogger.info('[PUBLIC CACHE] tournament directory replaced');
+}
+
+function findStoredTournament(objectId: string): { objectId?: string } | null {
+  for (const branch of ['activeAndUpcoming', 'upcoming', 'active'] as TournamentListBranch[]) {
+    const rows = pub.tournamentEntries.get(branch)?.data.tournaments ?? [];
+    for (const row of rows) {
+      if (row && typeof row === 'object' && (row as { objectId?: string }).objectId === objectId) {
+        return row as { objectId?: string };
+      }
+    }
+  }
+  return null;
+}
+
+/** Refresh the public tournament list. Retries until the refresh lands. Does not submit another chain transaction. */
+export async function commitTournamentsPublicSnapshot(): Promise<void> {
+  await commitPublicCopy('tournament list', () => replaceTournamentsPublicSnapshot());
+}
+
+/** Refresh the list until the tournament this backend just created is in it. */
+export async function commitTournamentCreated(objectId: string): Promise<void> {
+  await commitPublicCopy('tournament list', async () => {
+    await replaceTournamentsPublicSnapshot();
+    if (!findStoredTournament(objectId)) {
+      throw new Error('new tournament is not in the stored list yet');
+    }
+  });
+}
+
+/**
+ * After an enter this backend confirmed: the stored public card gains one participant,
+ * and that card is added to this player's entered list. The directory and the player index are not read again.
+ */
+export async function commitTournamentEntryMenuCopy(
+  objectId: string,
+  playerAddress: string,
+  addedTicketUsdCents = 0
+): Promise<void> {
+  const added = Math.max(0, Math.floor(Number(addedTicketUsdCents) || 0));
+  const tournament = patchStoredTournament(objectId, (row) => ({
+    ...row,
+    participants: Number((row as { participants?: number }).participants ?? 0) + 1,
+    prizePoolUSDCents: Number((row as { prizePoolUSDCents?: number }).prizePoolUSDCents ?? 0) + added,
+  }));
+  await rememberPlayerEnteredTournament(playerAddress, tournament ?? { objectId });
+}
+
+/** Update one tournament already in the stored directory. Returns the updated card. */
+export function patchStoredTournament(
+  objectId: string,
+  patch: (row: Record<string, unknown>) => Record<string, unknown>
+): Record<string, unknown> | null {
+  let updated: Record<string, unknown> | null = null;
+  for (const branch of ['activeAndUpcoming', 'upcoming', 'active', 'ended'] as TournamentListBranch[]) {
+    const entry = pub.tournamentEntries.get(branch);
+    if (!entry) continue;
+    const tournaments = entry.data.tournaments.map((row) => {
+      if (!row || typeof row !== 'object' || (row as { objectId?: string }).objectId !== objectId) return row;
+      updated = patch({ ...(row as Record<string, unknown>) });
+      return updated;
+    });
+    pub.tournamentEntries.set(branch, { at: Date.now(), data: { ...entry.data, tournaments } });
+  }
+  return updated;
+}
+
+export function markStoredTournamentEnded(objectId: string): void {
+  const card = patchStoredTournament(objectId, (row) => ({ ...row, status: 'ended' }));
+  if (!card) return;
+  const entry = pub.tournamentEntries.get('ended');
+  const tournaments = entry?.data.tournaments ?? [];
+  if (tournaments.some((row) => row && typeof row === 'object' && (row as { objectId?: string }).objectId === objectId)) {
+    return;
+  }
+  pub.tournamentEntries.set('ended', {
+    at: Date.now(),
+    data: { success: true, tournaments: [card, ...tournaments] },
+  });
+}
+
+export function markStoredTournamentDistributed(objectId: string): void {
+  patchStoredTournament(objectId, (row) => ({ ...row, rewardsDistributed: true, distributionStatus: 1 }));
 }
 
 export function invalidateTournamentsPublicCache(branch?: TournamentListBranch): void {
   if (branch) {
-    tournamentEntries.delete(branch);
-    tournamentFetchGen.set(branch, (tournamentFetchGen.get(branch) ?? 0) + 1);
-    tournamentInFlight.delete(branch);
+    pub.tournamentEntries.delete(branch);
+    pub.tournamentFetchGen.set(branch, (pub.tournamentFetchGen.get(branch) ?? 0) + 1);
+    pub.tournamentInFlight.delete(branch);
     return;
   }
-  tournamentEntries.clear();
-  tournamentInFlight.clear();
-  for (const b of ['activeAndUpcoming', 'upcoming', 'active'] as TournamentListBranch[]) {
-    tournamentFetchGen.set(b, (tournamentFetchGen.get(b) ?? 0) + 1);
+  pub.tournamentEntries.clear();
+  pub.tournamentInFlight.clear();
+  for (const b of ['activeAndUpcoming', 'upcoming', 'active', 'ended'] as TournamentListBranch[]) {
+    pub.tournamentFetchGen.set(b, (pub.tournamentFetchGen.get(b) ?? 0) + 1);
   }
 }
 
-// --- Game config (successful payloads only) ---
-
-let gameConfigEntry: { at: number; data: Record<string, unknown> } | null = null;
-let gameConfigInFlight: Promise<Record<string, unknown>> | null = null;
+// --- Game config ---
 
 export async function getOrLoadGameConfigResponse(options?: {
   forceRefresh?: boolean;
 }): Promise<Record<string, unknown>> {
   if (options?.forceRefresh) {
-    gameConfigEntry = null;
+    pub.gameConfigEntry = null;
+    pub.gameConfigInFlight = null;
+    clearPlatformAppConfigFillCache();
   }
-  const now = Date.now();
-  if (gameConfigEntry && now - gameConfigEntry.at < PUBLIC_GAME_CONFIG_TTL_MS) {
+  if (!options?.forceRefresh && pub.gameConfigEntry?.success === true) {
     PlatformLogger.debug('[PUBLIC CACHE] game-config hit');
-    return gameConfigEntry.data;
+    return pub.gameConfigEntry;
   }
-  if (gameConfigInFlight) return gameConfigInFlight;
-  gameConfigInFlight = (async () => {
+  if (pub.gameConfigInFlight) return pub.gameConfigInFlight;
+  pub.gameConfigInFlight = (async () => {
     try {
-      const data = await loadGameConfigApiResponse();
-      if (data.success === true) {
-        gameConfigEntry = { at: Date.now(), data };
+      const fresh = await loadGameConfigApiResponse();
+      if (fresh.success === true) {
+        pub.gameConfigEntry = fresh;
       }
-      return data;
+      return fresh;
     } finally {
-      gameConfigInFlight = null;
+      pub.gameConfigInFlight = null;
     }
   })();
-  return gameConfigInFlight;
+  return pub.gameConfigInFlight;
+}
+
+/** After a config transaction is visible, store the new public config in this process. */
+export async function replaceGameConfigPublicSnapshot(): Promise<void> {
+  clearPlatformAppConfigFillCache();
+  await getOrLoadGameConfigResponse({ forceRefresh: true });
 }
 
 export function invalidateGameConfigPublicCache(): void {
-  gameConfigEntry = null;
-  gameConfigInFlight = null;
+  pub.gameConfigEntry = null;
+  pub.gameConfigInFlight = null;
+  clearPlatformAppConfigFillCache();
 }
 
 // --- Milestone definitions (normalized, shared by HTTP + AchievementService) ---
-
-let milestoneDefinitionsEntry: { at: number; data: NormalizedMilestoneDefinitions } | null = null;
-let milestoneDefinitionsInFlight: Promise<NormalizedMilestoneDefinitions> | null = null;
-let milestoneDefinitionsFetchGen = 0;
 
 export async function getOrLoadNormalizedMilestoneDefinitions(
   request: Request | undefined,
   options?: { forceRefresh?: boolean }
 ): Promise<NormalizedMilestoneDefinitions> {
   if (options?.forceRefresh) {
-    milestoneDefinitionsEntry = null;
-    milestoneDefinitionsFetchGen += 1;
-    milestoneDefinitionsInFlight = null;
+    pub.milestoneDefinitionsEntry = null;
+    pub.milestoneDefinitionsFetchGen += 1;
+    pub.milestoneDefinitionsInFlight = null;
   }
-  const genAtStart = milestoneDefinitionsFetchGen;
-  const now = Date.now();
-  if (milestoneDefinitionsEntry && now - milestoneDefinitionsEntry.at < PUBLIC_MILESTONE_DEFINITIONS_TTL_MS) {
+  const genAtStart = pub.milestoneDefinitionsFetchGen;
+  if (pub.milestoneDefinitionsEntry) {
     PlatformLogger.debug('[PUBLIC CACHE] milestone definitions hit');
-    return milestoneDefinitionsEntry.data;
+    return pub.milestoneDefinitionsEntry.data;
   }
-  if (milestoneDefinitionsInFlight) return milestoneDefinitionsInFlight;
-  milestoneDefinitionsInFlight = (async () => {
+  if (pub.milestoneDefinitionsInFlight) return pub.milestoneDefinitionsInFlight;
+  pub.milestoneDefinitionsInFlight = (async () => {
     try {
       const platformOptions = buildPlatformCallOptions(request, undefined);
       const data = await fetchNormalizedMilestoneDefinitions(platformOptions);
-      if (milestoneDefinitionsFetchGen !== genAtStart) {
-        return milestoneDefinitionsEntry?.data ?? data;
+      if (pub.milestoneDefinitionsFetchGen !== genAtStart) {
+        return pub.milestoneDefinitionsEntry?.data ?? data;
       }
-      milestoneDefinitionsEntry = { at: Date.now(), data };
+      pub.milestoneDefinitionsEntry = { at: Date.now(), data };
       return data;
     } finally {
-      milestoneDefinitionsInFlight = null;
+      pub.milestoneDefinitionsInFlight = null;
     }
   })();
-  return milestoneDefinitionsInFlight;
+  return pub.milestoneDefinitionsInFlight;
 }
 
 export function invalidateMilestoneDefinitionsPublicCache(): void {
-  milestoneDefinitionsEntry = null;
-  milestoneDefinitionsInFlight = null;
-  milestoneDefinitionsFetchGen += 1;
+  pub.milestoneDefinitionsEntry = null;
+  pub.milestoneDefinitionsInFlight = null;
+  pub.milestoneDefinitionsFetchGen += 1;
+}
+
+/** Refetch definitions and write the shared snapshot. Await after an admin definition save. */
+export async function replaceMilestoneDefinitionsPublicSnapshot(
+  request?: Request
+): Promise<NormalizedMilestoneDefinitions> {
+  return getOrLoadNormalizedMilestoneDefinitions(request, { forceRefresh: true });
 }
 
 // --- Leaderboard ---
@@ -315,54 +474,75 @@ function leaderboardKey(limit: number, useMock: boolean): string {
   return `${limit}:${useMock ? '1' : '0'}`;
 }
 
-const leaderboardEntries = new Map<string, { at: number; data: Record<string, unknown> }>();
-const leaderboardInFlight = new Map<string, Promise<Record<string, unknown>>>();
-const leaderboardFetchGen = new Map<string, number>();
-
 export async function getOrLoadLeaderboardResponse(
   params: { limit: number; useMock: boolean },
   options?: { forceRefresh?: boolean }
 ): Promise<Record<string, unknown>> {
   const key = leaderboardKey(params.limit, params.useMock);
   if (options?.forceRefresh) {
-    leaderboardEntries.delete(key);
-    leaderboardFetchGen.set(key, (leaderboardFetchGen.get(key) ?? 0) + 1);
-    leaderboardInFlight.delete(key);
+    pub.leaderboardEntries.delete(key);
+    pub.leaderboardFetchGen.set(key, (pub.leaderboardFetchGen.get(key) ?? 0) + 1);
+    pub.leaderboardInFlight.delete(key);
   }
-  const genAtStart = leaderboardFetchGen.get(key) ?? 0;
-  const now = Date.now();
-  const hit = leaderboardEntries.get(key);
-  if (hit && now - hit.at < PUBLIC_LEADERBOARD_TTL_MS) {
-    PlatformLogger.debug('[PUBLIC CACHE] leaderboard hit', { key });
-    return hit.data;
-  }
-  const inflight = leaderboardInFlight.get(key);
+  const genAtStart = pub.leaderboardFetchGen.get(key) ?? 0;
+  const inflight = pub.leaderboardInFlight.get(key);
   if (inflight) return inflight;
   const p = (async () => {
     try {
       const data = await loadLeaderboardApiResponse(params);
-      if ((leaderboardFetchGen.get(key) ?? 0) !== genAtStart) {
-        return leaderboardEntries.get(key)?.data ?? data;
+      if ((pub.leaderboardFetchGen.get(key) ?? 0) !== genAtStart) {
+        return pub.leaderboardEntries.get(key)?.data ?? data;
       }
-      leaderboardEntries.set(key, { at: Date.now(), data });
+      // An empty board from a failed stat read is not a real ranking. Caching it
+      // keeps "no scores" on screen after the platform index is readable again.
+      if (!data.error) {
+        pub.leaderboardEntries.set(key, { at: Date.now(), data });
+      }
       return data;
     } finally {
-      leaderboardInFlight.delete(key);
+      pub.leaderboardInFlight.delete(key);
     }
   })();
-  leaderboardInFlight.set(key, p);
+  pub.leaderboardInFlight.set(key, p);
   return p;
 }
 
 export function invalidateLeaderboardPublicCache(): void {
-  leaderboardEntries.clear();
-  leaderboardInFlight.clear();
-  for (const k of leaderboardFetchGen.keys()) {
-    leaderboardFetchGen.set(k, (leaderboardFetchGen.get(k) ?? 0) + 1);
+  pub.leaderboardEntries.clear();
+  pub.leaderboardInFlight.clear();
+  for (const k of pub.leaderboardFetchGen.keys()) {
+    pub.leaderboardFetchGen.set(k, (pub.leaderboardFetchGen.get(k) ?? 0) + 1);
   }
 }
 
-/** Snapshot TTL state before a bootstrap run (whether each slice was already fresh in this process). */
+const TOURNAMENT_BRANCHES: TournamentListBranch[] = ['activeAndUpcoming', 'upcoming', 'active', 'ended'];
+
+/**
+ * Process start. Loads each non-player slice that has no stored copy.
+ * A slice already in this process is not fetched from the platform.
+ */
+export async function fillNonPlayerPublicDataAtStartup(): Promise<void> {
+  const started = Date.now();
+  const jobs: Array<[string, () => Promise<unknown>]> = [
+    ['store-catalog', () => getOrLoadStoreCatalogPayload()],
+    ['game-config', () => getOrLoadGameConfigResponse()],
+    ['milestones', () => getOrLoadNormalizedMilestoneDefinitions(undefined)],
+    ['tournaments', () => Promise.all(TOURNAMENT_BRANCHES.map((branch) => getOrLoadTournamentsPublicList(branch)))],
+    ['leaderboard', () => ensureLeaderboardHistoryFilled()],
+  ];
+  const results = await Promise.allSettled(jobs.map(([, run]) => run()));
+  results.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      PlatformLogger.warn('[PUBLIC CACHE] startup fill failed', {
+        slice: jobs[index][0],
+        message: result.reason instanceof Error ? result.reason.message : String(result.reason),
+      });
+    }
+  });
+  PlatformLogger.info('[PUBLIC CACHE] startup fill finished', { elapsedMs: Date.now() - started });
+}
+
+/** Whether each non-player slice is already stored in this process. */
 export function getPublicBootstrapCacheDiagnostics(): {
   storeServedFromCache: boolean;
   tournamentsServedFromCache: boolean;
@@ -370,18 +550,11 @@ export function getPublicBootstrapCacheDiagnostics(): {
   milestonesServedFromCache: boolean;
   leaderboardServedFromCache: boolean;
 } {
-  const now = Date.now();
-  const lbKey = leaderboardKey(PUBLIC_LEADERBOARD_BOOTSTRAP_LIMIT, false);
-  const tEntry = tournamentEntries.get('activeAndUpcoming');
-  const lbEntry = leaderboardEntries.get(lbKey);
   return {
-    storeServedFromCache:
-      storeCatalogEntry != null && now - storeCatalogEntry.at < PUBLIC_STORE_CATALOG_TTL_MS,
-    tournamentsServedFromCache: tEntry != null && now - tEntry.at < PUBLIC_TOURNAMENTS_TTL_MS,
-    gameConfigServedFromCache: gameConfigEntry != null && now - gameConfigEntry.at < PUBLIC_GAME_CONFIG_TTL_MS,
-    milestonesServedFromCache:
-      milestoneDefinitionsEntry != null &&
-      now - milestoneDefinitionsEntry.at < PUBLIC_MILESTONE_DEFINITIONS_TTL_MS,
-    leaderboardServedFromCache: lbEntry != null && now - lbEntry.at < PUBLIC_LEADERBOARD_TTL_MS,
+    storeServedFromCache: pub.storeCatalogEntry != null,
+    tournamentsServedFromCache: pub.tournamentEntries.has('activeAndUpcoming'),
+    gameConfigServedFromCache: pub.gameConfigEntry?.success === true || isPlatformAppConfigCacheFresh(),
+    milestonesServedFromCache: pub.milestoneDefinitionsEntry != null,
+    leaderboardServedFromCache: leaderboardStoreIsWarm(),
   };
 }

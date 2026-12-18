@@ -221,7 +221,7 @@ const GameDataFlowService = {
     // All checks passed - now show loading modal
     // This ensures we only show it when we actually need to load
     // The loading modal will stay visible during all async operations (balance check, badge fetch, etc.)
-    LoadingManager.show('Loading game data... Please wait');
+    LoadingManager.show('Loading your profile.');
     
     // Create load promise and track it
     // The loading modal will remain visible throughout _performLoad() which contains all async operations
@@ -281,7 +281,7 @@ const GameDataFlowService = {
       // Only show it here if it's not already visible (safety check)
       if (!LoadingManager.isVisible) {
         log.warn('FLOW SERVICE', 'Loading modal not visible - showing it now (should have been shown in load())');
-        LoadingManager.show('Loading game data... Please wait');
+        LoadingManager.show('Loading your profile.');
       }
       
       // ==========================================
@@ -294,20 +294,50 @@ const GameDataFlowService = {
       };
       const parallelStart = _connectTimingNow();
 
-      LoadingManager.update('Loading your stats, credits, and profile...');
-      if (typeof window.warmPlayerSessionOnBackend === 'function') {
-        await window.warmPlayerSessionOnBackend(walletAddress, { forceRefresh: options.force === true });
+      const parallelIds = ['stats', 'credits', 'badge'];
+      const profileSteps = [
+        { id: 'stats', label: 'Loading your stats.' },
+        { id: 'credits', label: 'Loading credits and tickets.' },
+        { id: 'badge', label: 'Loading your badge.' },
+      ];
+      const willWarm = typeof window.warmPlayerSessionOnBackend === 'function';
+      if (willWarm) {
+        profileSteps.unshift({ id: 'profile', label: 'Loading your profile.' });
       }
+      if (options.checkBadgeUpgrade) {
+        profileSteps.push({ id: 'upgrade', label: 'Checking your badge.' });
+      }
+      if (typeof LoadingManager.beginSteps === 'function') {
+        LoadingManager.beginSteps(profileSteps, {
+          activeIds: willWarm ? ['profile'] : parallelIds,
+        });
+      }
+
+      if (willWarm) {
+        await window.warmPlayerSessionOnBackend(walletAddress, { forceRefresh: options.force === true });
+        if (typeof LoadingManager.completeStep === 'function') {
+          LoadingManager.completeStep('profile');
+        }
+        if (typeof LoadingManager.activateSteps === 'function') {
+          LoadingManager.activateSteps(parallelIds);
+        }
+      }
+      const finishProfileStep = (stepId) => {
+        if (typeof LoadingManager.completeStep === 'function') {
+          LoadingManager.completeStep(stepId);
+        }
+      };
       const statsP = wrapConnectLoadLeg(
         'stats',
         connectTiming,
         'statsMs',
-        typeof window.loadStats === 'function'
+        (typeof window.loadStats === 'function'
           ? window.loadStats(walletAddress, {
               updateLoadingMessage: false,
               forceRefresh: options.force === true,
             })
           : Promise.resolve(null)
+        ).finally(() => finishProfileStep('stats'))
       );
       const prefetch = window.__gamePassPrefetch && window.__gamePassPrefetch.address === walletAddress
         ? window.__gamePassPrefetch
@@ -332,23 +362,65 @@ const GameDataFlowService = {
               return result;
             }).catch(err => {
               log.warn('FLOW SERVICE', 'Game pass prefetch failed, falling back to refresh', err);
-              return (window.GamePassDisplay && window.GamePassDisplay.refresh(walletAddress, true, false)).catch(e => {
+              return (window.GamePassDisplay && window.GamePassDisplay.refresh(walletAddress, true, false, options.force !== true)).catch(e => {
                 log.warn('FLOW SERVICE', 'Game pass credits load failed (non-critical)', e);
                 return null;
               });
             })
           : (window.GamePassDisplay && typeof window.GamePassDisplay.refresh === 'function')
-            ? window.GamePassDisplay.refresh(walletAddress, true, false).catch(err => {
+            ? window.GamePassDisplay.refresh(walletAddress, true, false, options.force !== true).catch(err => {
                 log.warn('FLOW SERVICE', 'Game pass credits load failed (non-critical)', err);
                 return null;
               })
             : Promise.resolve(null)
-      );
+      ).finally(() => finishProfileStep('credits'));
+      /** Filled when the badge check finds an upgrade. The modal opens after the loader closes. */
+      let upgradePresentation = null;
+      const waitForUpgradeHandler = async () => {
+        const started = Date.now();
+        while (typeof window.handlePendingUpgrade !== 'function' && Date.now() - started < 2000) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        return typeof window.handlePendingUpgrade === 'function';
+      };
+      const badgeLoadP = options.skipBadge
+        ? Promise.resolve(null)
+        : (typeof window.loadBadge === 'function' ? window.loadBadge(walletAddress) : Promise.resolve(null));
+      const badgeChain = badgeLoadP
+        .finally(() => finishProfileStep('badge'))
+        .then(async (badgeData) => {
+          if (!options.checkBadgeUpgrade) return badgeData;
+          const hasBadge = !!(badgeData && badgeData.success && badgeData.hasBadge && badgeData.badge);
+          if (!hasBadge) {
+            finishProfileStep('upgrade');
+            return badgeData;
+          }
+          if (typeof LoadingManager.activateSteps === 'function') {
+            LoadingManager.activateSteps(['upgrade']);
+          }
+          const ready = await waitForUpgradeHandler();
+          if (!ready) {
+            finishProfileStep('upgrade');
+            return badgeData;
+          }
+          const upgradeResult = await window.handlePendingUpgrade(walletAddress, badgeData, {
+            checkBadgeUpgrade: true,
+            deferModal: true,
+          });
+          if (upgradeResult && upgradeResult.defer) {
+            upgradePresentation = upgradeResult;
+          }
+          return badgeData;
+        })
+        .catch((err) => {
+          finishProfileStep('upgrade');
+          throw err;
+        });
       const badgeP = wrapConnectLoadLeg(
         'badge',
         connectTiming,
         'badgeMs',
-        options.skipBadge ? Promise.resolve(null) : (typeof window.loadBadge === 'function' ? window.loadBadge(walletAddress) : Promise.resolve(null))
+        badgeChain
       );
 
       const runDeferredBalance = () => {
@@ -414,8 +486,7 @@ const GameDataFlowService = {
         log.error('FLOW SERVICE', 'Badge load failed', badgeResult.reason);
         // Treat failed load like no badge: clear display and allow game to proceed
         if (typeof window.handleNoBadge === 'function') {
-          const noBadgeRes = await window.handleNoBadge(walletAddress);
-          if (noBadgeRes?.autoShowMintModal) autoShowMintModalAfterLoad = true;
+          await window.handleNoBadge(walletAddress);
         } else {
           GameDataState.setBadge(null);
           GameDataState.setBadgeDisplayVisible(false);
@@ -425,7 +496,8 @@ const GameDataFlowService = {
 
       if (badgeData) {
         if (badgeData.success && badgeData.hasBadge && badgeData.badge) {
-          GameDataState.setBadge(badgeData);
+          const pendingUpgrade = upgradePresentation && upgradePresentation.upgradeCheck;
+          GameDataState.setBadge(pendingUpgrade ? { ...badgeData, pendingUpgrade } : badgeData);
           GameDataState.markDataLoaded();
           const tryRenderBadge = async () => {
             if (typeof window.displayBadge === 'function') {
@@ -462,42 +534,14 @@ const GameDataFlowService = {
             }, retryMs);
           }
 
-          // IMPORTANT UX: if there's a pending upgrade, ensure the current badge is rendered first.
-          // Then show the upgrade modal (if enabled) after stats/credits/tickets are already settled.
-          const upgradeHandled = typeof window.handlePendingUpgrade === 'function'
-            ? await window.handlePendingUpgrade(walletAddress, badgeData, {
-                checkBadgeUpgrade: options.checkBadgeUpgrade === true,
-              })
-            : false;
-          if (upgradeHandled) {
-            connectTiming.badgeUiMs = Math.round(_connectTimingNow() - postParallelStart);
-            connectTiming.totalToHideMs = Math.round(_connectTimingNow() - parallelStart);
-            connectTiming.closedFor = 'pendingUpgradeModal';
-            log.info('FLOW SERVICE', '[CONNECT-TIMING] loader closed for upgrade modal', {
-              badgeUiMs: connectTiming.badgeUiMs,
-              totalToHideMs: connectTiming.totalToHideMs,
-              parallelWallMs: connectTiming.parallelWallMs,
-            });
-            try {
-              if (typeof window !== 'undefined') window.__lastConnectLoadTiming = connectTiming;
-            } catch (_) {}
-
-            // Underlying data load is complete; update readiness UI now.
-            try {
-              if (typeof updateGameReadiness === 'function') {
-                updateGameReadiness();
-              }
-            } catch (_) {}
-
-            GameDataState.setLoading(false);
-            void runDeferredBalance();
-            return;
-          }
         } else {
           // User has no badge or API returned success: false – clear display and proceed
           if (typeof window.handleNoBadge === 'function') {
             const noBadgeRes = await window.handleNoBadge(walletAddress);
-            if (noBadgeRes?.autoShowMintModal) autoShowMintModalAfterLoad = true;
+            const confirmedNoBadge = badgeData.success === true && badgeData.hasBadge !== true;
+            if (confirmedNoBadge && noBadgeRes?.autoShowMintModal && options.offerMint === true) {
+              autoShowMintModalAfterLoad = true;
+            }
           } else {
             GameDataState.setBadge(null);
             GameDataState.setBadgeDisplayVisible(false);
@@ -515,55 +559,46 @@ const GameDataFlowService = {
         if (typeof window !== 'undefined') window.__lastConnectLoadTiming = connectTiming;
       } catch (_) {}
 
-      // Sync readiness and hide loading modal once essentials (stats, game pass, badge) are done
+      // Sign-in is the only automatic mint. Hold the menu until that window closes.
+      const offerMintNow = autoShowMintModalAfterLoad
+        && options.offerMint === true
+        && !(typeof GameDataState !== 'undefined' && GameDataState.shouldSkipAutoMintModal && GameDataState.shouldSkipAutoMintModal())
+        && typeof window.showBadgeMintingModal === 'function';
+      if (offerMintNow) {
+        if (typeof MenuService !== 'undefined' && typeof MenuService.hide === 'function') {
+          MenuService.hide();
+        }
+        window.__revealMenuAfterMint = true;
+      }
+
+      // Sync readiness and hide loading modal once essentials (stats, game pass, badge, badge check) are done
       LoadingManager.hide();
+      if (offerMintNow) {
+        void window.showBadgeMintingModal(null, { reason: 'sign-in' });
+      }
       if (typeof updateGameReadiness === 'function') {
         updateGameReadiness();
+      }
+
+      if (upgradePresentation && window.BadgeUI?.showTierUpgradeModal) {
+        const pendingUpgrade = upgradePresentation;
+        setTimeout(() => {
+          if (typeof window.isBadgeModalVisible === 'function' && window.isBadgeModalVisible()) {
+            return;
+          }
+          window.BadgeUI.showTierUpgradeModal({
+            oldTier: pendingUpgrade.oldTier,
+            newTier: pendingUpgrade.newTier,
+            newTierName: pendingUpgrade.newTierName,
+            badgeId: pendingUpgrade.badgeId,
+            sessionId: pendingUpgrade.sessionId,
+          });
+        }, 450);
       }
 
       // Background-only: after the loading UI is hidden, ensure Insignia tier matches badge tier.
       // This should never slow login, and logs will confirm build/execute on the backend.
       scheduleBackgroundInsigniaTierSync(walletAddress);
-
-      if (
-        autoShowMintModalAfterLoad &&
-        typeof window.showBadgeMintingModal === 'function' &&
-        !(typeof GameDataState !== 'undefined' && GameDataState.shouldSkipAutoMintModal && GameDataState.shouldSkipAutoMintModal())
-      ) {
-        console.warn('⚠️ [FLOW SERVICE] Auto-opening mint modal after load', {
-          addressShort: connectTiming.walletAddressShort,
-          autoShowMintModalAfterLoad,
-        });
-        const mintModalDelayMs = 450;
-        setTimeout(() => {
-          if (typeof window.isBadgeModalVisible === 'function' && window.isBadgeModalVisible()) {
-            return;
-          }
-          if (typeof GameDataState !== 'undefined' && GameDataState.shouldSkipAutoMintModal && GameDataState.shouldSkipAutoMintModal()) {
-            return;
-          }
-          // Hard safety gate: never show the mint modal if the backend currently reports the wallet already has a badge.
-          // This protects against transient loadBadge/noBadge paths, prefetch failures, or earlier misconfig.
-          (async () => {
-            try {
-              if (walletAddress && window.BadgeService && typeof window.BadgeService.getBadge === 'function') {
-                const fresh = await window.BadgeService.getBadge(walletAddress, { includePendingUpgrade: true, bypassCache: true });
-                if (fresh && fresh.success === true && fresh.hasBadge === true) {
-                  console.warn('⚠️ [FLOW SERVICE] Skipping mint modal: wallet already has a badge', {
-                    addressShort: connectTiming.walletAddressShort,
-                    badgeId: fresh.badge && fresh.badge.badgeId ? String(fresh.badge.badgeId).slice(0, 12) + '…' : null,
-                    tier: fresh.badge && typeof fresh.badge.tier === 'number' ? fresh.badge.tier : null,
-                  });
-                  return;
-                }
-              }
-            } catch (e) {
-              console.warn('⚠️ [FLOW SERVICE] Mint modal guard badge check failed (non-fatal); proceeding', e);
-            }
-            void window.showBadgeMintingModal();
-          })();
-        }, mintModalDelayMs);
-      }
 
       void runDeferredBalance();
 

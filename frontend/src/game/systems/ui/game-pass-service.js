@@ -44,8 +44,8 @@ const GamePassService = {
   _initialized: false,
   _statusCache: null,
   _cacheTimestamp: null,
-  /** Long TTL; cleared on purchase complete, start-game consume, credit consume, tournament ticket entry. */
-  _cacheTTL: 15 * 60 * 1000, // 15 minutes
+  /** Cleared when the wallet changes and replaced when a credit or ticket write finishes. */
+  _statusGeneration: 0,
   _inFlightByAddress: new Map(),
 
   /**
@@ -59,6 +59,7 @@ const GamePassService = {
     
     this._statusCache = null;
     this._cacheTimestamp = null;
+    this._statusGeneration = 0;
     this._inFlightByAddress = new Map();
     this._initialized = true;
     log.debug('GAME PASS SERVICE', 'Initialized');
@@ -76,7 +77,15 @@ const GamePassService = {
     return window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
   },
 
-  async _buildStorePurchase(playerAddress, offerId, paymentToken, badgeDiscount = 0) {
+  _storeChain() {
+    const storeSuiNetwork =
+      (typeof window.GAME_CONFIG?.NETWORK === 'string' && window.GAME_CONFIG.NETWORK.trim()) ||
+      (typeof window.WalletService !== 'undefined' && window.WalletService._network) ||
+      'testnet';
+    return storeSuiNetwork === 'mainnet' ? 'sui:mainnet' : 'sui:testnet';
+  },
+
+  async _requestStorePurchase(playerAddress, offerId, paymentToken, badgeDiscount = 0) {
     const API_BASE_URL = this._getApiBaseUrl('/api/store/');
     const response = await fetch(`${API_BASE_URL}/store/purchase`, {
       method: 'POST',
@@ -94,7 +103,27 @@ const GamePassService = {
       const errorData = await response.json().catch(() => ({}));
       throw new Error(errorData.error || `Purchase failed: ${response.status}`);
     }
-    const data = await response.json();
+    return response.json();
+  },
+
+  async _buildStorePurchase(playerAddress, offerId, paymentToken, badgeDiscount = 0) {
+    let data = await this._requestStorePurchase(playerAddress, offerId, paymentToken, badgeDiscount);
+    for (let createAttempt = 0; data?.phase === 'create-holdings' && data.transaction && createAttempt < 3; createAttempt += 1) {
+      if (!window.walletAPIInstance || !window.walletAPIInstance.isConnected()) {
+        throw new Error('Wallet not connected. Please connect your wallet.');
+      }
+      const created = await window.walletAPIInstance.signAndExecuteTransaction(data.transaction, {
+        chain: this._storeChain(),
+      });
+      if (!created?.success) {
+        throw new Error(created?.error || 'Play wallet creation failed');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      data = await this._requestStorePurchase(playerAddress, offerId, paymentToken, badgeDiscount);
+    }
+    if (data?.phase === 'create-holdings') {
+      throw new Error(data.message || 'Play wallet was created. Try the purchase again in a moment.');
+    }
     if (!data.success || !data.transaction) {
       throw new Error(data.error || 'Failed to build purchase transaction');
     }
@@ -165,20 +194,26 @@ const GamePassService = {
       };
     }
 
-    // Check cache if not forcing refresh
-    if (!forceRefresh && this._statusCache && this._cacheTimestamp) {
-      const cacheAge = Date.now() - this._cacheTimestamp;
-      if (cacheAge < this._cacheTTL && this._statusCache.playerAddress === playerAddress) {
-        log.info('TICKET-FLOW', 'getGamePassStatus: returning cached', { ticketCount: this._statusCache.ticketCount, credits: this._statusCache.credits });
-        return this._statusCache;
-      }
+    // A purchase refresh must not reuse a read that started before the purchase.
+    if (forceRefresh) {
+      this.invalidateCache();
     }
 
+    // Check cache if not forcing refresh
+    if (!forceRefresh && this._statusCache && this._statusCache.playerAddress === playerAddress) {
+      log.info('TICKET-FLOW', 'getGamePassStatus: returning cached', { ticketCount: this._statusCache.ticketCount, credits: this._statusCache.credits });
+      return this._statusCache;
+    }
+
+    const generation = this._statusGeneration || 0;
+
     // In-flight dedupe (avoid duplicate fetches when called from wallet connect + menu load + store open)
-    const inFlight = this._inFlightByAddress.get(playerAddress);
-    if (inFlight) {
-      log.debug('TICKET-FLOW', 'getGamePassStatus: returning in-flight promise', { playerAddress: playerAddress.slice(0, 10) + '...' });
-      return inFlight;
+    if (!forceRefresh) {
+      const inFlight = this._inFlightByAddress.get(playerAddress);
+      if (inFlight) {
+        log.debug('TICKET-FLOW', 'getGamePassStatus: returning in-flight promise', { playerAddress: playerAddress.slice(0, 10) + '...' });
+        return inFlight;
+      }
     }
 
     const requestPromise = (async () => {
@@ -212,7 +247,7 @@ const GamePassService = {
       // Cache: game uses credit count and ticket count only (plus pass flags for UI state)
       const credits = data.gamesRemaining ?? data.credits ?? 0;
       const ticketCount = data.ticketCount ?? 0;
-      this._statusCache = {
+      const status = {
         success: true,
         playerAddress,
         credits,
@@ -222,20 +257,27 @@ const GamePassService = {
         isActive: data.isActive || false,
         packType: data.packType,
       };
-      this._cacheTimestamp = Date.now();
+      if ((this._statusGeneration || 0) === generation) {
+        this._statusCache = status;
+        this._cacheTimestamp = Date.now();
+      }
 
       log.debug('GAME PASS SERVICE', 'Credits and tickets retrieved', { credits, ticketCount });
-      return this._statusCache;
+      return status;
     })();
 
-    this._inFlightByAddress.set(playerAddress, requestPromise);
+    if (!forceRefresh) {
+      this._inFlightByAddress.set(playerAddress, requestPromise);
+    }
     try {
       return await requestPromise;
     } catch (error) {
       log.error('GAME PASS SERVICE', 'Error getting game pass status', error);
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
     } finally {
-      this._inFlightByAddress.delete(playerAddress);
+      if (this._inFlightByAddress.get(playerAddress) === requestPromise) {
+        this._inFlightByAddress.delete(playerAddress);
+      }
     }
   },
 
@@ -350,10 +392,8 @@ const GamePassService = {
         throw new Error('Invalid JSON response from start-game.');
       }
       if (!data.success) throw new Error(data.error || 'Failed to start game');
-      this._statusCache = null;
-      this._cacheTimestamp = null;
       log.info('GAME PASS SERVICE', 'Start game (credit + items) consumed via channel batch', { digest: data.digest });
-      return { success: true, digest: data.digest };
+      return { success: true, digest: data.digest, playerCopy: data.playerCopy };
     } catch (error) {
       log.error('GAME PASS SERVICE', 'Error starting game', error);
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
@@ -387,9 +427,18 @@ const GamePassService = {
         throw new Error('Invalid JSON response from consume-credit.');
       }
       if (!data.success) throw new Error(data.error || 'Failed to consume game credit');
-      this._statusCache = null;
-      this._cacheTimestamp = null;
-      return { success: true, digest: data.digest, gamesRemaining: data.gamesRemaining || 0 };
+      if (typeof window.commitPlayerSlicesAfterWrite === 'function') {
+        await window.commitPlayerSlicesAfterWrite(playerAddress, {
+          playerCopy: data.playerCopy,
+          gamePass: true,
+        });
+      }
+      return {
+        success: true,
+        digest: data.digest,
+        gamesRemaining: data.playerCopy?.gamePass?.credits ?? data.gamesRemaining ?? 0,
+        playerCopy: data.playerCopy,
+      };
     } catch (error) {
       log.error('GAME PASS SERVICE', 'Error consuming game credit', error);
       return { success: false, error: error instanceof Error ? error.message : 'Unknown error' };
@@ -444,6 +493,7 @@ const GamePassService = {
   invalidateCache() {
     this._statusCache = null;
     this._cacheTimestamp = null;
+    this._statusGeneration = (this._statusGeneration || 0) + 1;
     log.debug('GAME PASS SERVICE', 'Cache invalidated');
   },
 };

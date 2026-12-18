@@ -1,6 +1,7 @@
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { PlatformValidators } from '@/lib/services/platform/validators/platform-validators';
 import {
+  callPlatformBackend,
   platformInsigniaClient,
   signAndExecuteSigned,
   getCorridorAdminCapabilityObjectIdFromEnv,
@@ -12,24 +13,17 @@ function toB64Utf8(s: string): string {
   return Buffer.from(s, 'utf8').toString('base64');
 }
 
-function fromB64Utf8(b64: string): string {
-  try {
-    return Buffer.from(b64, 'base64').toString('utf8');
-  } catch {
-    return '';
-  }
-}
-
 /**
- * Best-effort drift repair: ensure Insignia key `tier` matches badge tier (number).
- * Reads via platform GET /api/insignia/{address}; writes via POST /api/insignia/{address} (CorridorAdminCap required).
+ * Best-effort drift repair: Insignia status tier matches the badge tier, and signalNftObjectId
+ * points at that player's soulbound badge when the object id is known.
+ * Reads GET /api/insignia/{address}; writes insignia-v2-set-status. Shipyard still mints the NFT.
  *
- * This is intentionally non-throwing by default so badge reads don't fail if Insignia is temporarily unavailable.
+ * Non-throwing by default so a badge mint still succeeds if Insignia is unavailable.
  */
 export async function ensureInsigniaTierMatchesBadge(
   playerAddress: string,
   badgeTier: number,
-  options?: CallPlatformBackendOptions & { throwOnError?: boolean }
+  options?: CallPlatformBackendOptions & { throwOnError?: boolean; badgeObjectId?: string }
 ): Promise<{ success: boolean; repaired?: boolean; insigniaTier?: number | null; error?: string }> {
   const throwOnError = options?.throwOnError === true;
   try {
@@ -40,13 +34,19 @@ export async function ensureInsigniaTierMatchesBadge(
       return { success: false, error: 'badgeTier must be a non-negative number' };
     }
 
-    const read = await platformInsigniaClient.getPlayerConfig(addr, options);
-    const config = read.success ? (read.config ?? {}) : {};
-    const rawTierB64 = typeof config.tier === 'string' ? config.tier : '';
-    const decoded = rawTierB64 ? fromB64Utf8(rawTierB64).trim() : '';
-    const insigniaTier = decoded !== '' && /^[0-9]+$/.test(decoded) ? Number(decoded) : null;
+    const badgeObjectId = options?.badgeObjectId?.trim() ?? '';
+    const { throwOnError: _throwOnError, badgeObjectId: _badgeObjectId, ...platformOptions } = options ?? {};
+    const read = await callPlatformBackend<{
+      success?: boolean;
+      status?: { rankValue?: number; signalNftObjectId?: string | null };
+    }>(`api/insignia/${encodeURIComponent(addr)}?storage=v2&scope=app`, { method: 'GET', ...platformOptions });
+    const status = read?.success ? read.status : undefined;
+    const insigniaTier = typeof status?.rankValue === 'number' && Number.isFinite(status.rankValue) ? status.rankValue : null;
+    const currentSignal = typeof status?.signalNftObjectId === 'string' ? status.signalNftObjectId.trim().toLowerCase() : '';
+    const nextSignal = badgeObjectId.startsWith('0x') ? badgeObjectId.toLowerCase() : '';
+    const signalMatches = !nextSignal || currentSignal === nextSignal;
 
-    if (insigniaTier === tier) {
+    if (insigniaTier === tier && signalMatches) {
       PlatformLogger.info('Insignia tier repair: no-op (already matches)', {
         playerAddress: addr,
         tier,
@@ -64,7 +64,7 @@ export async function ensureInsigniaTierMatchesBadge(
       (options?.corridorAdminCapabilityObjectId ?? getCorridorAdminCapabilityObjectIdFromEnv())?.trim() || undefined;
 
     const writeOptions: CallPlatformBackendOptions = {
-      ...(options ?? {}),
+      ...platformOptions,
       ...(corridorAdminCapabilityObjectId ? { corridorAdminCapabilityObjectId } : {}),
     };
 
@@ -78,7 +78,12 @@ export async function ensureInsigniaTierMatchesBadge(
 
     const built = await platformInsigniaClient.buildSetPlayerEntry(
       addr,
-      { key: 'tier', valueBase64: toB64Utf8(String(tier)), senderAddress },
+      {
+        key: 'tier',
+        valueBase64: toB64Utf8(String(tier)),
+        senderAddress,
+        ...(nextSignal ? { signalNftObjectId: badgeObjectId } : {}),
+      },
       writeOptions
     );
     if (!built.success || !built.transaction) {

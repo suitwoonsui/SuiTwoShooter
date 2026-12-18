@@ -5,7 +5,9 @@
 // ==========================================
 
 import { NextRequest } from 'next/server';
-import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions, getCorridorCapabilityObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions, getAppExecutorCapObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { resolveAppHoldingsObjectId } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { getReservoirExecutorWalletForCapOwner } from '@/lib/services/wallet/executor/reservoir-executor-wallet';
 import { handleCorsPreflight } from '@/lib/cors';
 import { assertGameAdminServerConfigured } from '@/lib/auth';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
@@ -13,7 +15,7 @@ import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger'
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { PlatformValidators } from '@/lib/services/platform/validators/platform-validators';
-import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
+import { holdingsUnitKey } from '@/lib/services/store/catalog/item-id';
 import {
   type AdminInventoryItemInput,
   normalizeAdminInventoryItemForPlatform,
@@ -70,7 +72,7 @@ export const POST = withApiHandler(
       );
     }
 
-    const mappedItems: Array<{ itemKey: string; level: number; quantity: number }> = [];
+    const mappedItems: Array<{ unitKey: string; level: number; quantity: number }> = [];
     for (const item of items) {
       try {
         validateAdminInventoryItem(item);
@@ -82,7 +84,7 @@ export const POST = withApiHandler(
       }
       const normalized = normalizeAdminInventoryItemForPlatform(item);
       mappedItems.push({
-        itemKey: toDynamicProvisionKey(normalized.itemId),
+        unitKey: holdingsUnitKey(normalized.itemId, normalized.level),
         level: normalized.level,
         quantity: normalized.quantity,
       });
@@ -94,16 +96,33 @@ export const POST = withApiHandler(
     });
 
     const platformOptions = buildPlatformCallOptions(request, body);
-    const corridorCap = getCorridorCapabilityObjectIdFromEnv();
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'APP_EXECUTOR_CAP_OBJECT_ID is required to remove inventory items.'
+      );
+    }
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress, platformOptions);
+    if (!holdingsObjectId) {
+      throw new PlatformError(PlatformErrorCode.CONFIG_INVALID, 'No app play wallet for this address.');
+    }
+    const executorWallet = await getReservoirExecutorWalletForCapOwner();
+    const nonce = `${Date.now()}`;
     const build = await buildBatchViaChannel(
       {
         operations: [{
-          operationId: 'store-consume',
+          operationId: 'reservoir-v2-consume-fungible-batch',
           params: {
             playerAddress,
-            items: mappedItems,
-            senderAddress: adminWallet.getAddress(),
-            ...(corridorCap?.startsWith('0x') && { corridorCapabilityObjectId: corridorCap }),
+            holdingsObjectId,
+            appExecutorCapObjectId,
+            gameWalletAddress: executorWallet.getAddress(),
+            lines: mappedItems.map((item, index) => ({
+              unitKey: item.unitKey,
+              amount: item.quantity,
+              actionRef: `admin-remove-item:${item.unitKey}:${nonce}:${index}`,
+            })),
           },
         }],
       },
@@ -114,7 +133,7 @@ export const POST = withApiHandler(
       throw new Error(build.error || build.errors?.[0] || 'Failed to build consume transaction');
     }
 
-    const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(build.transactions[0], 'base64'));
+    const signed = await executorWallet.getKeypair().signTransaction(Buffer.from(build.transactions[0], 'base64'));
     const result = await platformTxClient.executeSigned({
       transactionBytesBase64: build.transactions[0],
       signature: signed.signature,

@@ -1,5 +1,7 @@
 ﻿import { NextRequest } from 'next/server';
-import { buildBatchViaChannel, platformTxClient, getCorridorAdminCapabilityObjectIdFromEnv, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import { buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import { executeAppFungibleChange } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { holdingsUnitKey } from '@/lib/services/store/catalog/item-id';
 import { handleCorsPreflight } from '@/lib/cors';
 import { assertGameAdminServerConfigured } from '@/lib/auth';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
@@ -79,51 +81,31 @@ export const POST = withApiHandler(
     });
 
     const platformOptions = buildPlatformCallOptions(request, body);
-    const corridorAdminCapId = getCorridorAdminCapabilityObjectIdFromEnv();
-    if (!corridorAdminCapId?.startsWith('0x')) {
-      throw new PlatformError(
-        PlatformErrorCode.CONFIG_MISSING,
-        'CORRIDOR_ADMIN_CAP_OBJECT_ID (or _TESTNET) required for add-items via Channel.'
-      );
-    }
-    const build = await buildBatchViaChannel(
-      {
-        operations: [{
-          operationId: 'inventory-add-items',
-          params: {
-            playerAddress,
-            items: platformItems,
-            senderAddress: adminWallet.getAddress(),
-            corridorAdminCapId,
-          },
-        }],
-      },
-      platformOptions
-    );
-
-    if (!build.success || !build.transactions?.length) {
-      throw new Error(build.error || build.errors?.[0] || 'Failed to build add-items transaction');
-    }
-
-    const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(build.transactions[0], 'base64'));
-    const result = await platformTxClient.executeSigned({
-      transactionBytesBase64: build.transactions[0],
-      signature: signed.signature,
-    }, platformOptions);
-
-    if (!result.success) {
-      throw new Error(result.error || 'Transaction failed');
+    let digest: string | undefined;
+    for (const [index, item] of platformItems.entries()) {
+      const result = await executeAppFungibleChange({
+        playerAddress,
+        unitKey: holdingsUnitKey(item.itemId, item.level),
+        amount: item.quantity,
+        direction: 'fund',
+        actionRef: `admin-add-item:${item.itemId}:l${item.level}:${Date.now()}:${index}`,
+        options: platformOptions,
+      });
+      if (!result.success) {
+        throw new Error(result.error || 'Failed to add items');
+      }
+      digest = result.digest;
     }
 
     PlatformLogger.info('Items added successfully', {
       playerAddress,
       itemCount: items.length,
-      digest: result.digest,
+      digest,
     });
 
     return {
       success: true,
-      digest: result.digest,
+      digest,
       message: `Successfully added ${items.length} item(s) to inventory`,
     };
   }

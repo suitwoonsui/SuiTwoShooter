@@ -4,7 +4,7 @@
 
 import { getConfig } from '@/config/config';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
-import { platformStatsClient } from '@/lib/services/platform/client/platform-client';
+import { loadRankedLeaderboard } from '@/lib/cache/leaderboard-kv-store';
 
 function generateMockLeaderboard(count: number) {
   const mockData = [];
@@ -102,59 +102,26 @@ export async function loadLeaderboardApiResponse(params: {
   }
 
   try {
-    // Per-game leaderboard: every run is a row (Wake GameResultSubmitted events).
-    // Falls back to legacy per-wallet aggregated leaderboard only if the feed is unavailable.
-    const platformRes = await platformStatsClient.getGameResults(limit);
-    PlatformLogger.debug('[LEADERBOARD][LOAD] platformStatsClient.getGameResults result', {
-      success: platformRes?.success,
-      source: (platformRes as any)?.source ?? undefined,
-      count: Array.isArray((platformRes as any)?.leaderboard) ? (platformRes as any).leaderboard.length : undefined,
-      hasByStat: Boolean((platformRes as any)?.byStat),
-      error: (platformRes as any)?.error ?? undefined,
+    // Stored list of every regular-game submission. `limit` is the display window, not a store cap.
+    const stored = await loadRankedLeaderboard(limit);
+    const leaderboard = stored.byStat.bestScore ?? [];
+    const connectionInfo = { network: getConfig().sui?.network ?? 'mainnet', chainId: 'platform' };
+    PlatformLogger.debug('Leaderboard from submission store', {
+      shown: leaderboard.length,
+      totalCount: stored.totalCount,
     });
-    const byStat =
-      platformRes && typeof platformRes === 'object' && 'byStat' in platformRes
-        ? (platformRes as { byStat?: unknown }).byStat
-        : undefined;
-    const byStatObj =
-      byStat && typeof byStat === 'object' && !Array.isArray(byStat)
-        ? (byStat as Record<string, unknown>)
-        : null;
-    const bestScoreList =
-      byStatObj && Array.isArray(byStatObj.bestScore) ? (byStatObj.bestScore as unknown[]) : null;
-
-    if (platformRes?.success && byStatObj && bestScoreList) {
-      const leaderboard = bestScoreList as any[];
-      PlatformLogger.debug('Leaderboard from platform stats (byStat)', { count: leaderboard.length });
-      const connectionInfo = { network: getConfig().sui?.network ?? 'mainnet', chainId: 'platform' };
-      return {
-        success: true,
-        leaderboard,
-        byStat: byStatObj,
-        count: leaderboard.length,
-        limit,
-        network: connectionInfo.network,
-        chainId: connectionInfo.chainId,
-        source: 'platform',
-        mock: false,
-      };
-    }
-
-    if (platformRes?.success && Array.isArray(platformRes.leaderboard)) {
-      const leaderboard = platformRes.leaderboard as any[];
-      PlatformLogger.debug('Leaderboard from Wake game results feed', { count: leaderboard.length });
-      const connectionInfo = { network: getConfig().sui?.network ?? 'mainnet', chainId: 'wake_events' };
-      return {
-        success: true,
-        leaderboard,
-        count: leaderboard.length,
-        limit,
-        network: connectionInfo.network,
-        chainId: connectionInfo.chainId,
-        source: platformRes.source || 'wake_events',
-        mock: false,
-      };
-    }
+    return {
+      success: true,
+      leaderboard,
+      byStat: stored.byStat,
+      count: leaderboard.length,
+      totalCount: stored.totalCount,
+      limit,
+      network: connectionInfo.network,
+      chainId: connectionInfo.chainId,
+      source: 'submission_store',
+      mock: false,
+    };
   } catch (e) {
     PlatformLogger.warn('Platform leaderboard failed', { error: String(e) });
   }
@@ -167,7 +134,7 @@ export async function loadLeaderboardApiResponse(params: {
     limit,
     network: connectionInfo.network,
     chainId: connectionInfo.chainId,
-    source: 'platform',
+    source: 'hydroscope_leaderboard',
     error: 'Leaderboard temporarily unavailable. Please try again later.',
     mock: false,
   };

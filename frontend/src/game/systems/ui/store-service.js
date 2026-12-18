@@ -20,6 +20,28 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
       error: (cat, msg, data) => console.error(`[${cat}] ${msg}`, data || ''),
     };
 
+function readConnectedWalletAddress() {
+  try {
+    const api = window.walletAPIInstance;
+    if (api && typeof api.isConnected === 'function' && api.isConnected()) {
+      const addr = typeof api.getAddress === 'function' ? api.getAddress() : null;
+      if (addr) return addr;
+    }
+  } catch (_) {}
+  if (typeof getWalletAddress === 'function') {
+    const addr = getWalletAddress();
+    if (addr) return addr;
+  }
+  if (window.WalletService && typeof window.WalletService.getAddress === 'function') {
+    const addr = window.WalletService.getAddress();
+    if (addr) return addr;
+  }
+  return null;
+}
+if (typeof window !== 'undefined') {
+  window.readConnectedWalletAddress = readConnectedWalletAddress;
+}
+
 /** @param {string} ctx */
 function _storeServiceIsPrepLoadout(ctx) {
   return typeof window !== 'undefined' && typeof window.isPrepLoadoutStoreContext === 'function'
@@ -99,31 +121,13 @@ const StoreService = {
    * Pending badge upgrades are handled only during main-menu data load (bootstrap / after game), not from the store.
    * @param {string} context - Context for showing store ('main-menu' | 'gameplay-paywall' | 'gamePass')
    * @param {boolean} [_skipUpgradeCheck] - Deprecated, ignored (kept for call-site compatibility)
+   * @param {string|null} [landing] - Tab to open. Menu Store lands on items. Menu Inventory passes inventory.
    */
-  async show(context = 'main-menu', _skipUpgradeCheck = false) {
-    log.debug('STORE SERVICE', 'show() called', { context });
+  async show(context = 'main-menu', _skipUpgradeCheck = false, landing = null) {
+    log.debug('STORE SERVICE', 'show() called', { context, landing });
     this._state.context = context;
-    
-    // Check if wallet is connected
-    let walletAddress = null;
-    if (typeof getWalletAddress === 'function') {
-      walletAddress = getWalletAddress();
-    } else if (window.walletAPIInstance && window.walletAPIInstance.isConnected()) {
-      walletAddress = window.walletAPIInstance.getAddress();
-    }
-    
-    if (!walletAddress) {
-      // showStore() shows MenuPanelLoading first; dismiss it when we only open the wallet gate
-      if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-        MenuPanelLoading.hide();
-      }
-      if (typeof showStoreWalletConnectModal === 'function') {
-        showStoreWalletConnectModal();
-      }
-      return;
-    }
-    
-    await this._showInternal(context);
+    this._state.landing = landing || null;
+    await this._showInternal(context, landing);
   },
   
   /**
@@ -131,7 +135,7 @@ const StoreService = {
    * @private
    * @param {string} context - Context for showing store
    */
-  async _showInternal(context = 'main-menu') {
+  async _showInternal(context = 'main-menu', landing = null) {
     // Hide main menu
     if (typeof MenuService !== 'undefined' && MenuService.hide) {
       MenuService.hide();
@@ -160,7 +164,7 @@ const StoreService = {
       const hasItems = itemsContainer && itemsContainer.children.length > 0;
       
       // If items are missing, we need to fully reload the store
-      if (!hasItems) {
+      if (!hasItems || storeModal.classList.contains('store-modal--needs-wallet')) {
         // Remove the existing modal and recreate it
         storeModal.remove();
         // Continue to create new modal below
@@ -174,7 +178,10 @@ const StoreService = {
         
         // Show loading modal while refreshing
         if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-          MenuPanelLoading.show('Refreshing store... Please wait');
+          MenuPanelLoading.show('Refreshing the store.');
+        }
+        if (typeof initStoreRefreshLoadingStepList === 'function') {
+          initStoreRefreshLoadingStepList();
         }
         // Wait for cards to exist, then load inventory and balance
         setTimeout(async () => {
@@ -182,18 +189,26 @@ const StoreService = {
             if (typeof window.applyStoreContextChrome === 'function') {
               window.applyStoreContextChrome(context);
             }
-            if (
-              (context === 'tournament-entry' || context === 'regular-entry') &&
-              typeof window.switchStoreTab === 'function'
-            ) {
-              await window.switchStoreTab('inventory');
+            const landingTab = typeof window.resolveGearLanding === 'function'
+              ? window.resolveGearLanding(context, landing || this._state.landing)
+              : 'items';
+            if (typeof window.switchStoreTab === 'function') {
+              await window.switchStoreTab(landingTab);
             }
             if (typeof window.updateStoreButtons === 'function') {
-              window.updateStoreButtons('inventory', context);
+              const shown = document.getElementById('storeModal')?.dataset?.storeTab || landingTab;
+              window.updateStoreButtons(shown, context);
             }
-            await this._loadInventoryDisplay();
-            await this._updateBalance();
-            await this._updateUI();
+            const runRefreshStep = typeof window.withStoreLoadingStep === 'function'
+              ? window.withStoreLoadingStep
+              : async (stepId, work) => {
+                  const refreshId = (typeof window !== 'undefined' && window.MENU_PANEL_LOADING_MODAL_ID) || 'menuPanelLoadingModal';
+                  if (typeof setLoadingModalActiveStep === 'function') setLoadingModalActiveStep(refreshId, stepId);
+                  await work();
+                };
+            await runRefreshStep('refresh-inventory', () => this._loadInventoryDisplay());
+            await runRefreshStep('refresh-balance', () => this._updateBalance());
+            await runRefreshStep('refresh-ui', () => this._updateUI());
           } finally {
             // Hide loading modal when refresh is complete
             if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
@@ -208,7 +223,7 @@ const StoreService = {
     // Delegate to store-ui.js's showStoreInternal() to create the modal
     // This function handles all the complex HTML generation and loading
     if (typeof showStoreInternal === 'function') {
-      await showStoreInternal(context);
+      await showStoreInternal(context, landing || this._state.landing);
       this._isVisible = true;
       return;
     }
@@ -293,10 +308,15 @@ const StoreService = {
       if (!storeModal.classList.contains('store-modal-visible')) {
         return; // Modal is not visible, ignore this event
       }
+      if (typeof isStorePurchaseClick === 'function' && isStorePurchaseClick()) {
+        return;
+      }
       
       // Don't close if clicking on clear button (X button on items)
       if (event.target.classList.contains('level-clear-btn') || 
-          event.target.closest('.level-clear-btn')) {
+          event.target.closest('.level-clear-btn') ||
+          event.target.classList.contains('cart-line-clear') ||
+          event.target.closest('.cart-line-clear')) {
         return; // Ignore clicks on clear buttons
       }
       
@@ -318,6 +338,16 @@ const StoreService = {
           event.target.closest('.store-balance-error-modal')) {
         // Ignore clicks on insufficient balance modal
         return; // Ignore clicks on insufficient balance modal
+      }
+
+      // Merge controls are re-rendered on click, so the click target can leave the modal
+      // before this listener runs. Keep those clicks inside the store.
+      if (
+        event.target.closest('.inventory-merge-btn') ||
+        event.target.closest('[data-inventory-merge-panel]') ||
+        event.target.closest('[data-inventory-merge-zone]')
+      ) {
+        return;
       }
       
       // Check if click is outside the modal

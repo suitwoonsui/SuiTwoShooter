@@ -1,6 +1,6 @@
 // ==========================================
 // Game Pass Consume Credit API Route
-// Uses Channel batch (reservoir-consume-balance). Body: playerAddress, amount? (default 1), balanceKey (required).
+// Uses Channel batch (reservoir-v2-consume-fungible). Body: playerAddress, amount? (default 1), balanceKey (required).
 // For credit + items in one tx use POST /api/game-pass/start-game instead.
 // ==========================================
 
@@ -14,11 +14,13 @@ import {
   buildBatchViaChannel,
   platformTxClient,
   buildPlatformCallOptions,
-  getCorridorCapabilityObjectIdFromEnv,
-  invalidatePlayerGamePassCacheForAddress,
+  getAppExecutorCapObjectIdFromEnv,
+  platformGamePassClient,
 } from '@/lib/services/platform/client/platform-client';
+import { applyKnownHoldingsChange } from '@/lib/cache/commit-player-copy';
 import { getConfig } from '@/config/config';
-import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
+import { resolveAppHoldingsObjectId } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { getReservoirExecutorWalletForCapOwner } from '@/lib/services/wallet/executor/reservoir-executor-wallet';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -45,29 +47,41 @@ export const POST = withApiHandler(
 
     PlatformValidators.validateAddress(playerAddress);
 
-    const corridorCap = getCorridorCapabilityObjectIdFromEnv();
-    if (!corridorCap?.startsWith('0x')) {
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId) {
       throw new PlatformError(
         PlatformErrorCode.CONFIG_INVALID,
-        'CORRIDOR_CAPABILITY_OBJECT_ID (or _TESTNET/_MAINNET) is required.'
+        'APP_EXECUTOR_CAP_OBJECT_ID (or _TESTNET/_MAINNET) is required.'
       );
     }
-    const adminWallet = getAdminWalletService();
-    const gameWalletAddress = adminWallet.getAddress();
-    const platformOptions = buildPlatformCallOptions(request, body);
 
-    // Use Channel batch (same path as store/rewards)
+    const executorWallet = await getReservoirExecutorWalletForCapOwner();
+    const gameWalletAddress = executorWallet.getAddress();
+    const platformOptions = buildPlatformCallOptions(request, body);
+    await platformGamePassClient.getGamePassStatus(playerAddress.trim(), platformOptions);
+    const unitKey = balanceKey.trim();
+    const actionRef = `consume-credit:${unitKey}:${Date.now()}`;
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress.trim(), platformOptions);
+    if (!holdingsObjectId) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'No app play wallet for this address.'
+      );
+    }
+
     const batchRes = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'reservoir-consume-balance',
+            operationId: 'reservoir-v2-consume-fungible',
             params: {
               playerAddress: playerAddress.trim(),
+              unitKey,
               amount,
-              balanceKey: balanceKey.trim(),
-              corridorCapabilityObjectId: corridorCap,
+              actionRef,
+              holdingsObjectId,
               gameWalletAddress,
+              appExecutorCapObjectId,
             },
           },
         ],
@@ -82,30 +96,31 @@ export const POST = withApiHandler(
     }
 
     const txBase64 = batchRes.transactions[0];
-    const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(txBase64!, 'base64'));
+    const signed = await executorWallet.getKeypair().signTransaction(Buffer.from(txBase64!, 'base64'));
     const execRes = await platformTxClient.executeSigned(
       { transactionBytesBase64: txBase64!, signature: signed.signature },
       platformOptions
     );
 
     if (!execRes.success) {
-      PlatformLogger.error('Consume balance execute failed', { playerAddress, appId, error: execRes.error });
+      PlatformLogger.error('Consume balance execute failed', { playerAddress, error: execRes.error });
       throw new PlatformError(
         PlatformErrorCode.TRANSACTION_FAILED,
         execRes.error ?? 'Failed to execute consume transaction'
       );
     }
 
-    PlatformLogger.info('Balance consumed via channel batch', { playerAddress, appId, digest: execRes.digest });
-
-    invalidatePlayerGamePassCacheForAddress(playerAddress.trim());
+    const playerCopy = applyKnownHoldingsChange(playerAddress.trim(), { creditDelta: -amount });
 
     return {
       success: true,
       digest: execRes.digest,
-      balance: 0,
       playerAddress: playerAddress.trim(),
-      appId,
+      balanceKey: unitKey,
+      amount,
+      gamesRemaining: playerCopy.gamePass?.credits ?? playerCopy.gamePass?.gamesRemaining ?? 0,
+      message: 'Balance consumed successfully.',
+      playerCopy,
     };
   },
   { logRequest: true }

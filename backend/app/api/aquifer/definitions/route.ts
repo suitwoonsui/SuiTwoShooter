@@ -9,7 +9,11 @@ import { withApiHandler } from '@/lib/api/api-handler';
 import { verifyApiKey } from '@/lib/auth';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { callPlatformBackend, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import {
+  callPlatformBackend,
+  buildPlatformCallOptions,
+  getAquiferDefinitionStoreObjectIdFromEnv,
+} from '@/lib/services/platform/client/platform-client';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -31,8 +35,12 @@ export const GET = withApiHandler(async (request: NextRequest) => {
   }
 
   const options = buildPlatformCallOptions(request);
+  const storeId = getAquiferDefinitionStoreObjectIdFromEnv();
+  const query = storeId.startsWith('0x')
+    ? `?scope=app&definitionStoreObjectId=${encodeURIComponent(storeId)}`
+    : '?scope=app';
   const response = await callPlatformBackend<{ success: boolean; definitions?: Array<{ key: string; value: string }>; error?: string }>(
-    'api/aquifer/definitions',
+    `api/aquifer/definitions${query}`,
     { method: 'GET', ...options }
   );
   if (!response.success) {

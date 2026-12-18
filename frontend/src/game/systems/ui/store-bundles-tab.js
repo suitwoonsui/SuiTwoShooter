@@ -2,9 +2,7 @@
 // STORE BUNDLES TAB - Stockroom Bundle Offers
 // ==========================================
 // Shown whenever the store surface allows the Bundles tab (see store-context-rules.js).
-// Excludes:
-// - credits-only bundles
-// - tickets-only bundles
+// Credits-only and tickets-only offers stay on the Credits and Tickets screens.
 
 var log = (typeof window !== 'undefined' && window.FrontendLogger)
   ? {
@@ -45,47 +43,81 @@ const StoreBundlesTab = {
     return 0;
   },
 
+  _escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  },
+
+  _escapeJs(value) {
+    return String(value ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  },
+
   renderBundleCard(bundle, paymentToken, freshPrices, badgeDiscount) {
     const level = bundle?.levels?.[0] || {};
-    const originalPrice = Number(level.usdPrice || 0);
-    const discountedPrice = originalPrice * (1 - (badgeDiscount / 100));
+    const shelfPrice = Number(level.usdPrice || 0);
+    const listPrice = typeof storeListUsdBeforeOfferDiscount === 'function'
+      ? storeListUsdBeforeOfferDiscount(shelfPrice, bundle?.bundleDiscountPct)
+      : shelfPrice;
+    const discountedPrice = shelfPrice * (1 - (badgeDiscount / 100));
     const tokenSymbol = paymentToken === 'sui' ? 'SUI' : (paymentToken === 'usdc' ? 'USDC' : 'MEWS');
     const tokenPrice = typeof convertUsdToToken === 'function'
       ? convertUsdToToken(discountedPrice, paymentToken, freshPrices).formatted
       : 'N/A';
+    let wasFormatted = '';
+    if (listPrice > discountedPrice + 0.0001 && typeof convertUsdToToken === 'function') {
+      const was = convertUsdToToken(listPrice, paymentToken, freshPrices);
+      if (was && was.formatted) wasFormatted = was.formatted;
+    }
 
-    const usdHtml = badgeDiscount > 0
-      ? `<span style="text-decoration: line-through; opacity: 0.6;">${typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`}</span> <span style="color: #39ff14;">${typeof formatUsdPrice === 'function' ? formatUsdPrice(discountedPrice) : `$${discountedPrice.toFixed(2)}`}</span>`
-      : (typeof formatUsdPrice === 'function' ? formatUsdPrice(originalPrice) : `$${originalPrice.toFixed(2)}`);
-
-    const discountPct = Number.isFinite(bundle?.bundleDiscountPct) ? Number(bundle.bundleDiscountPct) : null;
-    const discountChip = discountPct !== null ? `<span style="margin-left: 8px; color: #39ff14; font-weight: 700;">Bundle: ${discountPct}% off</span>` : '';
-
-    const lines = Array.isArray(bundle?.bundleLineItems) ? bundle.bundleLineItems : [];
-    const linesHtml = lines.length
-      ? lines.map((line) => `<div>${line}</div>`).join('')
-      : `<div>${level.effect || 'Bundle contents'}</div>`;
+    const contents = Array.isArray(bundle?.bundleContents) ? bundle.bundleContents : [];
+    const pieces = contents.map((piece) => {
+      const levelNum = Number(piece?.level);
+      const showLevel = Number.isFinite(levelNum) && levelNum > 0;
+      const levelMark = showLevel
+        ? `<span class="store-item-level store-item-level--${levelNum}">L${levelNum}</span>`
+        : '';
+      const qty = Number(piece?.qty) > 0 ? Number(piece.qty) : 1;
+      const ticket = piece?.baseKey === 'tickets';
+      return `
+        <div class="store-bundle-piece${ticket ? ' store-bundle-piece--ticket' : ''}">
+          ${levelMark}
+          <span class="store-item-owned">×${qty}</span>
+          <span class="store-item-icon${ticket ? ' store-icon--ticket' : ''}">${this._escapeHtml(piece?.icon || '📦')}</span>
+        </div>
+      `;
+    }).join('');
+    const summary = contents.map((piece) => piece?.label).filter(Boolean).join(', ')
+      || level.effect
+      || 'Bundle contents';
+    const safeName = this._escapeHtml(bundle.name);
+    const safeSummary = this._escapeHtml(summary);
+    const safeId = this._escapeJs(bundle.id);
+    const onClick = `selectStoreItem('${safeId}', 1)`;
 
     return `
-      <div class="game-pass-pack-card store-item-card store-bundle-card" data-item-id="${bundle.id}">
-        <div class="pack-header">
-          <h3>${bundle.name}</h3>
+      <section class="store-item-card store-item-group store-bundle-offer" data-item-id="${this._escapeHtml(bundle.id)}">
+        <h3 class="store-item-group-label">${safeName}</h3>
+        <div class="store-item-tile store-bundle-tile item-level-container" data-item-id="${this._escapeHtml(bundle.id)}" data-level="1">
+          <div class="store-item-plate store-bundle-plate">
+            <button type="button" class="store-item-hit" onclick="${onClick}" title="${safeSummary}" aria-label="${safeName}. ${safeSummary}">
+              ${pieces || `<span class="store-item-icon">📦</span>`}
+            </button>
+          </div>
+          <div class="store-item-caption">
+            <button type="button" class="store-item-price" onclick="${onClick}" title="${safeSummary}">
+              ${storePriceCaptionInnerHtml(
+                `${tokenPrice} ${tokenSymbol}`,
+                wasFormatted,
+                discountedPrice,
+                listPrice
+              )}
+            </button>
+          </div>
         </div>
-        <div class="pack-description">${linesHtml}</div>
-        <div class="pack-pricing">
-          <div class="price-usd">${usdHtml}${discountChip}</div>
-          <div class="price-token">${tokenPrice} ${tokenSymbol}</div>
-          ${badgeDiscount > 0 ? `<div class="badge-discount-badge" style="font-size: 0.75rem; color: #39ff14; margin-top: 0.25rem;">Badge: ${badgeDiscount}% off</div>` : ''}
-        </div>
-        <div class="item-level-container" data-item-id="${bundle.id}" data-level="1">
-          <button class="item-single-btn"
-                  onclick="selectStoreItem('${bundle.id}', 1); return false;"
-                  data-item-id="${bundle.id}"
-                  data-level="1">
-            <span class="btn-icon">📦</span> Add Bundle
-          </button>
-        </div>
-      </div>
+      </section>
     `;
   },
 
@@ -145,13 +177,7 @@ const StoreBundlesTab = {
     const [badgeDiscount, freshPrices] = await Promise.all([this._getBadgeDiscount(), pricesP]);
 
     container.innerHTML = `
-      <div class="game-pass-section">
-        <h3>📦 Bundles</h3>
-        <p style="margin-bottom: 20px; color: #aaa; font-size: 0.9em;">
-          Mixed stockroom bundles. Credits-only and tickets-only bundles are excluded.
-        </p>
-        <div class="game-pass-packs-grid" id="storeBundlesItemsContainer"></div>
-      </div>
+      <div class="store-bundles-list" id="storeBundlesItemsContainer"></div>
     `;
 
     const itemsContainer = document.getElementById('storeBundlesItemsContainer');

@@ -13,7 +13,8 @@ export type ReplayEvent =
   | { type: 'coin' }
   | { type: 'enemy_kill'; enemyType: number }
   | { type: 'boss_hit' }
-  | { type: 'boss_kill'; tier: number };
+  | { type: 'boss_kill'; tier: number }
+  | { type: 'streak_break' };
 
 export interface ReplayPayload {
   /** Schema version for future compatibility. */

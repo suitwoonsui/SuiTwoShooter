@@ -15,13 +15,23 @@ import {
   platformTxClient,
   buildPlatformCallOptions,
   getHasSoulboundBadge,
-  invalidatePlayerStatsCacheForAddress,
+  getBadgeTierConfigFromPlatform,
 } from '@/lib/services/platform/client/platform-client';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { validateScoreData, type ScoreDataForValidation } from '@/lib/services/validation/score/score-validation';
 import { computeScoreFromReplay } from '@/lib/services/validation/score/replay-scorer';
 import type { ReplayPayload } from '@/lib/services/validation/score/replay-schema';
 import { guardScoreSubmit, recordScoreSubmit } from '@/lib/services/validation/score/score-submit-guard';
+import { invalidateLeaderboardPublicCache } from '@/lib/cache/public-nonuser-data-cache';
+import { appendLeaderboardSubmission, leaderboardHasSession } from '@/lib/cache/leaderboard-kv-store';
+import { commitPublicCopy } from '@/lib/cache/commit-public-copy';
+import { applyKnownStatsRun } from '@/lib/cache/commit-player-copy';
+
+function scoreAlreadyOnChain(error: string): boolean {
+  const text = error.toLowerCase();
+  if (text.includes('duplicate') && text.includes('session')) return true;
+  return text.includes('::wake::') && /,\s*2\s*\)/.test(text);
+}
 
 // Score submission goes through Aqueduct Platform only; replay required for verification.
 
@@ -137,7 +147,11 @@ export const POST = withApiHandler(
       corridorAdminCapPrefix: (platformOptions.corridorAdminCapabilityObjectId || '').slice(0, 10),
       hasApiKey: Boolean((platformOptions.headers as any)?.['X-API-Key'] || (platformOptions.headers as any)?.['x-api-key']),
     });
-    let result = await platformGameScoreClient.submitScore(
+    const runId = sessionId.trim();
+    const alreadyStored = await leaderboardHasSession(runId);
+    let result = alreadyStored
+      ? { success: true as const }
+      : await platformGameScoreClient.submitScore(
       {
         playerAddress,
         scoreData: {
@@ -189,15 +203,48 @@ export const POST = withApiHandler(
       }
     }
 
-    if (!result.success) {
+    if (!result.success && !scoreAlreadyOnChain(result.error || '')) {
       throw new PlatformError(
         PlatformErrorCode.TRANSACTION_FAILED,
         result.error || 'Score submission failed'
       );
     }
 
+    await commitPublicCopy('leaderboard', () =>
+      appendLeaderboardSubmission({
+      walletAddress: playerAddress,
+      playerAddress,
+      playerName: playerName ?? '',
+      timestamp: Date.now(),
+      sessionId: runId,
+      score: computed.score,
+      distance: computed.distance,
+      coins: computed.coins,
+      bossesDefeated: computed.bossesDefeated,
+      enemiesDefeated: computed.enemiesDefeated,
+      longestCoinStreak: computed.longestCoinStreak,
+    })
+    );
     recordScoreSubmit(playerAddress);
-    invalidatePlayerStatsCacheForAddress(playerAddress);
+    invalidateLeaderboardPublicCache();
+
+    const priorGames = typeof (result as { totalGames?: number }).totalGames === 'number'
+      ? (result as { totalGames: number }).totalGames
+      : null;
+    const playerCopy = {
+      stats: applyKnownStatsRun(
+        playerAddress,
+        {
+          score: computed.score,
+          distance: computed.distance,
+          coins: computed.coins,
+          bossesDefeated: computed.bossesDefeated,
+          enemiesDefeated: computed.enemiesDefeated,
+          longestCoinStreak: computed.longestCoinStreak,
+        },
+        { alreadyStored, priorTotalGames: priorGames }
+      ),
+    };
 
     // After successful score submission, check if badge operations are needed
     const badgeService = getBadgeService();
@@ -208,10 +255,23 @@ export const POST = withApiHandler(
       const hasBadge = soulRes.success && soulRes.hasBadge === true && Boolean(soulRes.badgeId);
 
       if (!hasBadge) {
-        // Player doesn't have badge - can mint
+        const totalGames = typeof (result as { totalGames?: number }).totalGames === 'number'
+          ? (result as { totalGames: number }).totalGames
+          : null;
+        let offerMintAfterScore = false;
+        if (totalGames != null) {
+          try {
+            const tierConfig = await getBadgeTierConfigFromPlatform(platformOptions);
+            offerMintAfterScore = gameCountHitsBadgeThreshold(totalGames, tierConfig?.thresholds);
+          } catch {
+            offerMintAfterScore = gameCountHitsBadgeThreshold(totalGames, null);
+          }
+        }
         badgeInfo = {
-          canMint: true,
+          canMint: totalGames != null && totalGames >= 1,
           hasBadge: false,
+          totalGames,
+          offerMintAfterScore,
         };
       } else {
         // Player has badge - check if upgrade is available (read-only); badgeId hint skips duplicate Shipyard lookup
@@ -258,11 +318,26 @@ export const POST = withApiHandler(
       message: 'Score submitted successfully. Admin wallet paid gas fees.',
       sessionId: sessionId || null, // Include sessionId in response for badge upgrade
       badge: badgeInfo,
+      playerCopy,
     };
   },
   {
     logRequest: true,
   }
 );
+
+const DEFAULT_BADGE_GAME_THRESHOLDS = [5, 15, 35, 75, 150];
+
+/** True when this recorded game lands on the first game or a configured badge tier. */
+function gameCountHitsBadgeThreshold(totalGames: number, configured: number[] | null | undefined): boolean {
+  if (!Number.isInteger(totalGames) || totalGames < 1) return false;
+  const hits = new Set<number>([1]);
+  const list = configured && configured.length ? configured : DEFAULT_BADGE_GAME_THRESHOLDS;
+  for (const value of list) {
+    const n = Number(value);
+    if (Number.isInteger(n) && n >= 1) hits.add(n);
+  }
+  return hits.has(totalGames);
+}
 
 

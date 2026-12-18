@@ -17,13 +17,13 @@ import {
   platformGameScoreClient,
 } from '@/lib/services/platform/client/platform-client';
 import { getBadgeService } from '@/lib/services/badge/core/badge-service';
+import { isZeroSuiAddress } from '@/lib/utils/sui-address';
 
 /**
  * GET /api/badges/[address]
  * Query player's badge information
  * 
  * Query params:
- *   ?contract=new|old  (default: new)
  *   ?includePendingUpgrade=1 — when player has a badge, also run upgrade eligibility (same logic as GET .../check-upgrade) in this request to avoid a second round trip.
  * 
  * Returns:
@@ -70,6 +70,10 @@ export const GET = withApiHandler(
       );
     }
     PlatformValidators.validateAddress(playerAddress);
+
+    if (isZeroSuiAddress(playerAddress)) {
+      return { success: true, hasBadge: false };
+    }
 
     // Shipyard: only Corridor + API key; platform derives ecosystem/app from the cap
     const platformOptions = buildPlatformCallOptions(request, undefined);
@@ -160,6 +164,7 @@ export const GET = withApiHandler(
           gamesPlayed: gamesPlayedForBody,
           mintDate: chainBadge?.mintDate ?? 0,
           lastUpdated: chainBadge?.lastUpdated ?? 0,
+          ...(chainBadge?.name ? { name: chainBadge.name } : {}),
           discounts,
         },
       };
@@ -189,6 +194,7 @@ export const GET = withApiHandler(
         gamesPlayed: gamesPlayedForBody,
         mintDate: chainBadge?.mintDate ?? 0,
         lastUpdated: chainBadge?.lastUpdated ?? 0,
+        ...(chainBadge?.name ? { name: chainBadge.name } : {}),
         discounts,
       },
     };

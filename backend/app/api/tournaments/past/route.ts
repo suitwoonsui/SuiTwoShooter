@@ -5,7 +5,8 @@
 import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler } from '@/lib/api/api-handler';
-import { getTournamentService } from '@/lib/services/tournament/core/tournament-service';
+import { getOrLoadTournamentsPublicList } from '@/lib/cache/public-nonuser-data-cache';
+import { getTournamentService, type Tournament } from '@/lib/services/tournament/core/tournament-service';
 
 // Handle CORS preflight
 export async function OPTIONS(request: NextRequest) {
@@ -24,8 +25,8 @@ export const GET = withApiHandler(
     // Handle missing configuration gracefully
     let tournaments = [];
     try {
-      const tournamentService = getTournamentService();
-      tournaments = await tournamentService.getPastTournaments(limit);
+      const stored = await getOrLoadTournamentsPublicList('ended');
+      tournaments = stored.tournaments.slice(0, limit) as Tournament[];
     } catch (error) {
       // If tournament registry is not configured, return empty array instead of error
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';

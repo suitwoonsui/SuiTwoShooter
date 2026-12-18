@@ -20,12 +20,78 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
 
 log.info('BADGE UI MODALS', 'Badge UI modals module loaded');
 
+var BADGE_TIER_OFFERS = [
+  { name: 'Standard', games: 1, store: 0, gameplay: 0 },
+  { name: 'Common', games: 5, store: 5, gameplay: 0 },
+  { name: 'Uncommon', games: 15, store: 10, gameplay: 5 },
+  { name: 'Rare', games: 35, store: 15, gameplay: 10 },
+  { name: 'Epic', games: 75, store: 20, gameplay: 15 },
+  { name: 'Legendary', games: 150, store: 25, gameplay: 20 },
+];
+
+var BADGE_MINT_BUTTON_LABEL = 'Mint badge · $0.10 in SUI';
+var BADGE_UPGRADE_BUTTON_LABEL = 'Upgrade badge · $0.10 in SUI';
+
+function badgeOfferPercents(tier, discounts) {
+  if (discounts && typeof discounts === 'object') {
+    return {
+      store: Number(discounts.store) || 0,
+      gameplay: Number(discounts.gameplay) || 0,
+    };
+  }
+  return BADGE_TIER_OFFERS[tier] || { store: 0, gameplay: 0 };
+}
+
+function badgeRewardLine(store, gameplay) {
+  const rewards = [];
+  if (store > 0) rewards.push(`${store}% off the store`);
+  if (gameplay > 0) rewards.push(`${gameplay}% off game starts`);
+  return rewards.join(' and ');
+}
+
+function badgeNextReward(tier) {
+  const next = BADGE_TIER_OFFERS[(Number(tier) || 0) + 1];
+  if (!next) return '';
+  const reward = badgeRewardLine(next.store, next.gameplay);
+  return reward
+    ? `Play ${next.games} games to reach ${next.name}: ${reward}.`
+    : `Play ${next.games} games to reach ${next.name}.`;
+}
+
+function badgeMintHeadline(reason) {
+  return reason === 'first-game' ? 'Your first game is done.' : 'Mint your badge';
+}
+
+function bindBadgeOverlayDismiss(modal, onDismiss) {
+  if (!modal || modal.dataset.dismissBound === '1') return;
+  modal.dataset.dismissBound = '1';
+  modal.addEventListener('click', (event) => {
+    if (event.target !== modal) return;
+    onDismiss(event);
+  });
+}
+
 /**
  * Show badge minting modal (after first game)
  * @param {Object} badgePreview - Badge preview data (optional)
  */
-async function showBadgeMintingModal(badgePreview = null) {
+async function showBadgeMintingModal(badgePreview = null, options = null) {
     log.debug('BADGE MODALS', 'Showing badge minting modal');
+  const reason = options && options.reason === 'first-game' ? 'first-game' : 'menu';
+  if (reason !== 'first-game') {
+    const address = (typeof GameDataState !== 'undefined' && GameDataState.walletAddress)
+      || (window.walletAPIInstance && window.walletAPIInstance.isConnected && window.walletAPIInstance.isConnected()
+        ? window.walletAPIInstance.getAddress()
+        : null);
+    const played = typeof window.walletHasRecordedGame === 'function'
+      ? await window.walletHasRecordedGame(address)
+      : false;
+    if (!played) {
+      log.debug('BADGE MODALS', 'Mint hidden until a game is recorded', { address });
+      return;
+    }
+  }
+  const headline = badgeMintHeadline(reason);
   
   // Notify flow controller
   if (typeof GameDataFlow !== 'undefined' && GameDataFlow && typeof GameDataFlow.onBadgeModalShown === 'function') {
@@ -37,6 +103,8 @@ async function showBadgeMintingModal(badgePreview = null) {
   // Check if modal already exists
   let modal = document.getElementById('badgeMintingModal');
   if (modal) {
+    const title = modal.querySelector('#badgeMintTitle');
+    if (title) title.textContent = headline;
     modal.classList.add('badge-modal-visible');
     modal.classList.remove('badge-modal-hidden');
     if (window.BadgeUIService) {
@@ -62,50 +130,29 @@ async function showBadgeMintingModal(badgePreview = null) {
   modal.innerHTML = `
     <div class="badge-modal-content">
       <div class="badge-modal-header">
-        <h2>🎉 Congratulations!</h2>
-        <p class="badge-modal-subtitle">You've completed your first game!</p>
+        <h2 id="badgeMintTitle">${headline}</h2>
       </div>
-      
       <div class="badge-modal-body">
-        <div class="badge-preview-container">
-          ${badgePreview && badgePreview.imageData 
-            ? `<img src="data:image/webp;base64,${typeof window.arrayBufferToBase64 === 'function' ? window.arrayBufferToBase64(badgePreview.imageData) : ''}" alt="Badge Preview" class="badge-preview-image" />`
-            : `<img src="${badgeImageUrl}" alt="${tierName} Badge" class="badge-preview-image" onerror="this.onerror=null; this.style.display='none'; this.nextElementSibling.style.display='block';" />
-               <div class="badge-preview-placeholder" style="display: none;">🎖️</div>`
-          }
-          <p class="badge-tier-name">${tierName} Badge</p>
-        </div>
-        
-        <div class="badge-info-section">
-          <h3>What is this badge?</h3>
-          <p>This is your <strong>Early Supporter Badge</strong> - a special soulbound NFT that represents your dedication as an early player of SuiTwo.</p>
-          
-          <h3>✨ Perks:</h3>
-          <ul class="badge-perks-list">
-            <li>🎁 <strong>Store Discounts</strong> - Save on premium items</li>
-            <li>🎮 <strong>Gameplay Discounts</strong> - Reduced costs to start games</li>
-            <li>📈 <strong>Evolves with You</strong> - Your badge upgrades as you play more games</li>
-            <li>🔒 <strong>Soulbound</strong> - This badge is permanently bound to your wallet and cannot be transferred or sold</li>
-          </ul>
-          
-          <div class="badge-soulbound-notice">
-            <strong>🔒 Soulbound Badge:</strong> This NFT is permanently linked to your wallet. It cannot be transferred, sold, or traded. It's yours forever!
+        <div class="badge-offer">
+          <div class="badge-offer-preview">
+            ${badgePreview && badgePreview.imageData
+              ? `<img src="data:image/webp;base64,${typeof window.arrayBufferToBase64 === 'function' ? window.arrayBufferToBase64(badgePreview.imageData) : ''}" alt="${tierName} badge" class="badge-preview-image" />`
+              : `<img src="${badgeImageUrl}" alt="${tierName} badge" class="badge-preview-image" onerror="this.onerror=null; this.style.display='none'; this.nextElementSibling.style.display='block';" />
+                 <div class="badge-preview-placeholder" style="display: none;">🎖️</div>`
+            }
+            <p class="badge-tier-name">${tierName}</p>
+          </div>
+          <div class="badge-offer-copy">
+            <p class="badge-offer-soul">Soulbound. It stays in this wallet.</p>
+            <p class="badge-next-reward">${badgeNextReward(0)}</p>
+            <p class="badge-offer-quiet">Standard has no discount yet.</p>
           </div>
         </div>
-        
-        <div class="badge-cost-info">
-          <p><strong>Minting Fee:</strong> $0.10 USD (paid in SUI)</p>
-          <p class="badge-cost-note">Plus network gas fees (~$0.01)</p>
-        </div>
       </div>
-      
       <div class="badge-modal-actions">
-        <button id="badgeMintBtn" class="badge-btn badge-btn-primary">
-          Mint Badge ($0.10)
-        </button>
-        <button id="badgeMaybeLaterBtn" class="badge-btn badge-btn-secondary">
-          Maybe Later
-        </button>
+        <button id="badgeMintBtn" class="badge-btn badge-btn-primary">${BADGE_MINT_BUTTON_LABEL}</button>
+        <p class="badge-cost-note">Plus network gas, about $0.01.</p>
+        <button type="button" id="badgeMaybeLaterBtn" class="badge-later">Maybe later</button>
       </div>
     </div>
   `;
@@ -124,6 +171,7 @@ async function showBadgeMintingModal(badgePreview = null) {
   }
   if (typeof window.handleBadgeMaybeLater === 'function') {
     document.getElementById('badgeMaybeLaterBtn').addEventListener('click', window.handleBadgeMaybeLater);
+    bindBadgeOverlayDismiss(modal, () => window.handleBadgeMaybeLater());
   }
   
   if (window.BadgeUIService) {
@@ -174,86 +222,51 @@ async function showTierUpgradeModal(upgradeData) {
   
   // Different messages based on context
   const isStoreContext = context === 'store';
-  const headerTitle = isStoreContext 
-    ? '💰 Unlock Exclusive Store Savings!'
-    : '🎉 Badge Upgrade Available!';
-  const headerSubtitle = isStoreContext
-    ? `Upgrade to ${newTierName} and save ${discounts.store > 0 ? discounts.store + '%' : 'big'} on every purchase!`
-    : `Your badge can evolve to ${newTierName}!`;
-  const introText = isStoreContext
-    ? `<p class="badge-upgrade-intro">🎯 <strong>Perfect timing!</strong> Upgrade your badge now and instantly unlock <strong>${discounts.store}% off</strong> on everything in the store. Your savings start immediately!</p>`
-    : '';
-  const benefitsTitle = isStoreContext
-    ? '💎 Upgrade Benefits:'
-    : '✨ New Benefits:';
-  const storeDiscountEmphasis = isStoreContext && discounts.store > 0
-    ? `<li class="badge-perk-highlight">🎁 <strong>${discounts.store}% Store Discount:</strong> Save on every item you buy - applies instantly after upgrade!</li>`
-    : discounts.store > 0 
-      ? `<li>🎁 <strong>Store Discount:</strong> ${discounts.store}% off all purchases</li>`
-      : '';
+  const offer = badgeOfferPercents(newTier, discounts);
+  const rewardLine = badgeRewardLine(offer.store, offer.gameplay);
+  const headerTitle = isStoreContext ? 'Upgrade your badge' : `Your badge can reach ${newTierName}.`;
+  const laterLabel = isStoreContext ? 'Continue to store' : 'Maybe later';
+  const previewMarkup = (() => {
+    if (imageData) {
+      return `<img src="data:image/webp;base64,${typeof window.arrayBufferToBase64 === 'function' ? window.arrayBufferToBase64(imageData) : ''}" alt="${newTierName} badge" class="badge-preview-image" />`;
+    }
+    const badgeBase = window.GAME_CONFIG?.BADGE_IMAGE_BASE_URL || window.location?.origin || '';
+    const baseUrl = badgeBase.replace(/\/api\/?$/, '');
+    const imageUrl = typeof window.constructBadgeImageUrl === 'function'
+      ? window.constructBadgeImageUrl(newTier)
+      : baseUrl ? `${baseUrl}/Badges/${newTierName}.webp` : '';
+    const fallbackUrl = typeof window.constructBadgeImageUrl === 'function'
+      ? window.constructBadgeImageUrl(0)
+      : baseUrl ? `${baseUrl}/Badges/Standard.webp` : '';
+    return `<img src="${imageUrl}" alt="${newTierName} badge" class="badge-preview-image" onerror="this.onerror=null; this.src='${fallbackUrl}';" />`;
+  })();
 
   modal.innerHTML = `
     <div class="badge-modal-content">
       <div class="badge-modal-header">
         <h2>${headerTitle}</h2>
-        <p class="badge-modal-subtitle">${headerSubtitle}</p>
       </div>
-      
       <div class="badge-modal-body">
-        <div class="badge-preview-container">
-          ${(() => {
-            // Try to show badge image from URL (new flow) or base64 (old flow)
-            if (imageData) {
-              // Old flow: base64 image data
-              return `<img src="data:image/webp;base64,${typeof window.arrayBufferToBase64 === 'function' ? window.arrayBufferToBase64(imageData) : ''}" alt="Badge Preview" class="badge-preview-image" />`;
-            } else {
-              // New flow: construct image URL from tier name - served from frontend origin
-              const badgeBase = window.GAME_CONFIG?.BADGE_IMAGE_BASE_URL || window.location?.origin || '';
-              const baseUrl = badgeBase.replace(/\/api\/?$/, '');
-              const imageUrl = typeof window.constructBadgeImageUrl === 'function'
-                ? window.constructBadgeImageUrl(newTier)
-                : baseUrl ? `${baseUrl}/Badges/${newTierName}.webp` : '';
-              const fallbackUrl = typeof window.constructBadgeImageUrl === 'function'
-                ? window.constructBadgeImageUrl(0)
-                : baseUrl ? `${baseUrl}/Badges/Standard.webp` : '';
-              return `<img src="${imageUrl}" alt="Badge Preview" class="badge-preview-image" onerror="this.onerror=null; this.src='${fallbackUrl}';" />`;
-            }
-          })()}
-          <p class="badge-tier-name">${newTierName} Badge</p>
-        </div>
-        
-        <div class="badge-upgrade-info">
-          ${introText}
-          <p><strong>Upgrade from:</strong> ${oldTierName} → ${newTierName}</p>
-          
-          <h3>${benefitsTitle}</h3>
-          <ul class="badge-perks-list">
-            ${storeDiscountEmphasis}
-            ${discounts.gameplay > 0 ? `<li>🎮 <strong>Gameplay Discount:</strong> ${discounts.gameplay}% off game start costs</li>` : ''}
-          </ul>
-          
-          ${needsTransaction ? `
-            <div class="badge-cost-info">
-              <p><strong>Upgrade Fee:</strong> $0.10 USD (paid in SUI)</p>
-              <p class="badge-cost-note">Plus network gas fees (~$0.01)</p>
-              ${isStoreContext ? `<p class="badge-cost-highlight">💡 <strong>Tip:</strong> The discount you'll save will quickly pay for this upgrade!</p>` : ''}
-            </div>
-          ` : ''}
+        <div class="badge-offer">
+          <div class="badge-offer-preview">
+            ${previewMarkup}
+            <p class="badge-tier-name">${newTierName}</p>
+          </div>
+          <div class="badge-offer-copy">
+            <p class="badge-offer-soul">${oldTierName} to ${newTierName}.</p>
+            ${rewardLine
+              ? `<p class="badge-next-reward">${rewardLine}.</p>`
+              : `<p class="badge-offer-quiet">No discount at this tier yet.</p>`}
+          </div>
         </div>
       </div>
-      
       <div class="badge-modal-actions">
         ${needsTransaction ? `
-          <button id="badgeUpgradeBtn" class="badge-btn badge-btn-primary">
-            ${isStoreContext ? `Upgrade & Save ${discounts.store > 0 ? discounts.store + '%' : 'Now'} ($0.10)` : 'Upgrade Badge ($0.10)'}
-          </button>
-          <button id="badgeUpgradeLaterBtn" class="badge-btn badge-btn-secondary">
-            ${isStoreContext ? 'Continue to Store' : 'Maybe Later'}
-          </button>
+          <button id="badgeUpgradeBtn" class="badge-btn badge-btn-primary">${BADGE_UPGRADE_BUTTON_LABEL}</button>
+          <p class="badge-cost-note">Plus network gas, about $0.01.</p>
+          <button type="button" id="badgeUpgradeLaterBtn" class="badge-later">${laterLabel}</button>
         ` : `
-          <button id="badgeUpgradeCloseBtn" class="badge-btn badge-btn-primary">
-            Awesome!
-          </button>
+          <button type="button" id="badgeUpgradeCloseBtn" class="badge-later">Close</button>
         `}
       </div>
     </div>
@@ -267,16 +280,29 @@ async function showTierUpgradeModal(upgradeData) {
     document.body.appendChild(modal);
   }
 
-  // Add event listeners
+  const declineUpgrade = (event) => {
+    if (event) {
+      event.stopPropagation();
+      event.preventDefault();
+    }
+    if (typeof GameDataState !== 'undefined' && GameDataState.setSkipUpgradeCheck) {
+      GameDataState.setSkipUpgradeCheck(true);
+    }
+    hideBadgeModal('badgeUpgradeModal');
+    setTimeout(() => {
+      if (onUpgradeComplete && typeof onUpgradeComplete === 'function') {
+        onUpgradeComplete(false);
+      }
+    }, 100);
+  };
+
   if (needsTransaction) {
     document.getElementById('badgeUpgradeBtn').addEventListener('click', () => {
-      // Use new flow if badgeId, newTier, and sessionId are available
       if (badgeId && newTier !== undefined && sessionId) {
         if (typeof window.handleBadgeUpgrade === 'function') {
           window.handleBadgeUpgrade({ badgeId, newTier, sessionId }, onUpgradeComplete);
         }
       } else if (transactionData) {
-        // Fallback to old flow for backward compatibility
         if (typeof window.handleBadgeUpgrade === 'function') {
           window.handleBadgeUpgrade(transactionData, onUpgradeComplete);
         }
@@ -287,46 +313,11 @@ async function showTierUpgradeModal(upgradeData) {
         }
       }
     });
-    document.getElementById('badgeUpgradeLaterBtn').addEventListener('click', (event) => {
-      // Prevent event from bubbling up to avoid triggering store modal's click-outside handler
-      event.stopPropagation();
-      event.preventDefault();
-      
-      // Set flag to skip upgrade check on next reload
-      if (typeof GameDataState !== 'undefined' && GameDataState.setSkipUpgradeCheck) {
-        GameDataState.setSkipUpgradeCheck(true);
-        log.debug('⏭️ [BADGE MODALS] User clicked "Maybe Later" - will skip upgrade check on next reload');
-      }
-      hideBadgeModal('badgeUpgradeModal');
-      
-      // Small delay before calling callback to ensure modal is fully closed and click events have settled
-      setTimeout(() => {
-        // If callback provided and user declined, we can still call it (e.g., to show store)
-        if (onUpgradeComplete && typeof onUpgradeComplete === 'function') {
-          onUpgradeComplete(false); // false = upgrade declined
-        }
-      }, 100);
-    });
+    document.getElementById('badgeUpgradeLaterBtn').addEventListener('click', declineUpgrade);
+    bindBadgeOverlayDismiss(modal, declineUpgrade);
   } else {
-    document.getElementById('badgeUpgradeCloseBtn').addEventListener('click', (event) => {
-      // Prevent event from bubbling up to avoid triggering store modal's click-outside handler
-      event.stopPropagation();
-      event.preventDefault();
-      
-      // Set flag to skip upgrade check on next reload
-      if (typeof GameDataState !== 'undefined' && GameDataState.setSkipUpgradeCheck) {
-        GameDataState.setSkipUpgradeCheck(true);
-        log.debug('⏭️ [BADGE MODALS] User closed upgrade modal - will skip upgrade check on next reload');
-      }
-      hideBadgeModal('badgeUpgradeModal');
-      
-      // Small delay before calling callback to ensure modal is fully closed and click events have settled
-      setTimeout(() => {
-        if (onUpgradeComplete && typeof onUpgradeComplete === 'function') {
-          onUpgradeComplete(false);
-        }
-      }, 100);
-    });
+    document.getElementById('badgeUpgradeCloseBtn').addEventListener('click', declineUpgrade);
+    bindBadgeOverlayDismiss(modal, declineUpgrade);
   }
   
   if (window.BadgeUIService) {

@@ -11,8 +11,9 @@ interface UseWalletDiscoveryProps {
   connectedAddress: string | null;
   adminAddress: string | null;
   discoveryType: 'inventory' | 'stats' | 'game-pass' | 'badges' | 'milestones' | 'insignia';
+  /** Wording for empty-search alerts. Defaults to the discovery type. */
+  discoveryLabel?: string;
   checkWalletExists: (address: string) => Promise<boolean>;
-  contract?: 'new' | 'old';
   onWalletsDiscovered?: (wallets: string[]) => void;
   onWalletExpanded?: (address: string) => void;
 }
@@ -22,8 +23,8 @@ export function useWalletDiscovery({
   connectedAddress,
   adminAddress,
   discoveryType,
+  discoveryLabel,
   checkWalletExists,
-  contract,
   onWalletsDiscovered,
   onWalletExpanded,
 }: UseWalletDiscoveryProps) {
@@ -46,13 +47,12 @@ export function useWalletDiscovery({
       isAdminWalletConnected,
       connectedAddress,
       adminAddress,
-      contract,
     });
 
     if (result.success && result.wallets) {
       setDiscoveredWallets(result.wallets);
       if (result.wallets.length === 0) {
-        alert(`No wallets with ${discoveryType} found.`);
+        alert(`No wallets with ${discoveryLabel ?? discoveryType} found.`);
       }
       onWalletsDiscovered?.(result.wallets);
     } else {
@@ -127,7 +127,7 @@ export function useWalletDiscovery({
         } else if (allowAddByAddress) {
           alert('Invalid wallet address format. Sui addresses should start with 0x and be 66 characters long.');
         } else {
-          alert(`No ${discoveryType} found for this wallet address.`);
+          alert(`No ${discoveryLabel ?? discoveryType} found for this wallet address.`);
         }
       }
     } catch (error) {

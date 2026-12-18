@@ -23,9 +23,10 @@ interface CreditManagementProps {
 
 interface PlayerInfo {
   address: string;
-  gamesRemaining: number;
+  gamesRemaining?: number;
   isActive: boolean;
   packType?: number;
+  holdingsObjectIds?: string[];
 }
 
 export function CreditManagement({
@@ -367,9 +368,9 @@ export function CreditManagement({
               <thead>
                 <tr style={{ borderBottom: `2px solid ${styles.border}` }}>
                   <th style={{ padding: '0.5rem', textAlign: 'left', color: styles.text }}>Address</th>
-                  <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Credits</th>
+                  <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Bags</th>
                   <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Status</th>
-                  <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Pack Type</th>
+                  <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Active</th>
                   <th style={{ padding: '0.5rem', textAlign: 'center', color: styles.text }}>Actions</th>
                 </tr>
               </thead>
@@ -380,13 +381,13 @@ export function CreditManagement({
                       <CopyableAddress value={player.address} styles={styles} compact />
                     </td>
                     <td style={{ padding: '0.5rem', textAlign: 'center', color: styles.text, fontWeight: 'bold' }}>
-                      {player.gamesRemaining}
+                      {player.holdingsObjectIds?.length ?? '—'}
                     </td>
                     <td style={{ padding: '0.5rem', textAlign: 'center', color: player.isActive ? styles.textSuccess : styles.textSecondary }}>
                       {player.isActive ? '✅ Active' : '❌ Inactive'}
                     </td>
                     <td style={{ padding: '0.5rem', textAlign: 'center', color: styles.textSecondary }}>
-                      {player.packType !== undefined ? player.packType : 'N/A'}
+                      {player.isActive ? 'Yes' : 'No'}
                     </td>
                     <td style={{ padding: '0.5rem', textAlign: 'center' }}>
                       <button

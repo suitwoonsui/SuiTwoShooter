@@ -17,6 +17,7 @@ import {
   buildShipyardIssueSoulboundMintPermit,
   buildShipyardMintSoulboundWithPermit,
   findSoulboundMintPermitCreatedObjectId,
+  findSoulboundNftCreatedObjectId,
   buildShipyardBadgeUpgrade,
   getBadgeTierConfigFromPlatform,
   getPlatformBackendUrl,
@@ -32,8 +33,27 @@ import {
   type BadgeTierConfig,
 } from '@/lib/services/platform/client/platform-client';
 import { BadgeImages } from '@/lib/services/badge/images/badge-images';
+import { ensureInsigniaTierMatchesBadge } from '@/lib/services/insignia/insignia-sync';
 import * as fs from 'fs';
 import * as path from 'path';
+
+/** Move u64 as a JSON number, decimal string, or little-endian byte list. */
+function readMoveU64(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    const n = Number(value);
+    return n > 0 ? n : 0;
+  }
+  if (!Array.isArray(value)) return 0;
+  let n = 0n;
+  for (let i = 0; i < value.length && i < 8; i++) {
+    const b = Number(value[i]);
+    if (!Number.isFinite(b)) return 0;
+    n += BigInt(b & 0xff) << BigInt(8 * i);
+  }
+  const out = Number(n);
+  return Number.isFinite(out) && out > 0 ? out : 0;
+}
 
 /** Stored in BadgeRequestCache when Shipyard reports no badge (distinct from cache miss). */
 const CACHED_GET_BADGE_NO_BADGE = { __cachedNoBadge: true as const };
@@ -130,29 +150,34 @@ export class BadgeService {
     return tier;
   }
 
-  /** Parse tier from Shipyard NFT object (content.fields.attributes or display). Default 0 if missing. */
-  private parseTierFromNftObject(obj: unknown): number {
+  /** Read tier, name, and created_at from a Shipyard NFT object. created_at is epoch ms. */
+  private parseNftDetails(obj: unknown): { tier: number; name: string; createdAtMs: number } {
+    let tier = 0;
+    let name = '';
+    let createdAtMs = 0;
     try {
       const o = obj as { data?: { content?: Record<string, unknown>; display?: Record<string, unknown> }; content?: Record<string, unknown>; display?: Record<string, unknown> };
       const data = o?.data ?? o;
       const content = (data?.content ?? data) as { fields?: Record<string, unknown> } | undefined;
       const fields = content?.fields;
-      if (fields && typeof fields.attributes !== 'undefined') {
-        const att = fields.attributes;
-        if (typeof att === 'object' && att !== null && 'tier' in att) {
-          const t = (att as { tier: unknown }).tier;
-          if (typeof t === 'number' && Number.isInteger(t) && t >= 0) return t;
+      if (fields) {
+        if (typeof fields.name === 'string') name = fields.name;
+        createdAtMs = readMoveU64(fields.created_at);
+        if (typeof fields.attributes === 'object' && fields.attributes !== null && 'tier' in fields.attributes) {
+          const t = (fields.attributes as { tier: unknown }).tier;
+          if (typeof t === 'number' && Number.isInteger(t) && t >= 0) tier = t;
         }
       }
       const display = (data?.display ?? o?.display) as Record<string, unknown> | undefined;
-      if (display?.attributes && typeof display.attributes === 'object' && display.attributes !== null && 'tier' in display.attributes) {
+      if (tier === 0 && display?.attributes && typeof display.attributes === 'object' && display.attributes !== null && 'tier' in display.attributes) {
         const t = (display.attributes as { tier: unknown }).tier;
-        if (typeof t === 'number' && Number.isInteger(t) && t >= 0) return t;
+        if (typeof t === 'number' && Number.isInteger(t) && t >= 0) tier = t;
       }
+      if (!name && typeof display?.name === 'string') name = display.name;
     } catch {
-      // ignore
+      // keep defaults
     }
-    return 0;
+    return { tier, name, createdAtMs };
   }
 
   /** Get badge tier metadata for Shipyard upgrade (from Helm config or fallback). */
@@ -183,6 +208,7 @@ export class BadgeService {
     mintDate: number;
     lastUpdated: number;
     imageUrl?: string;
+    name?: string;
   } | null> {
     const addr = playerAddress.trim();
     if (!options?.shipyardResult) {
@@ -203,6 +229,7 @@ export class BadgeService {
           mintDate: number;
           lastUpdated: number;
           imageUrl?: string;
+          name?: string;
         };
       }
     }
@@ -225,18 +252,26 @@ export class BadgeService {
       return null;
     }
     let tier = 0;
+    let name = '';
+    let createdAtMs = 0;
     try {
       const obj = await platformSonarClient.getObject(badgeId, { showContent: true, showDisplay: true });
-      if (obj) tier = this.parseTierFromNftObject(obj);
+      if (obj) {
+        const details = this.parseNftDetails(obj);
+        tier = details.tier;
+        name = details.name;
+        createdAtMs = details.createdAtMs;
+      }
     } catch {
-      // keep tier 0
+      // keep defaults
     }
     const row = {
       badgeId,
       tier,
       gamesPlayed: 0,
-      mintDate: 0,
+      mintDate: createdAtMs,
       lastUpdated: 0,
+      ...(name ? { name } : {}),
     };
     if (!options?.shipyardResult) {
       this.requestCache.set(addr, row);
@@ -389,6 +424,13 @@ export class BadgeService {
     return { success: true, transaction: mintRes.transaction };
   }
 
+  /** Standard badge is earned by a recorded regular game. totalGames comes from Hydroscope. */
+  async hasRecordedGame(playerAddress: string): Promise<boolean> {
+    const stats = await platformGameScoreClient.getPlayerStats(playerAddress);
+    const totalGames = Number(stats?.totalGames);
+    return stats?.success === true && Number.isFinite(totalGames) && totalGames >= 1;
+  }
+
   /**
    * Build mint badge transaction for the **player** to sign: server issues `SoulboundMintPermit` (game admin signs once on-chain),
    * then returns the **consume-permit** mint PTB. Player submits that via channel/execute.
@@ -399,6 +441,9 @@ export class BadgeService {
     error?: string;
   }> {
     try {
+      if (!(await this.hasRecordedGame(playerAddress))) {
+        return { success: false, error: 'Play a game before minting a badge' };
+      }
       const collectionId = getDefaultBadgeCollectionId(getEcosystemIdFromEnv());
       const badgeName = process.env.BADGE_NFT_NAME?.trim() || 'SuiTwo Player Badge';
       const imageUrl = (process.env.BADGE_NFT_IMAGE_URL?.trim() || 'https://example.com/badges/standard.webp') || 'https://example.com/badges/standard.webp';
@@ -423,6 +468,9 @@ export class BadgeService {
   async executeMintBadgeAsAdmin(grantTargetPlayerAddress: string, tier: number = 0): Promise<{
     success: boolean;
     digest?: string;
+    badgeId?: string;
+    insigniaSynced?: boolean;
+    insigniaError?: string;
     error?: string;
   }> {
     try {
@@ -481,7 +529,21 @@ export class BadgeService {
       );
       if (!exec.success) return { success: false, error: exec.error ?? 'Execute failed' };
       this.invalidateCache(adminAddress);
-      return { success: true, digest: exec.digest };
+      const badgeId =
+        findSoulboundNftCreatedObjectId(exec.objectChanges) ??
+        (await this.getBadge(adminAddress))?.badgeId ??
+        undefined;
+      const insignia = await ensureInsigniaTierMatchesBadge(adminAddress, tier, {
+        badgeObjectId: badgeId,
+        corridorCapabilityObjectId: getCorridorCapabilityObjectIdFromEnv() || undefined,
+      });
+      return {
+        success: true,
+        digest: exec.digest,
+        badgeId,
+        insigniaSynced: insignia.success === true,
+        ...(insignia.success ? {} : { insigniaError: insignia.error }),
+      };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }

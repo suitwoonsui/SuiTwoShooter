@@ -51,14 +51,15 @@ class ApiRequestCache {
     // Default TTL (30 seconds)
     this.defaultTTL = defaultTTL;
     
-    // Default TTLs by data type (user-mutable data relies on explicit invalidation; TTL is a safety net.)
+    // Wallet slices stay for the connection. A write updates them. They do not expire on a timer.
+    const session = Number.MAX_SAFE_INTEGER;
     this.ttlByType = {
-      inventory: 900000,     // 15 minutes (aligned with PlayerInventoryCache)
-      badge: 86400000,       // 24 hours (mint/upgrade invalidates badge:)
-      stats: 86400000,       // 24 hours (invalidated on game over / score pipeline)
-      leaderboard: 30000,    // 30 seconds (off-chain list; catch new submissions)
-      balance: 10000,        // 10 seconds
-      tournamentEntry: 15000 // 15 seconds (player mutable; explicit invalidation on enter/score)
+      inventory: session,
+      badge: session,
+      stats: session,
+      leaderboard: 30000,    // public board; the backend copy is the source
+      balance: session,
+      tournamentEntry: session
     };
   }
 

@@ -1,21 +1,20 @@
 // ==========================================
-// Browser-safe Sui JSON-RPC proxy (POST) with server-side failover.
-// Wallet module and token-balance-utils cannot call Mysten fullnodes from the browser (CORS + 503 on primary).
-// Query: ?network=testnet | mainnet
+// Compatibility shim: browser JSON-RPC method names → platform Sonar (gRPC).
+// Public Sui JSON-RPC is gone. New callers should use game /api/wallet/token-balance
+// or platform POST /api/sonar/batch. This route keeps a few read methods working
+// for leftover wallet/UI clients without talking to fullnode JSON-RPC.
 // ==========================================
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getCorsHeaders, handleCorsPreflight } from '@/lib/cors';
-import {
-  buildOrderedSuiRpcUrlsForNetwork,
-  parseSuiJsonRpcNetworkParam,
-} from '@/lib/rpc/ordered-sui-rpc-urls';
+import { platformSonarClient } from '@/lib/services/platform/client/platform-client';
 
-const UPSTREAM_TIMEOUT_MS = 28_000;
-
-function shouldTryNextUpstream(status: number): boolean {
-  return status === 502 || status === 503 || status === 504 || status === 429;
-}
+const ALLOWED = new Set([
+  'suix_getBalance',
+  'suix_getCoins',
+  'sui_getObject',
+  'sui_getTransactionBlock',
+]);
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -23,84 +22,67 @@ export async function OPTIONS(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const cors = getCorsHeaders(request);
-  const url = new URL(request.url);
-  const network = parseSuiJsonRpcNetworkParam(url.searchParams.get('network'));
-  const rpcUrls = buildOrderedSuiRpcUrlsForNetwork(network);
+  const headers = { ...cors, 'Content-Type': 'application/json' };
 
-  let bodyText: string;
+  let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: unknown };
   try {
-    bodyText = await request.text();
+    rpc = (await request.json()) as typeof rpc;
   } catch {
     return NextResponse.json(
       { jsonrpc: '2.0', error: { code: -32700, message: 'Invalid body' }, id: null },
-      { status: 400, headers: { ...cors, 'Content-Type': 'application/json' } }
+      { status: 400, headers }
     );
   }
 
-  if (!bodyText?.trim()) {
+  const id = rpc.id ?? null;
+  const method = typeof rpc.method === 'string' ? rpc.method : '';
+  const params = Array.isArray(rpc.params) ? rpc.params : [];
+
+  if (!ALLOWED.has(method)) {
     return NextResponse.json(
-      { jsonrpc: '2.0', error: { code: -32600, message: 'Empty body' }, id: null },
-      { status: 400, headers: { ...cors, 'Content-Type': 'application/json' } }
+      {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32601,
+          message:
+            'JSON-RPC on public fullnodes is gone. Use game /api/wallet/token-balance or platform Sonar (POST /api/sonar/batch).',
+        },
+      },
+      { status: 410, headers }
     );
   }
 
-  let lastStatus = 502;
-  let lastBody: string | null = null;
-
-  for (let i = 0; i < rpcUrls.length; i++) {
-    const rpcUrl = rpcUrls[i];
-    try {
-      const upstream = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: bodyText,
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-      });
-
-      const text = await upstream.text();
-      if (!upstream.ok && shouldTryNextUpstream(upstream.status) && i < rpcUrls.length - 1) {
-        lastStatus = upstream.status;
-        lastBody = text;
-        console.warn('[sui-json-rpc] upstream transient error; failing over', {
-          network,
-          status: upstream.status,
-          rpcUrl,
-          next: rpcUrls[i + 1],
-        });
-        continue;
-      }
-
-      return new NextResponse(text, {
-        status: upstream.status,
-        headers: {
-          ...cors,
-          'Content-Type': upstream.headers.get('Content-Type') || 'application/json',
-        },
-      });
-    } catch (err) {
-      if (i < rpcUrls.length - 1) {
-        console.warn('[sui-json-rpc] upstream fetch failed; failing over', {
-          network,
-          rpcUrl,
-          next: rpcUrls[i + 1],
-          message: err instanceof Error ? err.message : String(err),
-        });
-        continue;
-      }
-      lastStatus = 502;
-      lastBody = JSON.stringify({
-        jsonrpc: '2.0',
-        error: {
-          code: -32000,
-          message: err instanceof Error ? err.message : 'All Sui RPC endpoints failed',
-        },
-        id: null,
-      });
+  try {
+    let result: unknown;
+    if (method === 'suix_getBalance') {
+      const owner = String(params[0] ?? '');
+      const coinType = typeof params[1] === 'string' ? params[1] : undefined;
+      result = await platformSonarClient.getBalance({ owner, coinType });
+    } else if (method === 'suix_getCoins') {
+      const owner = String(params[0] ?? '');
+      const coinType = typeof params[1] === 'string' ? params[1] : undefined;
+      const cursor = typeof params[2] === 'string' ? params[2] : undefined;
+      const limit = typeof params[3] === 'number' ? params[3] : 50;
+      result = await platformSonarClient.getCoins({ owner, coinType, cursor, limit });
+    } else if (method === 'sui_getObject') {
+      const objectId = String(params[0] ?? '');
+      const options = params[1] && typeof params[1] === 'object' ? (params[1] as Record<string, boolean>) : { showContent: true };
+      result = await platformSonarClient.getObject(objectId, options);
+    } else {
+      const digest = String(params[0] ?? '');
+      const options = params[1] && typeof params[1] === 'object' ? (params[1] as Record<string, unknown>) : { showEffects: true };
+      result = await platformSonarClient.getTransactionBlock({ digest, options });
     }
+    return NextResponse.json({ jsonrpc: '2.0', id, result }, { headers });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: err instanceof Error ? err.message : 'Sonar read failed' },
+      },
+      { status: 502, headers }
+    );
   }
-
-  return new NextResponse(lastBody || '{"error":"all endpoints failed"}', {
-    status: lastStatus,
-    headers: { ...cors, 'Content-Type': 'application/json' },
-  });
 }

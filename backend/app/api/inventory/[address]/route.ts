@@ -9,6 +9,7 @@ import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler, getAddressParam } from '@/lib/api/api-handler';
 import { platformInventoryClient, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import { isZeroSuiAddress } from '@/lib/utils/sui-address';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -24,14 +25,15 @@ export const GET = withApiHandler(
     context: { params: Promise<{ address: string }> }
   ) => {
     const address = await getAddressParam(context.params);
+    if (isZeroSuiAddress(address)) {
+      return { success: true, address, inventory: {} };
+    }
     const url = new URL(request.url);
-    const contract = url.searchParams.get('contract') || undefined;
     const debug = url.searchParams.get('debug') === '1';
     const result = await platformInventoryClient.getInventory(
       address,
       {
         ...(buildPlatformCallOptions(request) as Parameters<typeof platformInventoryClient.getInventory>[1]),
-        ...(contract ? { contract: contract as any } : {}),
         ...(debug ? { debug: true } : {}),
       }
     );

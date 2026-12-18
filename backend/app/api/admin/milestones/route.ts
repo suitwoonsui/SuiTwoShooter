@@ -117,6 +117,8 @@ export const POST = withApiHandler(
     if (!setRes?.success) {
       throw new PlatformError(PlatformErrorCode.UNKNOWN_ERROR, setRes?.error || 'Failed to update milestone definitions on platform.');
     }
+    const { replaceMilestoneDefinitionsPublicSnapshot } = await import('@/lib/cache/public-nonuser-data-cache');
+    await replaceMilestoneDefinitionsPublicSnapshot(request);
     return {
       success: true,
       message: `Milestone added to category ${category} (platform).`,

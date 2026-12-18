@@ -190,6 +190,18 @@ function updateItemCardsInventory(inventory) {
       const hasLevels = levels.length > 0;
       const key = hasLevels ? `${itemId}_${level}` : `${itemId}`;
       const quantity = inventory[key] || 0;
+
+      const ownedChip = container.querySelector('.store-item-owned');
+      if (ownedChip) {
+        if (quantity > 0) {
+          ownedChip.textContent = `×${quantity}`;
+          ownedChip.hidden = false;
+        } else {
+          ownedChip.textContent = '';
+          ownedChip.hidden = true;
+        }
+        return;
+      }
       
       console.log(`🔍 [STORE INVENTORY] Checking ${key}: quantity=${quantity}`);
       

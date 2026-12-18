@@ -170,9 +170,6 @@ function addMilestoneProgressToLeaderboard() {
          <button class="menu-btn" id="milestoneRefreshBtn" onclick="refreshMilestoneProgress()">
            <span class="btn-icon">🔄</span> Refresh
          </button>
-         <button class="menu-btn primary" onclick="hideLeaderboard()">
-           <span class="btn-icon">←</span> Back to Menu
-         </button>
        </div>
      `;
      leaderboardContent.appendChild(milestonesTabContent);
@@ -208,6 +205,11 @@ function getLeaderboardModalScope() {
    if (activeTab) {
      activeTab.classList.add('active');
      activeTab.setAttribute('aria-selected', 'true');
+   }
+
+   const roomTitle = document.getElementById('leaderboardRoomTitle');
+   if (roomTitle) {
+     roomTitle.textContent = tab === 'milestones' ? 'Milestones' : 'Leaderboard';
    }
 
    // Category label lives inside the leaderboard panel only (hidden with that panel on Milestones)
@@ -451,6 +453,18 @@ async function fetchMilestoneDefinitions() {
 /**
  * Get current milestone category
  */
+function setMilestoneCategoryByKey(type, key) {
+  const categories = MILESTONE_CATEGORIES[type] || [];
+  const index = categories.findIndex((category) => category.key === key);
+  if (index < 0) return;
+  window._milestoneCategoryIndex[type] = index;
+  if (typeof switchMilestoneSubTab === 'function') {
+    switchMilestoneSubTab(type);
+  } else {
+    updateMilestoneCategoryDisplay(type);
+  }
+}
+
 function getCurrentMilestoneCategory(type) {
   const categories = MILESTONE_CATEGORIES[type] || [];
   const index = window._milestoneCategoryIndex[type] || 0;
@@ -813,6 +827,9 @@ async function renderAllMilestoneCategories(
             <div class="milestone-category-name-wrapper">
               <span class="milestone-category-icon">${category.icon}</span>
               <h3 class="milestone-category-name">${category.name}</h3>
+              ${typeof window.milestoneHasLeaderboard === 'function' && window.milestoneHasLeaderboard(category.key)
+                ? `<button type="button" class="room-passage" onclick="jumpFromMilestonesToLeaderboard('${category.key}')">Ranks</button>`
+                : ''}
             </div>
             ${claimButtonHtml}
           </div>
@@ -972,7 +989,8 @@ async function handleMilestoneClaimSuccessUI(playerAddress, result, refreshSubTa
       message += `\n⚠️ Note: Rewards for ${affectedCount} milestone${affectedCount > 1 ? 's' : ''} could not be automatically distributed and will be processed separately.`;
     } else {
       if (totalCredits > 0) {
-        message += `\n💰 +${totalCredits} free credit${totalCredits > 1 ? 's' : ''}`;
+        const creditIcon = typeof storeIconForId === 'function' ? storeIconForId('credits') : '🪙';
+        message += `\n${creditIcon} +${totalCredits} free credit${totalCredits > 1 ? 's' : ''}`;
       }
       if (totalItems > 0) {
         message += `\n🎁 +${totalItems} item${totalItems > 1 ? 's' : ''}`;
@@ -1297,6 +1315,12 @@ async function updateClaimCountBadge(count = null, forceRefresh = false) {
  * Show a non-blocking notification that milestone rewards are available
  * @param {number} count - Number of eligible milestones
  */
+function openMilestonesFromNotice(event) {
+  if (event && event.target && event.target.closest && event.target.closest('.notification-close')) return;
+  if (typeof closeMilestoneNotification === 'function') closeMilestoneNotification();
+  if (typeof showMilestones === 'function') showMilestones();
+}
+
 function showMilestoneNotification(count) {
   log.debug('ACHIEVEMENT PROGRESS', 'showMilestoneNotification() called', { count });
   
@@ -1316,11 +1340,11 @@ function showMilestoneNotification(count) {
   notification.id = 'milestoneNotification';
   notification.className = 'milestone-notification';
   notification.innerHTML = `
-    <div class="milestone-notification-content">
+    <div class="milestone-notification-content" onclick="openMilestonesFromNotice(event)">
       <span class="notification-icon">🎁</span>
       <div class="notification-text">
         <strong>${count} Milestone Reward${count > 1 ? 's' : ''} Available!</strong>
-        <span>Check Leaderboard → Milestones to claim</span>
+        <span>Open Milestones to claim</span>
       </div>
       <button class="notification-close" onclick="closeMilestoneNotification()">×</button>
     </div>
@@ -1563,7 +1587,9 @@ function closeMilestoneNotification() {
    window.switchMilestoneTab = switchMilestoneTab;
    window.switchMilestoneSubTab = switchMilestoneSubTab;
  }
+ window.setMilestoneCategoryByKey = setMilestoneCategoryByKey;
  window.loadMilestoneProgress = loadMilestoneProgress;
+ window.openMilestonesFromNotice = openMilestonesFromNotice;
  window.refreshMilestoneProgress = refreshMilestoneProgress;
  window.claimMilestoneRewards = claimMilestoneRewards;
  window.claimAllMilestoneRewards = claimAllMilestoneRewards;

@@ -2,6 +2,20 @@
 // HOW TO PLAY MODAL - Enhanced with Tabs and Accordions
 // ==========================================
 
+function ensureHowToPlayHeader(contentContainer) {
+  if (!contentContainer || typeof window.roomHeaderHtml !== 'function') return;
+  const html = window.roomHeaderHtml({
+    className: 'instructions-header',
+    title: 'How to Play',
+    back: { label: 'Back to Menu', onclick: 'hideInstructions()' }
+  });
+  const existingHeader = contentContainer.querySelector('.instructions-header');
+  if (existingHeader) existingHeader.outerHTML = html;
+  else contentContainer.insertAdjacentHTML('afterbegin', html);
+}
+
+window.ensureHowToPlayHeader = ensureHowToPlayHeader;
+
 /**
  * Initialize the How to Play modal
  */
@@ -21,9 +35,9 @@ function initHowToPlayModal() {
   
   // Check if content is already generated
   if (contentContainer.dataset.contentGenerated !== 'true') {
-    // Get the existing header (we want to keep it)
+    ensureHowToPlayHeader(contentContainer);
     const existingHeader = contentContainer.querySelector('.instructions-header');
-    
+
     // Generate and inject content (without header - header already exists)
     if (typeof generateHowToPlayContent === 'function') {
       // Generate new content (tabs + content, no header)
@@ -37,14 +51,7 @@ function initHowToPlayModal() {
       if (existingHeader) {
         existingHeader.insertAdjacentHTML('afterend', newContent);
       } else {
-        // No header found, prepend header and add content
-        contentContainer.innerHTML = `
-          <div class="instructions-header">
-            <h2>📖 How to Play</h2>
-            <button class="close-btn" onclick="hideInstructions()">✕</button>
-          </div>
-          ${newContent}
-        `;
+        contentContainer.insertAdjacentHTML('beforeend', newContent);
       }
       
       contentContainer.dataset.contentGenerated = 'true';
@@ -1092,38 +1099,13 @@ function showHowToPlayContent(contentIndex) {
   
   state.currentContentIndex = contentIndex;
   
-  // Update active section button
-  const navContainer = document.getElementById('howToPlayContentSectionsNav');
-  if (navContainer) {
-    const sectionButtons = navContainer.querySelectorAll('.how-to-play-content-section-btn');
-    sectionButtons.forEach((btn, idx) => {
-      if (idx === contentIndex) {
-        btn.classList.add('active');
-        // Scroll active button into view
-        btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-      } else {
-        btn.classList.remove('active');
-      }
-    });
-  }
-  
-  // Hide all sections
   sections.forEach(section => {
-    section.style.display = 'none';
+    section.style.display = 'block';
   });
-  
-  // Show current section
-  const currentSection = sections[contentIndex];
-  if (currentSection) {
-    currentSection.style.display = 'block';
-    // Re-render canvas previews after section becomes visible
-    // This ensures canvases in hidden sections get rendered when their section is shown
-    requestAnimationFrame(() => {
-      setTimeout(() => renderProjectilePreviews(), 50);
-    });
-  }
-  
-  updateHowToPlayCarouselButtons();
+
+  requestAnimationFrame(() => {
+    setTimeout(() => renderProjectilePreviews(), 50);
+  });
 }
 
 /**

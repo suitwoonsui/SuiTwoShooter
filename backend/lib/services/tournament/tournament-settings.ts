@@ -17,6 +17,11 @@ const DEFAULT_GRACE_PERIOD_MS = 60 * 60 * 1000; // 1 hour
 export interface TournamentSettings {
   /** Grace period after tournament end before distribution is allowed / score submission is rejected (ms). */
   gracePeriodMs: number;
+  /**
+   * Percent (0–100) of the creation fee the app pays back to the creator when a tournament refunds.
+   * Unset means none of the creation fee is returned. The ante is always returned in full.
+   */
+  creationFeeRefundPercent?: number;
 }
 
 const SETTINGS_FILENAME = 'tournament-settings.json';
@@ -28,9 +33,21 @@ function getSettingsPath(): string {
 
 let memoryCache: TournamentSettings | null = null;
 
-/**
- * Resolve grace period (ms): platform Helm event_distribution_config first, then file, then default.
- */
+async function readSettingsFile(): Promise<Partial<TournamentSettings>> {
+  try {
+    const raw = await readFile(getSettingsPath(), 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<TournamentSettings>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseCreationFeeRefundPercent(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 100) return undefined;
+  return Math.floor(raw);
+}
+
 async function resolveGracePeriodMs(): Promise<number> {
   try {
     const res = await platformAppConfigClient.getEventDistributionConfig();
@@ -41,10 +58,8 @@ async function resolveGracePeriodMs(): Promise<number> {
   } catch {
     // Platform unavailable or not configured; use file or default
   }
-  const path = getSettingsPath();
   try {
-    const raw = await readFile(path, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<TournamentSettings>;
+    const parsed = await readSettingsFile();
     if (typeof parsed.gracePeriodMs === 'number' && parsed.gracePeriodMs >= 0) return parsed.gracePeriodMs;
   } catch {
     /* ignore */
@@ -58,7 +73,11 @@ async function resolveGracePeriodMs(): Promise<number> {
 export async function getTournamentSettings(): Promise<TournamentSettings> {
   if (memoryCache) return memoryCache;
   const gracePeriodMs = await resolveGracePeriodMs();
-  memoryCache = { gracePeriodMs };
+  const file = await readSettingsFile();
+  memoryCache = {
+    gracePeriodMs,
+    creationFeeRefundPercent: parseCreationFeeRefundPercent(file.creationFeeRefundPercent),
+  };
   return memoryCache;
 }
 
@@ -73,19 +92,30 @@ export async function getTournamentGracePeriodMs(): Promise<number> {
 /**
  * Update tournament settings (e.g. from admin PUT). Persists to file and invalidates cache.
  */
-export async function setTournamentSettings(settings: Partial<TournamentSettings>): Promise<TournamentSettings> {
+export async function setTournamentSettings(settings: Partial<TournamentSettings> & {
+  creationFeeRefundPercent?: number | null;
+}): Promise<TournamentSettings> {
   const current = await getTournamentSettings();
   const gracePeriodMs =
     typeof settings.gracePeriodMs === 'number' && settings.gracePeriodMs >= 0
       ? settings.gracePeriodMs
       : current.gracePeriodMs;
-  const next: TournamentSettings = { gracePeriodMs };
+  const creationFeeRefundPercent =
+    settings.creationFeeRefundPercent === null
+      ? undefined
+      : settings.creationFeeRefundPercent === undefined
+        ? current.creationFeeRefundPercent
+        : parseCreationFeeRefundPercent(settings.creationFeeRefundPercent);
+  const next: TournamentSettings = {
+    gracePeriodMs,
+    ...(creationFeeRefundPercent !== undefined ? { creationFeeRefundPercent } : {}),
+  };
   const path = getSettingsPath();
   const dataDir = process.env.TOURNAMENT_SETTINGS_DIR ?? join(process.cwd(), 'data');
   await mkdir(dataDir, { recursive: true });
   await writeFile(path, JSON.stringify(next, null, 2), 'utf-8');
   memoryCache = next;
-  PlatformLogger.info('Tournament settings updated', { gracePeriodMs });
+  PlatformLogger.info('Tournament settings updated', { gracePeriodMs, creationFeeRefundPercent });
   return next;
 }
 

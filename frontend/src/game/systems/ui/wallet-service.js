@@ -13,12 +13,70 @@ var log = (typeof window !== 'undefined' && window.FrontendLogger)
       warn: (cat, msg, data) => window.FrontendLogger.warn(cat, msg, data),
       error: (cat, msg, data) => window.FrontendLogger.error(cat, msg, data),
     }
-  : {
+    : {
       debug: () => {},
       info: (cat, msg, data) => console.log(`[${cat}] ${msg}`, data || ''),
       warn: (cat, msg, data) => console.warn(`[${cat}] ${msg}`, data || ''),
       error: (cat, msg, data) => console.error(`[${cat}] ${msg}`, data || ''),
     };
+
+/** Existing player session key inside the wallet module. */
+var SHOOTER_PLAYER_WALLET_KEY = 'shootergame-wallet';
+
+function playerWalletConnectConfigUrl() {
+  const API_BASE_URL = window.GameApi
+    ? window.GameApi.getBaseUrl()
+    : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
+  return `${API_BASE_URL}/config?source=wallet_init`;
+}
+
+function isPlayerWalletRejection(error) {
+  const helper = typeof window !== 'undefined' ? window.AqueductWalletConnect : null;
+  if (helper && typeof helper.isUserWalletRejection === 'function' && helper.isUserWalletRejection(error)) {
+    return true;
+  }
+  const message = error && error.message ? String(error.message) : String(error || '');
+  const lower = message.toLowerCase();
+  return lower.includes('user rejected') || lower.includes('user cancelled') || lower.includes('user denied');
+}
+
+async function ensurePlayerWalletApi() {
+  const helper = typeof window !== 'undefined' ? window.AqueductWalletConnect : null;
+  if (!helper || typeof helper.ensureWalletApi !== 'function') {
+    throw new Error('Wallet connect helper is not loaded');
+  }
+  return helper.ensureWalletApi({
+    connectConfigUrl: playerWalletConnectConfigUrl,
+    storageKey: SHOOTER_PLAYER_WALLET_KEY,
+    fallbackNetwork: 'testnet',
+    fallbackWalletModuleUrl: 'http://localhost:3000/wallet-api.umd.cjs',
+    fallbackStorageKey: SHOOTER_PLAYER_WALLET_KEY,
+  });
+}
+
+/** Same connect chip as the main menu. Other screens mount this instead of their own button. */
+function renderWalletConnectionSection(options) {
+  const onConnect = options && options.onConnect ? options.onConnect : 'handleConnectWallet()';
+  return (
+    '<div class="wallet-connection-section">' +
+      '<div class="wallet-button-container">' +
+        '<button type="button" class="wallet-connect-btn" onclick="' + onConnect + '" onmouseover="playMenuHoverSound()">' +
+          '<span class="btn-icon">🔗</span>' +
+          '<span class="wallet-connect-btn-text">Connect</span>' +
+        '</button>' +
+        '<div class="wallet-connected-state wallet-connect-btn" style="display: none;">' +
+          '<div class="wallet-connected-info">' +
+            '<div class="wallet-address-compact"></div>' +
+          '</div>' +
+          '<button type="button" class="wallet-disconnect-btn-compact" onclick="handleDisconnectWallet()" title="Disconnect">✕</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>'
+  );
+}
+if (typeof window !== 'undefined') {
+  window.renderWalletConnectionSection = renderWalletConnectionSection;
+}
 
 const WalletService = {
   // State
@@ -97,7 +155,7 @@ const WalletService = {
       : undefined;
     if (type === 'connected' && address && flow && typeof flow.load === 'function') {
       try {
-        await flow.load(address, { checkBadgeUpgrade: true });
+        await flow.load(address, { checkBadgeUpgrade: true, offerMint: true });
       } catch (e) {
         log.error('WALLET SERVICE', 'Fallback load failed', e);
       }
@@ -246,70 +304,23 @@ const WalletService = {
     this._initializePromise = (async () => {
     log.debug('WALLET SERVICE', 'Initializing wallet integration');
     this._walletApiReady = false;
-    
-    // Wait a bit for React and WalletAPI to load
-    // Optimized: 500ms → 200ms (wallet connection is usually faster)
-    await new Promise(resolve => setTimeout(resolve, 200));
 
-    // The wallet module is loaded via a separate <script> tag.
-    // In dev, it may finish loading slightly after this initialize() runs.
-    if (typeof window.WalletAPI === 'undefined') {
-      const start = Date.now();
-      const maxWaitMs = 25_000;
-      while (typeof window.WalletAPI === 'undefined' && Date.now() - start < maxWaitMs) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-    }
-
-    if (typeof window.WalletAPI === 'undefined') {
-      log.warn('WALLET SERVICE', 'WalletAPI not loaded');
-      const walletStatusText = document.getElementById('walletStatusText');
-      if (walletStatusText) {
-        walletStatusText.innerHTML = '<span class="wallet-icon">⚠️</span><span>Wallet API not loaded</span>';
-      }
-      return false;
-    }
-    
     try {
-      // Get network from backend config (should match backend network).
-      // MUST be explicit; WalletAPI.initialize does not default.
-      let network = null;
-      
-      try {
-        // Try to fetch network from backend API
-        const API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
-        if (!this._configInFlight) {
-          this._configInFlight = fetch(`${API_BASE_URL}/config?source=wallet_init`)
-            .then((r) => (r.ok ? r.json() : null))
-            .catch(() => null)
-            .finally(() => {
-              this._configInFlight = null;
-            });
+      let network = 'testnet';
+      const helper = window.AqueductWalletConnect;
+      if (helper && typeof helper.fetchWalletConnectConfig === 'function') {
+        try {
+          const cfg = await helper.fetchWalletConnectConfig(playerWalletConnectConfigUrl());
+          if (cfg && (cfg.network === 'mainnet' || cfg.network === 'testnet')) {
+            network = cfg.network;
+          }
+        } catch (_) {
+          network = 'testnet';
         }
-        const config = await this._configInFlight;
-        if (config && config.network) {
-          network = config.network;
-          log.debug('WALLET SERVICE', `Using network from backend: ${network}`);
-        }
-      } catch (error) {
-        log.warn('WALLET SERVICE', 'Could not fetch network from backend', { error: error?.message || String(error) });
       }
-      
-      // If backend config fetch failed, fall back to explicit testnet for local dev.
-      if (network !== 'mainnet' && network !== 'testnet') {
-        network = 'testnet';
-        log.warn('WALLET SERVICE', `Falling back to explicit network: ${network}`);
-      }
-
-      // Store resolved network for the rest of the frontend (balance checks, store, etc.).
-      this._network = network;
-
-      // Do not set RPC overrides here. Prefer defaults / wallet module config.
-
-      const api = await window.WalletAPI.initialize({ network });
-      
-      // Store globally for easy access
+      const api = await ensurePlayerWalletApi();
       window.walletAPIInstance = api;
+      this._network = network;
       this._walletApiReady = true;
       
       log.debug('WALLET SERVICE', 'Wallet API initialized');
@@ -435,18 +446,20 @@ const WalletService = {
     this._isConnecting = true;
     this._updateConnectButtonState('connecting');
     
-    // Menu can render before the wallet module finishes loading + initializing.
-    // If user clicks quickly, wait briefly instead of failing immediately.
-    if (typeof window.WalletAPI === 'undefined' || !window.walletAPIInstance) {
-      const start = Date.now();
-      const maxWaitMs = 25_000;
-      while ((typeof window.WalletAPI === 'undefined' || !window.walletAPIInstance) && Date.now() - start < maxWaitMs) {
-        await new Promise(resolve => setTimeout(resolve, 100));
+    try {
+      if (!window.walletAPIInstance) {
+        window.walletAPIInstance = await ensurePlayerWalletApi();
       }
+    } catch (loadError) {
+      const error = loadError && loadError.message ? loadError.message : 'Wallet API not initialized. Please refresh the page.';
+      log.error('WALLET SERVICE', 'Error', error);
+      alert(error);
+      this._isConnecting = false;
+      this._updateConnectButtonState('idle');
+      return { success: false, error };
     }
-    
-    // Validate WalletAPI available after wait
-    if (typeof window.WalletAPI === 'undefined' || !window.walletAPIInstance) {
+
+    if (!window.walletAPIInstance) {
       const error = 'Wallet API not initialized. Please refresh the page.';
       log.error('WALLET SERVICE', 'Error', error);
       alert(error);
@@ -476,6 +489,9 @@ const WalletService = {
         
         return { success: true, address: result.address };
       } else {
+        if (isPlayerWalletRejection(result && result.error)) {
+          return { success: false, error: 'User cancelled wallet connection', rejected: true };
+        }
         log.error('WALLET SERVICE', 'Wallet connection failed', result.error);
         this.updateWalletUI(null);
         if (typeof disableStartGameButton === 'function') {
@@ -484,6 +500,11 @@ const WalletService = {
         return { success: false, error: result.error };
       }
     } catch (error) {
+      if (isPlayerWalletRejection(error)) {
+        this._isConnecting = false;
+        this._updateConnectButtonState('idle');
+        return { success: false, error: 'User cancelled wallet connection', rejected: true };
+      }
       log.error('WALLET SERVICE', 'Error connecting wallet', error);
       this.updateWalletUI(null);
       if (typeof disableStartGameButton === 'function') {
@@ -532,11 +553,14 @@ const WalletService = {
           log.debug('WALLET SERVICE', 'Cleared API request cache');
         }
         
-        // Clear badge display
-        const badgeDisplay = document.getElementById('menuBadgeDisplay');
-        if (badgeDisplay) {
-          badgeDisplay.style.display = 'none';
-          badgeDisplay.innerHTML = '';
+        if (typeof window.clearBadgePlates === 'function') {
+          window.clearBadgePlates();
+        } else {
+          const badgeDisplay = document.getElementById('menuBadgeDisplay');
+          if (badgeDisplay) {
+            badgeDisplay.style.display = 'none';
+            badgeDisplay.innerHTML = '';
+          }
         }
         
         // Update UI
@@ -576,66 +600,83 @@ const WalletService = {
   },
   
   /**
+   * Gate line under Start Game. Connect when there is no wallet.
+   * The MEWS notice stays the line once a wallet is connected.
+   * @returns {boolean} true when the player still needs to connect
+   */
+  _syncStartGate(connectedOverride) {
+    const reason = document.getElementById('startGameReason');
+    const notice = document.getElementById('walletMinimumNotice');
+    let connected = connectedOverride;
+    if (typeof connected !== 'boolean') {
+      try {
+        connected = !!(
+          window.walletAPIInstance &&
+          typeof window.walletAPIInstance.isConnected === 'function' &&
+          window.walletAPIInstance.isConnected()
+        );
+      } catch (_) {
+        connected = false;
+      }
+    }
+    if (!connected) {
+      if (reason) {
+        reason.hidden = false;
+        reason.textContent = 'Connect a wallet';
+      }
+      if (notice) notice.style.display = 'none';
+      return true;
+    }
+    if (reason) reason.hidden = true;
+    return false;
+  },
+
+  /**
    * Update wallet UI based on connection state
    * @param {string|null} address - Wallet address or null if disconnected
    */
   updateWalletUI(address) {
-    const walletStatus = document.getElementById('walletStatus');
-    const walletStatusText = document.getElementById('walletStatusText');
-    const connectBtn = document.getElementById('connectWalletBtn');
-    const connectBtnText = document.getElementById('connectWalletBtnText');
+    const formatted = address
+      ? (window.walletAPIInstance && typeof window.walletAPIInstance.formatAddress === 'function'
+          ? window.walletAPIInstance.formatAddress(address)
+          : `${address.slice(0, 6)}...${address.slice(-4)}`)
+      : '';
+    document.querySelectorAll('.wallet-connection-section').forEach((section) => {
+      const connectBtn = section.querySelector('button.wallet-connect-btn');
+      const connectedState = section.querySelector('.wallet-connected-state');
+      const compact = section.querySelector('.wallet-address-compact');
+      const balanceCompact = section.querySelector('.wallet-balance-compact');
+      if (address) {
+        if (connectBtn) connectBtn.style.display = 'none';
+        if (connectedState) connectedState.style.display = 'flex';
+        if (compact) compact.textContent = formatted;
+      } else {
+        if (connectBtn) connectBtn.style.display = 'flex';
+        if (connectedState) connectedState.style.display = 'none';
+      }
+      if (balanceCompact) balanceCompact.style.display = 'none';
+    });
     const walletAddressDisplay = document.getElementById('walletAddressDisplay');
-    const walletAddressValue = document.getElementById('walletAddressValue');
-    const walletConnectedState = document.getElementById('walletConnectedState');
-    const walletAddressCompact = document.getElementById('walletAddressCompact');
-    const walletBalanceCompact = document.getElementById('walletBalanceCompact');
-    
-    if (address) {
-      // Wallet connected - show compact connected state
-      if (connectBtn) {
-        connectBtn.style.display = 'none';
-      }
-      if (walletConnectedState) {
-        walletConnectedState.style.display = 'flex';
-      }
-      if (walletAddressCompact && window.walletAPIInstance) {
-        walletAddressCompact.textContent = window.walletAPIInstance.formatAddress(address);
-      }
-      // Hide balance - only show address in compact view
-      if (walletBalanceCompact) {
-        walletBalanceCompact.style.display = 'none';
-      }
-      // Hide old display elements (for backward compatibility)
-      if (walletAddressDisplay) {
-        walletAddressDisplay.style.display = 'none';
-      }
-      // Note: Badge is loaded in checkMEWSBalanceAndUpdateUI() when balance is checked
-    } else {
-      // Wallet not connected - show connect button
-      if (connectBtn) {
-        connectBtn.style.display = 'flex';
-      }
-      if (walletConnectedState) {
-        walletConnectedState.style.display = 'none';
-      }
-      // Hide old display elements (for backward compatibility)
-      if (walletAddressDisplay) {
-        walletAddressDisplay.style.display = 'none';
-      }
-      
-      // Hide badge display when wallet is not connected
-      const badgeDisplay = document.getElementById('menuBadgeDisplay');
-      if (badgeDisplay) {
-        badgeDisplay.style.display = 'none';
+    if (walletAddressDisplay) walletAddressDisplay.style.display = 'none';
+    if (!address) {
+      if (typeof window.clearBadgePlates === 'function') {
+        window.clearBadgePlates();
+      } else {
+        const badgeDisplay = document.getElementById('menuBadgeDisplay');
+        if (badgeDisplay) badgeDisplay.style.display = 'none';
       }
     }
+    this._syncStartGate(!!address);
+    if (window.GameService && typeof window.GameService._syncPlayChrome === 'function') {
+      window.GameService._syncPlayChrome();
+    }
+    if (address && window.TokenBalanceUtils && typeof window.TokenBalanceUtils.startDisplayedBalanceRefresh === 'function') {
+      window.TokenBalanceUtils.startDisplayedBalanceRefresh(address);
+    } else if (!address && window.TokenBalanceUtils && typeof window.TokenBalanceUtils.stopDisplayedBalanceRefresh === 'function') {
+      window.TokenBalanceUtils.stopDisplayedBalanceRefresh();
+    }
   },
-  
-  /**
-   * Update balance UI display
-   * @param {number|null} balance - Balance amount or null
-   * @param {boolean} hasMinimum - Whether balance meets minimum requirement
-   */
+
   updateBalanceUI(balance, hasMinimum) {
     // Balance is not shown in compact wallet UI - only address is displayed
     // Keep balance display hidden in compact view
@@ -649,23 +690,26 @@ const WalletService = {
     const balanceElement = document.getElementById('mewsBalance');
     
     if (balanceDisplay && balanceElement) {
-      if (balance) {
-        balanceDisplay.style.display = 'flex'; /* Use flex to align properly */
+      const hasAmount = balance === 0 || (balance != null && balance !== '');
+      if (hasAmount) {
+        balanceDisplay.style.display = 'flex';
         balanceElement.textContent = `${balance} MEWS`;
-        balanceElement.style.color = hasMinimum ? '#39ff14' : '#ff4444';
+        const color = hasMinimum ? '#39ff14' : '#ff4444';
+        balanceElement.style.color = color;
+        balanceElement.style.webkitTextFillColor = color;
       } else {
         balanceDisplay.style.display = 'none';
       }
     }
     
-    // Show/hide minimum requirement notice based on balance
     const minimumNotice = document.getElementById('walletMinimumNotice');
+    if (this._syncStartGate()) {
+      return;
+    }
     if (minimumNotice) {
       if (hasMinimum && balance) {
-        // Hide notice if wallet has enough MEWS
         minimumNotice.style.display = 'none';
       } else {
-        // Show notice if wallet doesn't have enough or balance is unknown
         minimumNotice.style.display = 'flex';
       }
     }
@@ -760,18 +804,12 @@ const WalletService = {
    * @private
    */
   _updateConnectButtonState(state) {
-    const connectBtn = document.getElementById('connectWalletBtn');
-    const connectBtnText = document.getElementById('connectWalletBtnText');
-    
-    if (connectBtn) {
-      if (state === 'connecting') {
-        connectBtn.disabled = true;
-        if (connectBtnText) connectBtnText.textContent = 'Connecting...';
-      } else {
-        connectBtn.disabled = false;
-        if (connectBtnText) connectBtnText.textContent = 'Connect Wallet';
-      }
-    }
+    const connecting = state === 'connecting';
+    document.querySelectorAll('.wallet-connection-section button.wallet-connect-btn').forEach((connectBtn) => {
+      connectBtn.disabled = connecting;
+      const connectBtnText = connectBtn.querySelector('.wallet-connect-btn-text');
+      if (connectBtnText) connectBtnText.textContent = connecting ? 'Connecting...' : 'Connect';
+    });
   },
   
   /**

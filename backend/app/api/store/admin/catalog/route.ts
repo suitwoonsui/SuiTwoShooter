@@ -12,8 +12,9 @@ import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors
 import { getProvisions, StoreItem, ItemLevel, clearProvisionsCache } from '@/lib/services/store/catalog/provisions';
 import { getProvisionsService } from '@/lib/services/store/catalog/provisions-service';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions, getCatalogBuildOverrides, getEcosystemIdFromRequest } from '@/lib/services/platform/client/platform-client';
+import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions, getCatalogBuildOverrides, catalogObjectGraphParams, getEcosystemIdFromRequest } from '@/lib/services/platform/client/platform-client';
 import { notifyPublicStoreCatalogChanged } from '@/lib/cache/public-nonuser-data-cache';
+import { provisionCategoryToU8 } from '@/lib/services/store/catalog/provision-category';
 
 function toDynamicProvisionKey(rawId: string): string {
   return rawId
@@ -41,8 +42,8 @@ export const GET = withApiHandler(
     // The catalog is public information (item definitions; storefront USD comes from Stockroom).
     PlatformLogger.info('Catalog fetch request');
 
-    // Get catalog from blockchain (no fallback - returns empty if not initialized)
-    const catalog = await getProvisions();
+    const refresh = request.nextUrl.searchParams.get('refresh') === '1';
+    const catalog = await getProvisions({ forceRefresh: refresh });
     const itemCount = Object.keys(catalog).length;
 
     return {
@@ -159,13 +160,14 @@ export const POST = withApiHandler(
               itemId: normalizedItemId,
               name: body.name,
               description: body.description,
-              category: body.category,
+              category: provisionCategoryToU8(body.category),
               icon: body.icon,
               active: body.active !== false,
               catalogSender: adminAddress,
               corridorAdminCapId: catalogOverrides.catalogAdminCapId,
               ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
               ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+                ...catalogObjectGraphParams(catalogOverrides),
             },
           }],
         },
@@ -199,6 +201,7 @@ export const POST = withApiHandler(
                 corridorAdminCapId: catalogOverrides.catalogAdminCapId,
                 ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
                 ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+                ...catalogObjectGraphParams(catalogOverrides),
               },
             }],
           },
@@ -351,13 +354,14 @@ export const PUT = withApiHandler(
                 itemId: normalizedItemId,
                 name: body.updates.name ?? currentItem?.name ?? '',
                 description: body.updates.description ?? currentItem?.description ?? '',
-                category: body.updates.category ?? currentItem?.category ?? 'defensive',
+                category: provisionCategoryToU8(body.updates.category ?? currentItem?.category ?? 'defensive'),
                 icon: body.updates.icon ?? currentItem?.icon ?? '',
                 active: true,
                 catalogSender: adminAddress,
                 corridorAdminCapId: catalogOverrides.catalogAdminCapId,
                 ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
                 ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+                ...catalogObjectGraphParams(catalogOverrides),
               },
             }],
           },
@@ -393,6 +397,7 @@ export const PUT = withApiHandler(
                   corridorAdminCapId: catalogOverridesUpdate.catalogAdminCapId,
                   ...(catalogOverridesUpdate.catalogPackageId && { catalogPackageId: catalogOverridesUpdate.catalogPackageId }),
                   ...(catalogOverridesUpdate.catalogRegistryId && { catalogRegistryId: catalogOverridesUpdate.catalogRegistryId }),
+                  ...catalogObjectGraphParams(catalogOverridesUpdate),
                 },
               }],
             },

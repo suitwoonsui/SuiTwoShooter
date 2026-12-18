@@ -4,12 +4,10 @@
 // Handles reward distribution for tournaments, achievements, and other systems.
 // Uses platform Channel sustain-build-distribute for all payouts; no local store/inventory tx building.
 //
-// Inputs: getConfig() (sui.rpcUrl); priceConverter (Gauge when platform configured);
+// Inputs: priceConverter (Gauge when platform configured);
 // buildBatchViaChannel / platform-client (PLATFORM_BACKEND_URL, corridor cap from env);
 // signAndSubmitRewardTransactions → getAdminWalletService (GAME_WALLET_PRIVATE_KEY), platformTxClient.
 
-import { SuiClient } from '@mysten/sui/client';
-import { getConfig } from '@/config/config';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { priceConverter } from '@/lib/services/payments/converter/price-converter';
 import { signAndSubmitRewardTransactions } from '@/lib/services/rewards/executor/rewards-platform-executor';
@@ -41,13 +39,6 @@ export interface TournamentRewardResult {
 }
 
 export class RewardsService {
-  private client: SuiClient;
-  private config: ReturnType<typeof getConfig>;
-
-  constructor() {
-    this.config = getConfig();
-    this.client = new SuiClient({ url: this.config.sui.rpcUrl });
-  }
 
   /**
    * Calculate tournament rewards based on prize pool and leaderboard

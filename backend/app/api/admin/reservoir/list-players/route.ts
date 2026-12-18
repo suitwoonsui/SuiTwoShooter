@@ -30,21 +30,31 @@ export const GET = withApiHandler(async (request: NextRequest) => {
     Math.max(1, parseInt(searchParams.get('limit') ?? String(DEFAULT_LIMIT), 10) || DEFAULT_LIMIT)
   );
 
+  const scanCursor = searchParams.get('scanCursor')?.trim() || undefined;
   const platformOptions = buildPlatformCallOptions(request);
   const result = await platformGamePassClient.listPlayers({
     ...platformOptions,
     offset,
     limit,
+    scanCursor,
   });
 
   if (!result.success) {
-    return { success: true, players: [], totalCount: result.totalCount ?? 0 };
+    return {
+      success: true,
+      players: [],
+      totalCount: result.totalCount ?? 0,
+      source: result.source,
+      truncated: result.truncated ?? false,
+      error: result.error,
+    };
   }
 
   const players = (result.players ?? []).map((p) => ({
     address: p.address,
-    gamesRemaining: p.gamesRemaining ?? 0,
     isActive: p.isActive ?? false,
+    holdingsObjectIds: p.holdingsObjectIds ?? [],
+    gamesRemaining: p.gamesRemaining,
     packType: p.packType,
     ticketCount: p.ticketCount,
   }));
@@ -52,6 +62,12 @@ export const GET = withApiHandler(async (request: NextRequest) => {
   return {
     success: true,
     players,
-    totalCount: result.totalCount ?? 0,
+    totalCount: result.totalCount ?? players.length,
+    matchCount: result.matchCount,
+    scannedObjects: result.scannedObjects,
+    truncated: result.truncated ?? false,
+    nextScanCursor: result.nextScanCursor ?? null,
+    source: result.source ?? 'wallet-holdings',
+    message: result.message,
   };
 });

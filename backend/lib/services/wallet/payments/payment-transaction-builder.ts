@@ -1,10 +1,9 @@
 // ==========================================
 // Payment Transaction Builder
 // Shared service for building payment transactions (SUI/MEWS/USDC); balance check + gas.
-// I: getConfig() (network, token type IDs); balance-checker (checkPlayerTokenBalanceForPurchase); SuiClient (passed in). Store/tournament payments often go via platform Channel; this builder is for game-built payment tx where needed.
+// I: getConfig() (network, token type IDs); balance-checker (checkPlayerTokenBalanceForPurchase) via Sonar. Store/tournament payments often go via platform Channel; this builder is for game-built payment tx where needed.
 // ==========================================
 
-import { SuiClient, getFullnodeUrl } from '@mysten/sui/client';
 import { Transaction } from '@mysten/sui/transactions';
 import { getConfig } from '@/config/config';
 import { getSonarClient, platformSonarClient } from '@/lib/services/platform/client/platform-client';
@@ -45,11 +44,9 @@ export interface BuildPaymentTransactionOptions {
  * Services can use this to build transactions with payment + custom contract calls
  */
 export class PaymentTransactionBuilder {
-  private client: SuiClient;
   private config: ReturnType<typeof getConfig>;
 
-  constructor(client: SuiClient) {
-    this.client = client;
+  constructor() {
     this.config = getConfig();
   }
 
@@ -71,16 +68,14 @@ export class PaymentTransactionBuilder {
         decimals: 9, // SUI has 9 decimals
       };
     } else if (paymentToken === 'MEWS') {
-      // Get token type ID for the target network
-      // Use config.token.mewsTokenTypeId directly (same as store service)
-      // Config handles: MEWS_TOKEN_TYPE_ID_TESTNET/MAINNET > MEWS_TOKEN_TYPE_ID
+      // Use config.token.mewsTokenTypeId (MEWS_TOKEN_TYPE_ID_TESTNET / _MAINNET only)
       const tokenType = this.config.token.mewsTokenTypeId || '';
       
       if (!tokenType || tokenType === '0x...') {
         return {
           tokenType: '',
           decimals: 0,
-          error: `MEWS token type ID not configured for ${targetNetwork}. Please set MEWS_TOKEN_TYPE_ID_${targetNetwork.toUpperCase()} or MEWS_TOKEN_TYPE_ID environment variable.`,
+          error: `MEWS token type ID not configured for ${targetNetwork}. Set MEWS_TOKEN_TYPE_ID_${targetNetwork.toUpperCase()}.`,
         };
       }
       // MEWS mainnet uses 6 decimals, testnet uses 9 decimals
@@ -103,16 +98,14 @@ export class PaymentTransactionBuilder {
         decimals,
       };
     } else if (paymentToken === 'USDC') {
-      // Get token type ID for the target network
-      const tokenType = targetNetwork === 'testnet'
-        ? (process.env.USDC_TOKEN_TYPE_ID_TESTNET || process.env.USDC_TOKEN_TYPE_ID || this.config.token.usdcTokenTypeId || '')
-        : (process.env.USDC_TOKEN_TYPE_ID_MAINNET || process.env.USDC_TOKEN_TYPE_ID || this.config.token.usdcTokenTypeId || '');
+      // USDC_TOKEN_TYPE_ID_TESTNET / _MAINNET only (via config.token)
+      const tokenType = this.config.token.usdcTokenTypeId || '';
       
       if (!tokenType || tokenType === '') {
         return {
           tokenType: '',
           decimals: 0,
-          error: `USDC token type ID not configured for ${targetNetwork}. Please set USDC_TOKEN_TYPE_ID_TESTNET or USDC_TOKEN_TYPE_ID_MAINNET in environment variables.`,
+          error: `USDC token type ID not configured for ${targetNetwork}. Set USDC_TOKEN_TYPE_ID_${targetNetwork.toUpperCase()}.`,
         };
       }
       return {
@@ -255,7 +248,6 @@ export class PaymentTransactionBuilder {
 
     try {
       await checkPlayerTokenBalanceForPurchase({
-        client: this.client,
         walletAddress: paymentConfig.playerAddress,
         gasBudget: gasWithBuffer,
         paymentTokenType: tokenInfo.tokenType,
@@ -405,7 +397,7 @@ export class PaymentTransactionBuilder {
 /**
  * Create a payment transaction builder instance
  */
-export function createPaymentTransactionBuilder(client: SuiClient): PaymentTransactionBuilder {
-  return new PaymentTransactionBuilder(client);
+export function createPaymentTransactionBuilder(): PaymentTransactionBuilder {
+  return new PaymentTransactionBuilder();
 }
 

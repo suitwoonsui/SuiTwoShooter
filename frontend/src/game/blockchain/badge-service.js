@@ -87,7 +87,7 @@ async function getBadge(playerAddress = null, options = {}) {
 
   // Check cache (only use if it's for the same address)
   const now = Date.now();
-  if (!bypassCache && includePendingUpgrade && badgePuCache.address === address && badgePuCache.data && (now - badgePuCache.timestamp) < badgePuCache.ttlMs) {
+  if (!bypassCache && includePendingUpgrade && badgePuCache.address === address && badgePuCache.data) {
     console.log('📋 [BADGE] Using in-memory PU badge cache for address:', address, {
       ageMs: now - badgePuCache.timestamp,
       ttlMs: badgePuCache.ttlMs,
@@ -96,21 +96,9 @@ async function getBadge(playerAddress = null, options = {}) {
     });
     return badgePuCache.data;
   }
-  if (!bypassCache && !includePendingUpgrade && badgeCache.data && badgeCache.address === address && (now - badgeCache.timestamp) < badgeCache.cacheDuration) {
+  if (!bypassCache && !includePendingUpgrade && badgeCache.data && badgeCache.address === address) {
     console.log('📋 [BADGE] Using cached badge data for address:', address);
     return badgeCache.data;
-  }
-
-  // Check persistent cache (localStorage) for fast, cross-refresh loads.
-  if (!bypassCache && !includePendingUpgrade) {
-    const stored = loadBadgeFromStorage(address, now);
-    if (stored?.data) {
-      badgeCache.data = stored.data;
-      badgeCache.address = address;
-      badgeCache.timestamp = stored.at;
-      console.log('📋 [BADGE] Using stored badge data for address:', address);
-      return stored.data;
-    }
   }
   
   // If cache is for a different address, clear it
@@ -610,7 +598,7 @@ async function checkAndBuildBadgeUpdate(sessionId) {
  * @param {string|Object} transaction - Serialized transaction bytes (base64 string) or legacy transactionData object
  * @returns {Promise<Object>} Transaction result
  */
-async function signAndExecuteBadgeTransaction(transaction) {
+async function signAndExecuteBadgeTransaction(transaction, remember) {
   if (!window.walletAPIInstance || !window.walletAPIInstance.isConnected()) {
     return {
       success: false,
@@ -692,19 +680,25 @@ async function signAndExecuteBadgeTransaction(transaction) {
         events: result.events?.length || 0,
       });
       
-      // Clear cache BEFORE waiting/verifying to ensure fresh data
-      console.log('🗑️ [BADGE] Clearing badge cache before verification...');
-      clearBadgeCache({ address: getPlayerAddress() });
-      console.log('✅ [BADGE] Badge cache cleared');
-      
-      // Wait a moment for the transaction to be indexed, then verify badge was updated
-      console.log('⏳ [BADGE] Waiting 3 seconds for transaction to be indexed...');
-      await new Promise(resolve => setTimeout(resolve, 3000));
-      console.log('✅ [BADGE] Indexing wait complete');
-      
-      // Verify badge was actually updated by querying the chain (with retries)
-      // We need to check that the tier actually changed, not just that the badge exists
       const playerAddress = getPlayerAddress();
+      if (remember && playerAddress) {
+        const previous = badgeCache.data && badgeCache.address === playerAddress ? badgeCache.data : null;
+        const previousBadge = previous && previous.badge ? previous.badge : {};
+        const badge = {
+          ...previousBadge,
+          ...(remember.tier != null ? { tier: remember.tier } : {}),
+        };
+        const stored = {
+          success: true,
+          hasBadge: true,
+          badge,
+        };
+        badgeCache.data = stored;
+        badgeCache.address = playerAddress;
+        badgeCache.timestamp = Date.now();
+        return { success: true, digest: result.digest, effects: result.effects, badge: stored };
+      }
+      
       console.log('🔍 [BADGE] Verifying badge upgrade on-chain for address:', playerAddress);
       
       // Get the expected new tier from the transaction data
@@ -765,8 +759,11 @@ async function signAndExecuteBadgeTransaction(transaction) {
           console.warn('⚠️ [BADGE]   3. Transaction succeeded but badge update failed');
           console.warn('⚠️ [BADGE] Transaction digest:', result.digest);
           console.warn('⚠️ [BADGE] Badge will be refreshed on next load');
-          // Still return success since transaction executed - verification failure is non-critical
-          // The badge will be updated on-chain, just not immediately queryable
+          return {
+            success: false,
+            digest: result.digest,
+            error: 'the chain write succeeded but the stored copy was not updated',
+          };
         } else {
           // Badge found, but tier might not be updated yet due to indexing delay
           // Log a warning if tier is still 0 (assuming upgrade was to tier 1+)

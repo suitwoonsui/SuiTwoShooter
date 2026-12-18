@@ -14,14 +14,6 @@ import { PlatformValidators } from '@/lib/services/platform/validators/platform-
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { buildPlatformCallOptions, platformInsigniaClient } from '@/lib/services/platform/client/platform-client';
 
-function decodeUtf8Base64(b64: string): string {
-  try {
-    return Buffer.from(b64, 'base64').toString('utf8');
-  } catch {
-    return '';
-  }
-}
-
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
 }
@@ -47,14 +39,20 @@ export const GET = withApiHandler(
     const res = await platformInsigniaClient.getPlayerConfig(playerAddress, options);
     if (!res.success) return res;
 
-    const config = res.config ?? {};
-    const tierRaw = typeof config.tier === 'string' ? decodeUtf8Base64(config.tier).trim() : '';
-    const tier = tierRaw !== '' && /^[0-9]+$/.test(tierRaw) ? Number(tierRaw) : null;
+    const tier = typeof res.rankValue === 'number' ? res.rankValue : null;
+    const signalNftObjectId = res.signalNftObjectId ?? null;
 
     return {
       ...res,
       decoded: {
+        hasStatus: res.hasStatus === true,
         tier,
+        signalNftObjectId,
+        updatedAtMs: res.updatedAtMs ?? null,
+        version: res.version ?? null,
+        active: res.active === true,
+        title: res.title ?? '',
+        tierKey: res.tierKey ?? '',
       },
     };
   },

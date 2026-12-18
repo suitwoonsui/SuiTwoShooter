@@ -163,11 +163,30 @@ async function fetchBlockchainLeaderboard(limit = null) {
     console.log('📊 [LEADERBOARD DATA] byStat keys:', result.byStat ? Object.keys(result.byStat) : []);
 
     // Normalize result into byStat (preferred) so category carousel can swap lists instantly.
+    function entryStat(entry, field) {
+      if (typeof window.leaderboardEntryStat === 'function') {
+        return window.leaderboardEntryStat(entry, field);
+      }
+      const stats = entry && entry.stats && typeof entry.stats === 'object' ? entry.stats : {};
+      const aliases = {
+        score: ['score', 'bestScore', 'totalScore'],
+        distance: ['distance', 'bestDistance', 'totalDistance'],
+        coins: ['coins', 'bestCoins', 'totalCoins'],
+        bossesDefeated: ['bossesDefeated', 'bestBossesDefeated', 'totalBossesDefeated'],
+        enemiesDefeated: ['enemiesDefeated', 'bestEnemiesDefeated', 'totalEnemiesDefeated'],
+        longestCoinStreak: ['longestCoinStreak', 'bestCoinStreak', 'totalCoinStreak'],
+      };
+      const keys = aliases[field] || [field];
+      for (var i = 0; i < keys.length; i++) {
+        var n = Number(entry?.[keys[i]] ?? stats[keys[i]]);
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      return 0;
+    }
     function buildByStatFromList(list) {
       if (!Array.isArray(list)) return null;
       const base = list.slice();
-      const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-      const desc = (field) => base.slice().sort((a, b) => num(b?.[field]) - num(a?.[field]));
+      const desc = (field) => base.slice().sort((a, b) => entryStat(b, field) - entryStat(a, field));
       return {
         bestScore: desc('score'),
         bestDistance: desc('distance'),
@@ -253,7 +272,7 @@ async function refreshLeaderboard() {
   console.log('🔄 [LEADERBOARD DATA] Refreshing leaderboard...');
   
   if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Refreshing leaderboard... Please wait');
+    MenuPanelLoading.show('Refreshing the leaderboard.');
   }
   
   const refreshBtn = document.getElementById('leaderboardRefreshBtn');

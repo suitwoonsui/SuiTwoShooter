@@ -1,91 +1,57 @@
 // ==========================================
 // Transaction Status (chain-confirmed) API Route
-// Uses the browser-safe Sui JSON-RPC proxy to fetch tx effects and determine success.
+// Confirm through platform Sonar (gRPC), not GraphQL or public JSON-RPC.
 // ==========================================
 
 import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler, getDigestParam } from '@/lib/api/api-handler';
+import { platformSonarClient } from '@/lib/services/platform/client/platform-client';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
 }
 
-type SuiJsonRpcResponse<T> =
-  | { jsonrpc: '2.0'; id: string | number | null; result: T }
-  | { jsonrpc: '2.0'; id: string | number | null; error: { code: number; message: string; data?: unknown } };
-
-function getNetworkFromRequest(request: NextRequest): 'testnet' | 'mainnet' {
-  const u = new URL(request.url);
-  const q = (u.searchParams.get('network') || '').trim().toLowerCase();
-  return q === 'mainnet' ? 'mainnet' : 'testnet';
-}
+type SonarTx = {
+  digest?: string;
+  effects?: { status?: { status?: string; error?: string } };
+};
 
 export const GET = withApiHandler(
-  async (request: NextRequest, context: { params: Promise<{ digest: string }> }) => {
+  async (_request: NextRequest, context: { params: Promise<{ digest: string }> }) => {
     const digest = await getDigestParam(context.params);
-    const network = getNetworkFromRequest(request);
-
-    // Call our own CORS-safe proxy, so frontend can also hit this endpoint safely.
-    const proxyUrl = new URL('/api/sui-json-rpc', request.url);
-    proxyUrl.searchParams.set('network', network);
-
-    const payload = {
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'sui_getTransactionBlock',
-      params: [
+    let tx: SonarTx | null = null;
+    try {
+      tx = (await platformSonarClient.getTransactionBlock({
         digest,
-        {
-          showEffects: true,
-          showEvents: false,
-          showInput: false,
-          showBalanceChanges: false,
-          showObjectChanges: false,
-        },
-      ],
-    };
-
-    const res = await fetch(proxyUrl.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
-    const data = (await res.json().catch(() => null)) as SuiJsonRpcResponse<any> | null;
-    if (!data) {
-      return { success: false, digest, exists: false, confirmed: false, status: 'unknown', error: 'Invalid RPC response' };
-    }
-    if ('error' in data) {
-      // Common for "not found yet" during propagation.
-      const msg = data.error?.message || 'RPC error';
-      const notFound = /not\s*found|Unknown transaction|Could not find transaction/i.test(msg);
+        options: { showEffects: true },
+      })) as SonarTx;
+    } catch (error) {
       return {
         success: true,
         digest,
-        exists: !notFound,
+        exists: false,
         confirmed: false,
         status: 'unknown',
-        error: msg,
+        error: error instanceof Error ? error.message : 'Transaction not found',
       };
     }
 
-    const effects = (data.result as any)?.effects;
-    const statusObj = effects?.status;
-    const status =
-      (statusObj && typeof statusObj === 'object' && typeof statusObj.status === 'string')
-        ? String(statusObj.status)
-        : 'unknown';
-    const error = statusObj?.error != null ? String(statusObj.error) : undefined;
+    if (!tx?.digest && !tx?.effects) {
+      return { success: true, digest, exists: false, confirmed: false, status: 'unknown' };
+    }
 
+    const raw = String(tx.effects?.status?.status || '').toLowerCase();
+    const status = raw === 'success' ? 'success' : raw === 'failure' ? 'failure' : 'unknown';
     return {
       success: true,
-      digest,
+      digest: tx.digest || digest,
       exists: true,
       confirmed: status === 'success' || status === 'failure',
       status,
-      error,
+      ...(status === 'failure'
+        ? { error: tx.effects?.status?.error || 'Transaction failed on chain' }
+        : {}),
     };
   }
 );
-

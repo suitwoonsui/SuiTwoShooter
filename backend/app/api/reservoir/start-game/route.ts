@@ -1,7 +1,9 @@
 // ==========================================
 // Start Game — consume 1 credit + optional items in one atomic tx via Channel batch.
-// POST /api/game-pass/start-game
-// Body: playerAddress, items? [{ itemId, level, quantity }]. Uses reservoir-consume-balance-and-items.
+// POST /api/reservoir/start-game
+// Body: playerAddress, items? [{ itemId, level, quantity }]. Uses reservoir-v2-consume-fungible-batch.
+// The app wallet signs. The bag is player-owned, so this succeeds only when the platform
+// lets AppExecutorCap spend that bag without a player signature.
 // ==========================================
 
 import { NextRequest } from 'next/server';
@@ -14,12 +16,13 @@ import {
   buildBatchViaChannel,
   platformTxClient,
   buildPlatformCallOptions,
-  getCorridorCapabilityObjectIdFromEnv,
-  invalidatePlayerGamePassCacheForAddress,
+  getAppExecutorCapObjectIdFromEnv,
+  platformGamePassClient,
 } from '@/lib/services/platform/client/platform-client';
-import { getConfig } from '@/config/config';
-import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
+import { applyKnownHoldingsChange } from '@/lib/cache/commit-player-copy';
+import { getReservoirExecutorWalletForCapOwner } from '@/lib/services/wallet/executor/reservoir-executor-wallet';
+import { CREDIT_UNIT_KEY, resolveAppHoldingsObjectId } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { holdingsUnitKey } from '@/lib/services/store/catalog/item-id';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -39,39 +42,53 @@ export const POST = withApiHandler(
     }
     PlatformValidators.validateAddress(playerAddress.trim());
 
-    const platformOptions = buildPlatformCallOptions(request, body);
-    const corridorCap = getCorridorCapabilityObjectIdFromEnv();
-    if (!corridorCap?.startsWith('0x')) {
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId) {
       throw new PlatformError(
         PlatformErrorCode.CONFIG_INVALID,
-        'CORRIDOR_CAPABILITY_OBJECT_ID (or _TESTNET/_MAINNET) is required for start-game.'
+        'APP_EXECUTOR_CAP_OBJECT_ID (or _TESTNET/_MAINNET) is required for start-game.'
       );
     }
-    const adminWallet = getAdminWalletService();
-    const gameWalletAddress = adminWallet.getAddress();
 
-    const platformItems =
-      Array.isArray(items) && items.length > 0
-        ? items.map((item) => ({
-            itemKey: toDynamicProvisionKey(item.itemId),
-            level: item.level,
-            quantity: item.quantity,
-          }))
-        : [];
+    const platformOptions = buildPlatformCallOptions(request, body);
+    await platformGamePassClient.getGamePassStatus(playerAddress.trim(), platformOptions);
+    const executorWallet = await getReservoirExecutorWalletForCapOwner();
+    const gameWalletAddress = executorWallet.getAddress();
 
-    // Use Channel batch: one operation = one atomic tx (credit + items)
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress.trim(), platformOptions);
+    if (!holdingsObjectId) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'No app play wallet for this address. Buy credits once so the wallet bag is created, then start again.'
+      );
+    }
+
+    const nonce = `${Date.now()}`;
+    const lines = [
+      { unitKey: CREDIT_UNIT_KEY, amount: 1, actionRef: `start-game:credit:${nonce}` },
+      ...items
+        .filter((item) => item?.itemId && Number(item.quantity) > 0)
+        .map((item, index) => {
+          const unitKey = holdingsUnitKey(item.itemId, item.level);
+          return {
+            unitKey,
+            amount: item.quantity,
+            actionRef: `start-game:${unitKey}:${nonce}:${index}`,
+          };
+        }),
+    ];
+
     const batchRes = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'reservoir-consume-balance-and-items',
+            operationId: 'reservoir-v2-consume-fungible-batch',
             params: {
               playerAddress: playerAddress.trim(),
-              amount: 1,
-              balanceKey: 'credits',
-              items: platformItems,
-              corridorCapabilityObjectId: corridorCap,
+              lines,
+              holdingsObjectId,
               gameWalletAddress,
+              appExecutorCapObjectId,
             },
           },
         ],
@@ -86,7 +103,7 @@ export const POST = withApiHandler(
     }
 
     const txBase64 = batchRes.transactions[0];
-    const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(txBase64!, 'base64'));
+    const signed = await executorWallet.getKeypair().signTransaction(Buffer.from(txBase64!, 'base64'));
     const execRes = await platformTxClient.executeSigned(
       { transactionBytesBase64: txBase64!, signature: signed.signature },
       platformOptions
@@ -100,19 +117,23 @@ export const POST = withApiHandler(
       );
     }
 
-    PlatformLogger.info('Start game: credit and items consumed via channel batch', {
+    PlatformLogger.info('Start game: credit and items consumed via reservoir v2 batch', {
       playerAddress,
       digest: execRes.digest,
-      itemCount: platformItems.length,
+      itemCount: lines.length - 1,
     });
 
-    invalidatePlayerGamePassCacheForAddress(playerAddress.trim());
+    const playerCopy = applyKnownHoldingsChange(playerAddress.trim(), {
+      creditDelta: -1,
+      items: items.map((item) => ({ itemId: item.itemId, level: item.level, quantity: item.quantity })),
+    });
 
     return {
       success: true,
       digest: execRes.digest,
       playerAddress: playerAddress.trim(),
       message: 'Credit and items consumed. Game started.',
+      playerCopy,
     };
   },
   { logRequest: true }

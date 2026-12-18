@@ -1,0 +1,17 @@
+{
+  "ecosystemId": "suitwo",
+  "appId": "shooter",
+  "createPlayerPolicy": true,
+  "playerGrants": [
+    { "granteeAppId": "shooter", "namespace": "reservoir", "actions": 3 },
+    { "granteeAppId": "shooter", "namespace": "wake", "actions": 3 }
+  ],
+  "ecosystemNamespaces": [
+    { "namespace": "reservoir" },
+    { "namespace": "wake" }
+  ],
+  "adminAppGrants": [
+    { "granteeAppId": "shooter", "namespace": "reservoir", "actions": 3 },
+    { "granteeAppId": "shooter", "namespace": "wake", "actions": 3 }
+  ]
+}

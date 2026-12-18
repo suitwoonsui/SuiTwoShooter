@@ -63,7 +63,6 @@
   background: rgba(77, 162, 255, 0.2);
   border-color: rgba(77, 162, 255, 0.5);
   color: #fff;
-  transform: translateY(-2px);
 }
 
 .how-to-play-tab-btn.active {

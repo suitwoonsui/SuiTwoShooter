@@ -1,12 +1,9 @@
 // Game-owned balance checker; chain reads (getBalance, getCoins) go through platform Sonar.
-import { SuiClient } from '@mysten/sui/client';
 import { callPlatformSonarBatch, getSonarClient } from '@/lib/services/platform/client/platform-client';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 
 export interface BalanceCheckOptions {
-  /** @deprecated Chain reads use Sonar; client no longer used for getBalance/getCoins. Kept for backward compatibility. */
-  client: SuiClient;
   /** Wallet address to check balance for */
   walletAddress: string;
   /** Required gas budget for the transaction */
@@ -39,7 +36,6 @@ export async function checkBalanceBeforeTransaction(
   options: BalanceCheckOptions
 ): Promise<BalanceCheckResult> {
   const {
-    client,
     walletAddress,
     gasBudget,
     buffer = 100_000_000, // Default 0.1 SUI buffer
@@ -128,7 +124,6 @@ export async function checkPlayerBalanceForTransaction(
   }
 ): Promise<BalanceCheckResult> {
   const {
-    client,
     walletAddress,
     gasBudget,
     paymentAmount = 0,
@@ -204,7 +199,6 @@ export async function checkPlayerTokenBalanceForPurchase(
   requiredTokenAmount: string;
 }> {
   const {
-    client,
     walletAddress,
     gasBudget,
     paymentTokenType,

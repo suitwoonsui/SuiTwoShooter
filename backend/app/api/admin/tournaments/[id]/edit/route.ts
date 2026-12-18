@@ -8,6 +8,7 @@ import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { getTournamentService } from '@/lib/services/tournament/core/tournament-service';
+import { tournamentDurationError } from '@/lib/services/tournament/payout-rules';
 import { assertGameAdminServerConfigured } from '@/lib/auth';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import {
@@ -130,6 +131,16 @@ export const POST = withApiHandler(
     const currentTime = Date.now();
     if (currentTime >= tournament.startTime) {
       throw new Error('Cannot edit tournament that has already started');
+    }
+
+    const timesChanging = (startTime != null && startTime > 0) || (endTime != null && endTime > 0);
+    if (timesChanging) {
+      const nextStart = startTime != null && startTime > 0 ? startTime : tournament.startTime;
+      const nextEnd = endTime != null && endTime > 0 ? endTime : tournament.endTime;
+      const durationError = tournamentDurationError(Number(nextStart), Number(nextEnd));
+      if (durationError) {
+        throw new Error(durationError);
+      }
     }
 
     const corridorAdminCapId = getCorridorAdminCapabilityObjectIdFromEnv();

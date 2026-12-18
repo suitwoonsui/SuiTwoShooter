@@ -56,7 +56,7 @@ const AVAILABLE_ITEMS = [
 // Wizard state
 let wizardState = {
   currentStep: 1,
-  totalSteps: 7,
+  totalSteps: 4,
   tournamentData: {
     name: '',
     category: null,
@@ -82,6 +82,11 @@ let wizardState = {
   anteInputMode: 'usd',
 };
 
+/** Bumped when the wizard opens or closes so a slow badge read cannot update a newer session. */
+let tournamentCreationSession = 0;
+/** In-flight badge read for the open wizard. Later steps wait on this only if it has not finished. */
+let badgeDiscountLoad = Promise.resolve();
+
 /** Last time we showed the "connect wallet" alert (ms). Used to show only one reminder even if button fires multiple times. */
 var _lastConnectWalletAlertAt = 0;
 var _CONNECT_WALLET_ALERT_THROTTLE_MS = 2000;
@@ -103,10 +108,12 @@ async function showTournamentCreation() {
     return;
   }
 
+  const session = ++tournamentCreationSession;
+
   // Reset wizard state
   wizardState = {
     currentStep: 1,
-    totalSteps: 7,
+    totalSteps: 4,
     tournamentData: {
       name: '',
       category: null,
@@ -129,16 +136,7 @@ async function showTournamentCreation() {
     anteInputMode: 'usd',
   };
 
-  // Load badge discount and preload default rewards (so Rewards step is ready when user reaches it)
-  await loadBadgeDiscount(walletAddress);
-  getDefaultRewardConfigForDisplay().then((config) => {
-    wizardState.defaultRewardConfigForDisplay = config;
-    log.info('TOURNAMENT CREATION', 'Default rewards preloaded');
-  }).catch((err) => {
-    log.warn('TOURNAMENT CREATION', 'Default rewards preload failed (will load on Rewards step)', err);
-  });
-
-  // Create modal
+  // Create modal first. Badge and reward lookups stay in the background so the click is visible immediately.
   const viewportContainer = document.querySelector('.viewport-container');
   if (!viewportContainer) {
     console.error('❌ [TOURNAMENT CREATION] Viewport container not found!');
@@ -163,6 +161,15 @@ async function showTournamentCreation() {
 
   // Attach event listeners
   attachEventListeners();
+
+  badgeDiscountLoad = loadBadgeDiscount(walletAddress, session);
+  getDefaultRewardConfigForDisplay().then((config) => {
+    if (session !== tournamentCreationSession) return;
+    wizardState.defaultRewardConfigForDisplay = config;
+    log.info('TOURNAMENT CREATION', 'Default rewards preloaded');
+  }).catch((err) => {
+    log.warn('TOURNAMENT CREATION', 'Default rewards preload failed (will load on Rewards step)', err);
+  });
 }
 
 // Expose to window immediately after function declaration to prevent race conditions
@@ -176,16 +183,17 @@ if (typeof window !== 'undefined') {
 function createModalHTML() {
   return `
     <div class="tournament-creation-content">
-      <!-- Header -->
-      <div class="tournament-creation-header">
-        <h2>🏆 Create Tournament</h2>
-        <button class="tournament-creation-close" onclick="closeTournamentCreation()">×</button>
-      </div>
+      ${window.roomHeaderHtml({
+        className: 'tournament-creation-header',
+        gold: true,
+        title: 'Create Tournament',
+        back: { id: 'tournamentCreationLeaveBtn', label: 'Back to Tournaments', onclick: 'closeTournamentCreation()' }
+      })}
 
       <!-- Progress Bar -->
       <div class="tournament-creation-progress">
         ${Array.from({ length: wizardState.totalSteps }, (_, i) => `
-          <div class="progress-step ${i + 1 === wizardState.currentStep ? 'active' : ''} ${i + 1 < wizardState.currentStep ? 'completed' : ''}">
+          <div class="progress-step ${i + 1 === wizardState.currentStep ? 'active' : ''} ${i + 1 < wizardState.currentStep ? 'completed is-clickable' : ''}" ${i + 1 < wizardState.currentStep ? `onclick="tournamentCreationGoToStep(${i + 1})" role="button" tabindex="0"` : ''}>
             <div class="progress-step-number">${i + 1}</div>
             <div class="progress-step-label">${getStepLabel(i + 1)}</div>
           </div>
@@ -254,13 +262,10 @@ function createModalHTML() {
  */
 function getStepLabel(step) {
   const labels = {
-    1: 'Name',
-    2: 'Category',
-    3: 'Schedule',
-    4: 'Entry Fee',
-    5: 'Ante',
-    6: 'Rewards',
-    7: 'Review',
+    1: 'Setup',
+    2: 'Schedule',
+    3: 'Rewards',
+    4: 'Review',
   };
   return labels[step] || `Step ${step}`;
 }
@@ -282,28 +287,19 @@ function renderStep(step) {
   // Render step content
   switch (step) {
     case 1:
-      stepContent.innerHTML = renderStep1Name();
+      stepContent.innerHTML = renderStepSetup();
       break;
     case 2:
-      stepContent.innerHTML = renderStep2Category();
+      ensureScheduleDefaults();
+      stepContent.innerHTML = renderStepSchedule();
       break;
     case 3:
-      stepContent.innerHTML = renderStep3Schedule();
-      break;
-    case 4:
-      stepContent.innerHTML = renderStep4EntryFee();
-      break;
-    case 5:
-      stepContent.innerHTML = renderStep6Ante();
-      break;
-    case 6:
-      stepContent.innerHTML = renderStep5Rewards();
-      // Load default rewards preview if default mode is selected
+      stepContent.innerHTML = renderStepRewardsAndAnte();
       setTimeout(() => {
         loadAndRenderDefaultRewardsPreview();
       }, 100);
       break;
-    case 7:
+    case 4:
       stepContent.innerHTML = renderStep7Review();
       break;
     default:
@@ -314,39 +310,49 @@ function renderStep(step) {
   attachStepEventListeners(step);
 }
 
+function formatDateTimeLocal(date) {
+  if (!date) return '';
+  const d = new Date(date);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hours = String(d.getHours()).padStart(2, '0');
+  const minutes = String(d.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day}T${hours}:${minutes}`;
+}
+
+function ensureScheduleDefaults() {
+  const now = Date.now();
+  if (!wizardState.tournamentData.startTime) {
+    wizardState.tournamentData.startTime = now + 24 * 60 * 60 * 1000;
+  }
+  if (!wizardState.tournamentData.endTime) {
+    wizardState.tournamentData.endTime = wizardState.tournamentData.startTime + 7 * 24 * 60 * 60 * 1000;
+  }
+}
+
 /**
- * Step 1: Tournament Name
+ * Step 1: Name and category
  */
-function renderStep1Name() {
+function renderStepSetup() {
+  const categories = Object.entries(TOURNAMENT_CATEGORIES);
   return `
     <div class="tournament-creation-step">
-      <h3>Tournament Name</h3>
-      <p>Choose a name for your tournament</p>
-      <input 
-        type="text" 
-        id="tournamentNameInput" 
-        class="tournament-creation-input" 
+      <h3>Tournament setup</h3>
+      <p>Name the tournament and choose what players compete for.</p>
+      <label for="tournamentNameInput">Name</label>
+      <input
+        type="text"
+        id="tournamentNameInput"
+        class="tournament-creation-input"
         placeholder="e.g., Weekly High Score Challenge"
         value="${wizardState.tournamentData.name}"
         maxlength="100"
       />
       <p class="tournament-creation-hint">Maximum 100 characters</p>
-    </div>
-  `;
-}
-
-/**
- * Step 2: Category
- */
-function renderStep2Category() {
-  const categories = Object.entries(TOURNAMENT_CATEGORIES);
-  return `
-    <div class="tournament-creation-step">
-      <h3>Tournament Category</h3>
-      <p>Select what players will compete for</p>
       <div class="tournament-creation-category-grid">
         ${categories.map(([key, cat]) => `
-          <div 
+          <div
             class="tournament-creation-category-card ${wizardState.tournamentData.category === key ? 'selected' : ''}"
             data-category="${key}"
             onclick="selectTournamentCategory('${key}')"
@@ -362,71 +368,46 @@ function renderStep2Category() {
 }
 
 /**
- * Step 3: Schedule
+ * Step 2: Schedule and entry fee
  */
-function renderStep3Schedule() {
+function renderStepSchedule() {
   const now = new Date();
-  const defaultStart = new Date(now.getTime() + 24 * 60 * 60 * 1000); // Tomorrow
-  const defaultEnd = new Date(defaultStart.getTime() + 7 * 24 * 60 * 60 * 1000); // 7 days later
-
-  const formatDateTime = (date) => {
-    if (!date) return '';
-    const d = new Date(date);
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    const hours = String(d.getHours()).padStart(2, '0');
-    const minutes = String(d.getMinutes()).padStart(2, '0');
-    return `${year}-${month}-${day}T${hours}:${minutes}`;
-  };
-
   return `
     <div class="tournament-creation-step">
-      <h3>Tournament Schedule</h3>
-      <p>Set when your tournament starts and ends</p>
+      <h3>When and how to enter</h3>
+      <p>Set the window and how many tickets a player spends to enter.</p>
       <div class="tournament-creation-schedule">
         <div class="schedule-field">
-          <label>Start Time</label>
-          <input 
-            type="datetime-local" 
-            id="tournamentStartTimeInput" 
+          <label for="tournamentStartTimeInput">Start</label>
+          <input
+            type="datetime-local"
+            id="tournamentStartTimeInput"
             class="tournament-creation-input"
-            value="${formatDateTime(wizardState.tournamentData.startTime || defaultStart)}"
-            min="${formatDateTime(now)}"
+            value="${formatDateTimeLocal(wizardState.tournamentData.startTime)}"
+            min="${formatDateTimeLocal(now)}"
           />
         </div>
         <div class="schedule-field">
-          <label>End Time</label>
-          <input 
-            type="datetime-local" 
-            id="tournamentEndTimeInput" 
+          <label for="tournamentEndTimeInput">End</label>
+          <input
+            type="datetime-local"
+            id="tournamentEndTimeInput"
             class="tournament-creation-input"
-            value="${formatDateTime(wizardState.tournamentData.endTime || defaultEnd)}"
-            min="${formatDateTime(now)}"
+            value="${formatDateTimeLocal(wizardState.tournamentData.endTime)}"
+            min="${formatDateTimeLocal(wizardState.tournamentData.startTime || now)}"
+            max="${formatDateTimeLocal((wizardState.tournamentData.startTime || now.getTime()) + (30 * 24 * 60 * 60 * 1000))}"
           />
         </div>
       </div>
-      <p class="tournament-creation-hint">Tournament must start in the future and end after it starts</p>
-    </div>
-  `;
-}
-
-/**
- * Step 4: Entry Fee
- */
-function renderStep4EntryFee() {
-  return `
-    <div class="tournament-creation-step">
-      <h3>Entry Fee</h3>
-      <p>How many tournament tickets are required to enter?</p>
-      <input 
-        type="number" 
-        id="tournamentEntryFeeInput" 
-        class="tournament-creation-input" 
+      <label for="tournamentEntryFeeInput">Entry fee</label>
+      <input
+        type="number"
+        id="tournamentEntryFeeInput"
+        class="tournament-creation-input"
         min="1"
         value="${wizardState.tournamentData.entryFeeTickets}"
       />
-      <p class="tournament-creation-hint">Players need this many tournament tickets to enter</p>
+      <p class="tournament-creation-hint">Starts in the future, ends after it starts, and runs for at most 30 days. Players spend this many tickets to enter.</p>
     </div>
   `;
 }
@@ -443,31 +424,19 @@ function renderStep5Rewards() {
                       wizardState.tournamentData.rewardConfig._isDefault !== false);
   
   return `
-    <div class="tournament-creation-step">
-      <h3>Reward Configuration</h3>
-      <p>Choose default rewards or configure custom rewards</p>
+    <div class="tournament-creation-section">
+      <h3>Rewards</h3>
+      <p>Choose the admin list, or build your own. The preview under Default is the list players will see.</p>
       
       <div class="tournament-creation-reward-choice">
         <div class="reward-choice-card ${useDefault ? 'selected' : ''}" onclick="selectDefaultRewards()">
-          <h4>Use Default Rewards</h4>
-          <p>Standard tournament reward system (set by admin):</p>
-          <ul>
-            <li>Top 3: MEWS tokens (50%, 30%, 20%)</li>
-            <li>Top 10: Items (rank-based)</li>
-            <li>No additional cost</li>
-            <li>Cannot be customized by users</li>
-          </ul>
+          <h4>Default rewards</h4>
+          <p>Uses the admin reward list. No extra reward cost.</p>
         </div>
         
         <div class="reward-choice-card ${!useDefault ? 'selected' : ''}" onclick="selectCustomRewards()">
-          <h4>Configure Custom Rewards</h4>
-          <p>Full control over rewards:</p>
-          <ul>
-            <li>Set reward depth</li>
-            <li>Configure items per rank</li>
-            <li>Set pool rewards</li>
-            <li>Payment required for rewards</li>
-          </ul>
+          <h4>Custom rewards</h4>
+          <p>You set the items and the MEWS split. Custom rewards add a cost.</p>
         </div>
       </div>
 
@@ -578,6 +547,7 @@ function renderCustomRewardsConfig(isDefaultMode = false) {
     poolSource: 0,
     itemRewards: {},
   };
+  const poolSum = (config.poolDistribution || []).reduce((sum, pct) => sum + Number(pct || 0), 0);
 
   return `
     <div class="custom-rewards-config">
@@ -608,21 +578,24 @@ function renderCustomRewardsConfig(isDefaultMode = false) {
       </div>
 
       <div class="reward-config-section">
-        <label>Pool Distribution (%)</label>
-        <div id="poolDistributionInputs">
+        <label>MEWS split by place</label>
+        <div id="poolDistributionInputs" class="pool-dist-list">
           ${config.poolDistribution.map((pct, idx) => `
-            <input 
-              type="number" 
-              class="tournament-creation-input pool-dist-input" 
-              min="0" 
-              max="100"
-              value="${pct}"
-              data-rank="${idx + 1}"
-              onchange="updatePoolDistribution(${idx + 1}, this.value)"
-            />
+            <label class="pool-dist-field">
+              <span>${poolPlaceLabel(idx)}</span>
+              <input
+                type="number"
+                class="tournament-creation-input pool-dist-input"
+                min="0"
+                max="100"
+                value="${pct}"
+                data-rank="${idx + 1}"
+                oninput="updatePoolDistribution(${idx + 1}, this.value)"
+              />
+            </label>
           `).join('')}
         </div>
-        <p class="tournament-creation-hint">Must sum to 100%</p>
+        <p id="poolDistributionSum" class="tournament-creation-hint${poolSum === 100 ? '' : ' is-invalid'}">Total ${poolSum}%. Must equal 100%.</p>
       </div>
 
       <div class="reward-config-section">
@@ -799,6 +772,60 @@ function formatTokenDisplay(human, token) {
 /**
  * Step 6: Starting Ante
  */
+function poolPlaceLabel(index) {
+  const n = index + 1;
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  switch (n % 10) {
+    case 1: return `${n}st`;
+    case 2: return `${n}nd`;
+    case 3: return `${n}rd`;
+    default: return `${n}th`;
+  }
+}
+
+function runningTotalParts() {
+  const creationFee = 5;
+  const ante = (wizardState.tournamentData.startingAnteUSDCents || 0) / 100;
+  const reward = isCustomRewards() && wizardState.rewardCost ? Number(wizardState.rewardCost.totalCost) || 0 : 0;
+  return { creationFee, ante, reward, total: creationFee + ante + reward };
+}
+
+function renderRunningTotal() {
+  const parts = runningTotalParts();
+  return `
+    <div class="tournament-running-total" id="tournamentRunningTotal">
+      <span>Creation fee $${parts.creationFee.toFixed(2)}</span>
+      <span>Ante $${parts.ante.toFixed(2)}</span>
+      <span>Rewards $${parts.reward.toFixed(2)}</span>
+      <strong>Total $${parts.total.toFixed(2)}</strong>
+    </div>
+  `;
+}
+
+function paintRunningTotal() {
+  const el = document.getElementById('tournamentRunningTotal');
+  if (!el) return;
+  const holder = document.createElement('div');
+  holder.innerHTML = renderRunningTotal();
+  el.replaceWith(holder.firstElementChild);
+}
+
+function renderStepRewardsAndAnte() {
+  return `
+    <div class="tournament-creation-step">
+      ${renderStep6Ante()}
+      ${renderStep5Rewards()}
+      ${renderRunningTotal()}
+    </div>
+  `;
+}
+
+function renderRewardsStep() {
+  readAnteFromDom();
+  renderStep(3);
+}
+
 function renderStep6Ante() {
   const anteCents = wizardState.tournamentData.startingAnteUSDCents || 0;
   const anteUSD = anteCents / 100;
@@ -807,9 +834,9 @@ function renderStep6Ante() {
   const tokenHuman = usdCentsToTokenHuman(anteCents, anteToken);
   const tokenDisplay = tokenHuman != null ? formatTokenDisplay(tokenHuman, anteToken) : '—';
   return `
-    <div class="tournament-creation-step">
-      <h3>Starting Prize Pool Contribution</h3>
-      <p>Add to the prize pool (optional). Enter amount in <strong>$ USD</strong> or <strong>token amount</strong>.</p>
+    <div class="tournament-creation-section">
+      <h3>Starting prize pool</h3>
+      <p>Optional. The token here quotes the amount. The deposit to the prize vault is always MEWS. The $5 creation fee is paid on the last step, in the token you choose there.</p>
       <div class="tournament-creation-ante-row">
         <div class="tournament-creation-ante-amount-field">
           <label class="tournament-creation-ante-label">Enter amount in</label>
@@ -825,14 +852,12 @@ function renderStep6Ante() {
           </div>
           ${mode === 'usd' ? `
             <input type="number" id="tournamentAnteInput" class="tournament-creation-input" min="0" step="0.01" placeholder="0.00" value="${anteUSD > 0 ? anteUSD.toFixed(2) : ''}" aria-label="Ante in US dollars" />
-            <p class="tournament-creation-hint" id="anteConversionLine">${anteCents > 0 && tokenDisplay !== '—' ? `≈ ${tokenDisplay} ${anteToken}` : ''}</p>
           ` : `
             <input type="number" id="tournamentAnteTokenInput" class="tournament-creation-input" min="0" step="0.000001" placeholder="0" value="${tokenHuman > 0 ? String(tokenHuman) : ''}" aria-label="Ante in token amount" />
-            <p class="tournament-creation-hint" id="anteConversionLine">${anteCents > 0 ? `≈ $${anteUSD.toFixed(2)} USD` : ''}</p>
           `}
         </div>
         <div class="tournament-creation-ante-token-field">
-          <label for="tournamentAnteTokenSelect" class="tournament-creation-ante-label">Input token</label>
+          <label for="tournamentAnteTokenSelect" class="tournament-creation-ante-label">Quote in</label>
           <select id="tournamentAnteTokenSelect" class="tournament-creation-input tournament-creation-ante-token-select" aria-label="Token used to quote ante value">
             <option value="SUI" ${anteToken === 'SUI' ? 'selected' : ''}>SUI</option>
             <option value="MEWS" ${anteToken === 'MEWS' ? 'selected' : ''}>MEWS</option>
@@ -840,14 +865,9 @@ function renderStep6Ante() {
           </select>
         </div>
       </div>
-      <p class="tournament-creation-hint">
-        This ante is separate from the creation fee. Ante goes into the prize pool vault; creation fee ($5.00) goes to operations and does not enter the prize pool.
-      </p>
-      ${anteCents > 0 ? `
-        <p class="tournament-creation-hint" style="margin-top: 0.5rem; font-style: italic;">
-          <strong>Important:</strong> Ante payment is converted to <strong>MEWS</strong> for pool vault deposit, regardless of payment token.
-        </p>
-      ` : ''}
+      <p class="tournament-creation-hint" id="anteConversionLine">${mode === 'usd'
+        ? (anteCents > 0 && tokenDisplay !== '—' ? `≈ ${tokenDisplay} ${anteToken}. Deposited to the prize vault as MEWS.` : 'Deposited to the prize vault as MEWS.')
+        : (anteCents > 0 ? `≈ $${anteUSD.toFixed(2)} USD. Deposited to the prize vault as MEWS.` : 'Deposited to the prize vault as MEWS.')}</p>
     </div>
   `;
 }
@@ -871,6 +891,56 @@ function isCustomRewards() {
   return r != null && r._isDefault === false;
 }
 
+function renderRewardSummary() {
+  if (!isCustomRewards()) {
+    const cfg = wizardState.defaultRewardConfigForDisplay;
+    const depth = cfg && cfg.rewardDepth ? cfg.rewardDepth : 10;
+    const split = cfg && Array.isArray(cfg.poolDistribution) && cfg.poolDistribution.length
+      ? ` MEWS split ${cfg.poolDistribution.join('/')}.`
+      : '';
+    return `Default rewards. Items for the top ${depth}.${split} No reward cost.`;
+  }
+  const config = wizardState.tournamentData.rewardConfig;
+  const split = Array.isArray(config.poolDistribution) ? config.poolDistribution.join('/') : '';
+  return `Custom rewards. Items for the top ${config.rewardDepth}. MEWS for the top ${config.poolDepth}${split ? ` (${split})` : ''}.`;
+}
+
+function readAnteFromDom() {
+  const anteTokenSelect = document.getElementById('tournamentAnteTokenSelect');
+  const anteInput = document.getElementById('tournamentAnteInput');
+  const anteTokenInput = document.getElementById('tournamentAnteTokenInput');
+  if (!anteTokenSelect && !anteInput && !anteTokenInput) return;
+  if (anteTokenSelect) wizardState.tournamentData.startingAnteToken = anteTokenSelect.value || 'SUI';
+  const token = wizardState.tournamentData.startingAnteToken || 'SUI';
+  if (anteInput) {
+    wizardState.tournamentData.startingAnteUSDCents = Math.round((parseFloat(anteInput.value) || 0) * 100);
+  } else if (anteTokenInput) {
+    wizardState.tournamentData.startingAnteUSDCents = tokenHumanToUsdCents(parseFloat(anteTokenInput.value) || 0, token);
+  }
+}
+
+function paintAnteQuote() {
+  readAnteFromDom();
+  const line = document.getElementById('anteConversionLine');
+  const cents = wizardState.tournamentData.startingAnteUSDCents || 0;
+  const token = wizardState.tournamentData.startingAnteToken || 'SUI';
+  const usd = cents / 100;
+  if (line) {
+    if ((wizardState.anteInputMode || 'usd') === 'token') {
+      line.textContent = cents > 0
+        ? `≈ $${usd.toFixed(2)} USD. Deposited to the prize vault as MEWS.`
+        : 'Deposited to the prize vault as MEWS.';
+    } else {
+      const human = usdCentsToTokenHuman(cents, token);
+      const tokenDisplay = human != null ? formatTokenDisplay(human, token) : null;
+      line.textContent = cents > 0 && tokenDisplay
+        ? `≈ ${tokenDisplay} ${token}. Deposited to the prize vault as MEWS.`
+        : 'Deposited to the prize vault as MEWS.';
+    }
+  }
+  paintRunningTotal();
+}
+
 /**
  * Step 7: Review & Payment
  */
@@ -886,7 +956,8 @@ function renderStep7Review() {
   const customRewards = isCustomRewards();
   const rewardCostCents = customRewards && wizardState.rewardCost ? Math.round(wizardState.rewardCost.totalCost * 100) : 0;
   const rewardCostLine = rewardCostCents > 0 ? formatPaymentLineUsdAndToken(rewardCostCents, paymentToken) : null;
-  const paymentInTokenCents = creationFeeCents + rewardCostCents;
+  const antePaidInFeeToken = paymentToken === 'MEWS';
+  const paymentInTokenCents = creationFeeCents + rewardCostCents + (antePaidInFeeToken ? anteCents : 0);
   const paymentInTokenHuman = wizardState.prices && paymentInTokenCents > 0 ? usdCentsToTokenHuman(paymentInTokenCents, paymentToken) : null;
   const paymentInTokenDisplay = paymentInTokenHuman != null ? formatTokenDisplay(paymentInTokenHuman, paymentToken) : null;
   
@@ -902,6 +973,7 @@ function renderStep7Review() {
         <p><strong>End:</strong> ${formatDateTime(wizardState.tournamentData.endTime)}</p>
         <p><strong>Entry Fee:</strong> ${wizardState.tournamentData.entryFeeTickets} ticket(s)</p>
         <p><strong>Starting Ante:</strong> ${anteCents > 0 ? formatPaymentLineUsdAndToken(anteCents, anteToken) : '$0.00'}</p>
+        <p><strong>Rewards:</strong> ${renderRewardSummary()}</p>
       </div>
 
       <div class="review-section">
@@ -921,7 +993,7 @@ function renderStep7Review() {
         </select>
         ${paymentInTokenDisplay != null ? `
           <p class="tournament-creation-hint" style="margin-top: 0.5rem; color: #d4af37;">
-            You will pay: <strong>${paymentInTokenDisplay} ${paymentToken}</strong> ($${(paymentInTokenCents / 100).toFixed(2)} USD) for creation fee${rewardCostCents > 0 ? ' and custom rewards' : ''}.
+            You will pay: <strong>${paymentInTokenDisplay} ${paymentToken}</strong> ($${(paymentInTokenCents / 100).toFixed(2)} USD) for the creation fee${rewardCostCents > 0 ? ' and custom rewards' : ''}${antePaidInFeeToken && anteCents > 0 ? ' and the ante' : ''}.${anteCents > 0 && !antePaidInFeeToken ? ` The same approval also sends the ante: <strong>${anteLine}</strong>.` : ''}
           </p>
         ` : `
           <p class="tournament-creation-hint" style="margin-top: 0.25rem;">Token used to pay the creation fee${customRewards && rewardCostCents > 0 ? ' and custom reward cost' : ''}. Ante is always funded to the vault in MEWS.</p>
@@ -959,14 +1031,20 @@ function formatDateTime(timestamp) {
  * Update progress bar
  */
 function updateProgressBar() {
-  const steps = document.querySelectorAll('.progress-step');
+  const steps = document.querySelectorAll('.tournament-creation-progress .progress-step');
   steps.forEach((step, idx) => {
     const stepNum = idx + 1;
-    step.classList.remove('active', 'completed');
+    step.classList.remove('active', 'completed', 'is-clickable');
+    step.onclick = null;
+    step.removeAttribute('role');
+    step.removeAttribute('tabindex');
     if (stepNum === wizardState.currentStep) {
       step.classList.add('active');
     } else if (stepNum < wizardState.currentStep) {
-      step.classList.add('completed');
+      step.classList.add('completed', 'is-clickable');
+      step.setAttribute('role', 'button');
+      step.tabIndex = 0;
+      step.onclick = () => window.tournamentCreationGoToStep(stepNum);
     }
   });
 }
@@ -998,7 +1076,7 @@ function updateNavigationButtons() {
  */
 function attachEventListeners() {
   // Close button
-  const closeBtn = document.querySelector('.tournament-creation-close');
+  const closeBtn = document.getElementById('tournamentCreationLeaveBtn');
   if (closeBtn) {
     closeBtn.addEventListener('click', closeTournamentCreation);
   }
@@ -1009,7 +1087,7 @@ function attachEventListeners() {
  */
 function attachStepEventListeners(step) {
   switch (step) {
-    case 1:
+    case 1: {
       const nameInput = document.getElementById('tournamentNameInput');
       if (nameInput) {
         nameInput.addEventListener('input', (e) => {
@@ -1017,12 +1095,24 @@ function attachStepEventListeners(step) {
         });
       }
       break;
-    case 3:
+    }
+    case 2: {
       const startInput = document.getElementById('tournamentStartTimeInput');
       const endInput = document.getElementById('tournamentEndTimeInput');
+      const entryFeeInput = document.getElementById('tournamentEntryFeeInput');
       if (startInput) {
         startInput.addEventListener('change', (e) => {
-          wizardState.tournamentData.startTime = new Date(e.target.value).getTime();
+          const startMs = new Date(e.target.value).getTime();
+          wizardState.tournamentData.startTime = startMs;
+          if (endInput && Number.isFinite(startMs)) {
+            const maxEnd = startMs + 30 * 24 * 60 * 60 * 1000;
+            endInput.min = formatDateTimeLocal(startMs);
+            endInput.max = formatDateTimeLocal(maxEnd);
+            if (wizardState.tournamentData.endTime > maxEnd) {
+              wizardState.tournamentData.endTime = maxEnd;
+              endInput.value = formatDateTimeLocal(maxEnd);
+            }
+          }
         });
       }
       if (endInput) {
@@ -1030,73 +1120,55 @@ function attachStepEventListeners(step) {
           wizardState.tournamentData.endTime = new Date(e.target.value).getTime();
         });
       }
-      break;
-    case 4:
-      const entryFeeInput = document.getElementById('tournamentEntryFeeInput');
       if (entryFeeInput) {
         entryFeeInput.addEventListener('change', (e) => {
-          wizardState.tournamentData.entryFeeTickets = parseInt(e.target.value) || 1;
-        });
-      }
-      break;
-    case 5: {
-      // Ante step: fetch prices only once; re-render only when prices first arrive (avoids infinite loop)
-      const hadPrices = !!(wizardState.prices && wizardState.decimals);
-      fetchTournamentPrices().then(() => {
-        if (wizardState.currentStep === 5 && !hadPrices) renderStep(5);
-      });
-      const anteModeRadios = document.querySelectorAll('input[name="anteMode"]');
-      anteModeRadios.forEach((radio) => {
-        radio.addEventListener('change', (e) => {
-          wizardState.anteInputMode = e.target.value;
-          renderStep(5);
-        });
-      });
-      const anteInputUsd = document.getElementById('tournamentAnteInput');
-      if (anteInputUsd) {
-        const updateFromUsd = () => {
-          const value = parseFloat(anteInputUsd.value) || 0;
-          wizardState.tournamentData.startingAnteUSDCents = Math.round(value * 100);
-          renderStep(5);
-        };
-        anteInputUsd.addEventListener('input', updateFromUsd);
-        anteInputUsd.addEventListener('change', updateFromUsd);
-      }
-      const anteInputToken = document.getElementById('tournamentAnteTokenInput');
-      if (anteInputToken) {
-        const updateFromToken = () => {
-          const tokenSelect = document.getElementById('tournamentAnteTokenSelect');
-          const token = tokenSelect ? tokenSelect.value : wizardState.tournamentData.startingAnteToken || 'SUI';
-          const human = parseFloat(anteInputToken.value) || 0;
-          wizardState.tournamentData.startingAnteUSDCents = tokenHumanToUsdCents(human, token);
-          renderStep(5);
-        };
-        anteInputToken.addEventListener('input', updateFromToken);
-        anteInputToken.addEventListener('change', updateFromToken);
-      }
-      const anteTokenSelect = document.getElementById('tournamentAnteTokenSelect');
-      if (anteTokenSelect) {
-        anteTokenSelect.addEventListener('change', (e) => {
-          wizardState.tournamentData.startingAnteToken = e.target.value;
-          renderStep(5);
+          wizardState.tournamentData.entryFeeTickets = parseInt(e.target.value, 10) || 1;
         });
       }
       break;
     }
-    case 7: {
+    case 3: {
+      const hadPrices = !!(wizardState.prices && wizardState.decimals);
+      fetchTournamentPrices().then(() => {
+        if (wizardState.currentStep === 3 && !hadPrices) renderStep(3);
+      });
+      document.querySelectorAll('input[name="anteMode"]').forEach((radio) => {
+        radio.addEventListener('change', (e) => {
+          readAnteFromDom();
+          wizardState.anteInputMode = e.target.value;
+          renderStep(3);
+        });
+      });
+      const anteInputUsd = document.getElementById('tournamentAnteInput');
+      if (anteInputUsd) {
+        anteInputUsd.addEventListener('input', paintAnteQuote);
+      }
+      const anteInputToken = document.getElementById('tournamentAnteTokenInput');
+      if (anteInputToken) {
+        anteInputToken.addEventListener('input', paintAnteQuote);
+      }
+      const anteTokenSelect = document.getElementById('tournamentAnteTokenSelect');
+      if (anteTokenSelect) {
+        anteTokenSelect.addEventListener('change', (e) => {
+          readAnteFromDom();
+          wizardState.tournamentData.startingAnteToken = e.target.value;
+          renderStep(3);
+        });
+      }
+      break;
+    }
+    case 4: {
       const hadPricesReview = !!(wizardState.prices && wizardState.decimals);
       fetchTournamentPrices().then(() => {
-        if (wizardState.currentStep === 7 && !hadPricesReview) renderStep(7);
+        if (wizardState.currentStep === 4 && !hadPricesReview) renderStep(4);
       });
       const paymentTokenSelect = document.getElementById('paymentTokenSelect');
       if (paymentTokenSelect) {
-        // Load balance for initially selected token
         updatePaymentTokenBalance(wizardState.tournamentData.paymentToken);
-        
         paymentTokenSelect.addEventListener('change', (e) => {
           wizardState.tournamentData.paymentToken = e.target.value;
           updatePaymentTokenBalance(e.target.value);
-          renderStep(7);
+          renderStep(4);
         });
       }
       break;
@@ -1115,44 +1187,46 @@ async function updatePaymentTokenBalance(paymentToken) {
   const loadingEl = balanceContainer.querySelector('.balance-loading');
   const amountEl = balanceContainer.querySelector('.balance-amount');
   const errorEl = balanceContainer.querySelector('.balance-error');
-  
-  // Hide all states
-  if (loadingEl) loadingEl.style.display = 'none';
-  if (amountEl) amountEl.style.display = 'none';
-  if (errorEl) errorEl.style.display = 'none';
+  const token = String(paymentToken || 'MEWS').toLowerCase();
+  balanceContainer.setAttribute('data-balance-token', token);
   
   const walletAddress = getWalletAddress();
   if (!walletAddress) {
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (amountEl) amountEl.style.display = 'none';
     if (errorEl) {
       errorEl.textContent = 'Wallet not connected';
       errorEl.style.display = 'block';
     }
     return;
   }
+
+  if (window.TokenBalanceUtils && typeof window.TokenBalanceUtils.paintDisplayedBalances === 'function') {
+    if (loadingEl && (!amountEl || amountEl.style.display === 'none')) loadingEl.style.display = 'block';
+    await window.TokenBalanceUtils.paintDisplayedBalances();
+    return;
+  }
   
-  // Show loading
+  // Hide all states
+  if (loadingEl) loadingEl.style.display = 'none';
+  if (amountEl) amountEl.style.display = 'none';
+  if (errorEl) errorEl.style.display = 'none';
   if (loadingEl) loadingEl.style.display = 'block';
   
   try {
-    // Use testnet for balance checks (same network as payments)
+    // Balance reads go through the game backend (platform Sonar). The wallet bundle's
+    // public fullnode call is blocked in the browser and surfaces as "Failed to fetch".
     const network = 'testnet';
+    const tokenKey = String(paymentToken || '').toLowerCase();
     let balanceResult = null;
-    
-    if (paymentToken === 'SUI') {
-      if (window.walletAPIInstance && typeof window.walletAPIInstance.checkSUIBalance === 'function') {
-        balanceResult = await window.walletAPIInstance.checkSUIBalance(walletAddress, network);
-      }
-    } else if (paymentToken === 'MEWS') {
-      if (window.walletAPIInstance && typeof window.walletAPIInstance.checkMEWSBalance === 'function') {
-        balanceResult = await window.walletAPIInstance.checkMEWSBalance(walletAddress, network);
-      }
-    } else if (paymentToken === 'USDC') {
-      // Try to use token-balance-utils if available
-      if (typeof window.fetchUsdcBalance === 'function') {
-        balanceResult = await window.fetchUsdcBalance(walletAddress, network);
-      } else if (window.walletAPIInstance && typeof window.walletAPIInstance.checkUSDCBalance === 'function') {
-        balanceResult = await window.walletAPIInstance.checkUSDCBalance(walletAddress, network);
-      }
+    if (window.TokenBalanceUtils && typeof window.TokenBalanceUtils.fetchTokenBalance === 'function') {
+      balanceResult = await window.TokenBalanceUtils.fetchTokenBalance(tokenKey, walletAddress, network);
+    } else if (paymentToken === 'SUI' && window.walletAPIInstance && typeof window.walletAPIInstance.checkSUIBalance === 'function') {
+      balanceResult = await window.walletAPIInstance.checkSUIBalance(walletAddress, network);
+    } else if (paymentToken === 'MEWS' && window.walletAPIInstance && typeof window.walletAPIInstance.checkMEWSBalance === 'function') {
+      balanceResult = await window.walletAPIInstance.checkMEWSBalance(walletAddress, network);
+    } else if (paymentToken === 'USDC' && window.walletAPIInstance && typeof window.walletAPIInstance.checkUSDCBalance === 'function') {
+      balanceResult = await window.walletAPIInstance.checkUSDCBalance(walletAddress, network);
     }
     
     // Hide loading
@@ -1197,12 +1271,14 @@ async function updatePaymentTokenBalance(paymentToken) {
 /**
  * Load badge discount
  */
-async function loadBadgeDiscount(walletAddress) {
+async function loadBadgeDiscount(walletAddress, session) {
   try {
     const API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
     const response = await fetch(`${API_BASE_URL}/badges/${walletAddress}`);
+    if (session !== tournamentCreationSession) return;
     if (response.ok) {
       const data = await response.json();
+      if (session !== tournamentCreationSession) return;
       if (data.success && data.badge) {
         // Get discount from badge tier
         const tier = data.badge.tier || 'none';
@@ -1231,6 +1307,7 @@ async function calculateRewardCost() {
     wizardState.rewardCost = null;
     return;
   }
+  await badgeDiscountLoad;
 
   try {
     const API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
@@ -1251,6 +1328,7 @@ async function calculateRewardCost() {
       if (data.success && data.cost) {
         wizardState.rewardCost = data.cost;
         log.info('TOURNAMENT CREATION', 'Reward cost calculated', wizardState.rewardCost);
+        paintRunningTotal();
       }
     }
   } catch (error) {
@@ -1275,16 +1353,12 @@ function getWalletAddress() {
  * Navigation functions (exposed globally)
  */
 window.tournamentCreationNextStep = async function() {
-  // Validate current step
+  saveCurrentStepData();
   if (!validateCurrentStep()) {
     return;
   }
 
-  // Save current step data before moving to next step
-  saveCurrentStepData();
-
-  // Special handling for step 6 (rewards)
-  if (wizardState.currentStep === 6 && wizardState.tournamentData.rewardConfig) {
+  if (wizardState.currentStep === 3 && isCustomRewards()) {
     await calculateRewardCost();
   }
 
@@ -1293,32 +1367,33 @@ window.tournamentCreationNextStep = async function() {
   }
 };
 
+window.tournamentCreationGoToStep = function(step) {
+  const target = Number(step);
+  if (!Number.isFinite(target) || target < 1 || target >= wizardState.currentStep) return;
+  saveCurrentStepData();
+  renderStep(target);
+};
+
 /**
  * Save data from current step before navigation
  */
 function saveCurrentStepData() {
-  switch (wizardState.currentStep) {
-    case 5: {
-      const anteTokenSelect = document.getElementById('tournamentAnteTokenSelect');
-      if (anteTokenSelect) wizardState.tournamentData.startingAnteToken = anteTokenSelect.value || 'SUI';
-      const mode = wizardState.anteInputMode || 'usd';
-      const token = wizardState.tournamentData.startingAnteToken || 'SUI';
-      if (mode === 'usd') {
-        const anteInput = document.getElementById('tournamentAnteInput');
-        if (anteInput) {
-          const value = parseFloat(anteInput.value) || 0;
-          wizardState.tournamentData.startingAnteUSDCents = Math.round(value * 100);
-        }
-      } else {
-        const anteTokenInput = document.getElementById('tournamentAnteTokenInput');
-        if (anteTokenInput) {
-          const human = parseFloat(anteTokenInput.value) || 0;
-          wizardState.tournamentData.startingAnteUSDCents = tokenHumanToUsdCents(human, token);
-        }
-      }
-      break;
+  if (wizardState.currentStep === 2) {
+    const startInput = document.getElementById('tournamentStartTimeInput');
+    const endInput = document.getElementById('tournamentEndTimeInput');
+    const feeInput = document.getElementById('tournamentEntryFeeInput');
+    if (startInput && startInput.value) {
+      wizardState.tournamentData.startTime = new Date(startInput.value).getTime();
     }
-    // Add other steps as needed
+    if (endInput && endInput.value) {
+      wizardState.tournamentData.endTime = new Date(endInput.value).getTime();
+    }
+    if (feeInput) {
+      wizardState.tournamentData.entryFeeTickets = parseInt(feeInput.value, 10) || 1;
+    }
+  }
+  if (wizardState.currentStep === 3) {
+    readAnteFromDom();
   }
 }
 
@@ -1347,14 +1422,12 @@ function validateCurrentStep() {
         showError('Tournament name must be 100 characters or less');
         return false;
       }
-      break;
-    case 2:
       if (!data.category) {
         showError('Please select a tournament category');
         return false;
       }
       break;
-    case 3:
+    case 2:
       if (!data.startTime || !data.endTime) {
         showError('Please set both start and end times');
         return false;
@@ -1367,24 +1440,30 @@ function validateCurrentStep() {
         showError('Start time must be in the future');
         return false;
       }
-      break;
-    case 4:
+      if (data.endTime - data.startTime > 30 * 24 * 60 * 60 * 1000) {
+        showError('A tournament can run for at most 30 days');
+        return false;
+      }
       if (!data.entryFeeTickets || data.entryFeeTickets < 1) {
         showError('Entry fee must be at least 1 ticket');
         return false;
       }
       break;
-    case 5:
+    case 3:
       if (data.startingAnteUSDCents < 0) {
         showError('Starting ante cannot be negative');
         return false;
       }
+      if (isCustomRewards()) {
+        const split = data.rewardConfig.poolDistribution || [];
+        const sum = split.reduce((total, pct) => total + Number(pct || 0), 0);
+        if (sum !== 100) {
+          showError(`MEWS split must total 100%. It is ${sum}%.`);
+          return false;
+        }
+      }
       break;
-    case 6:
-      // Validation handled in reward config
-      break;
-    case 7:
-      // Final validation
+    case 4:
       break;
   }
 
@@ -1420,7 +1499,9 @@ function hideError() {
  */
 window.selectTournamentCategory = function(category) {
   wizardState.tournamentData.category = category;
-  renderStep(2); // Re-render to update selection
+  document.querySelectorAll('.tournament-creation-category-card').forEach((card) => {
+    card.classList.toggle('selected', card.getAttribute('data-category') === category);
+  });
 };
 
 /**
@@ -1430,7 +1511,7 @@ window.selectDefaultRewards = function() {
   // Set rewardConfig to null to indicate default rewards (not editable by users)
   wizardState.tournamentData.rewardConfig = null;
   wizardState.rewardCost = null;
-  renderStep(6);
+  renderRewardsStep();
   
   // Load and render default rewards preview after a short delay to ensure DOM is ready
   setTimeout(() => {
@@ -1455,7 +1536,7 @@ window.selectCustomRewards = function() {
     // Mark existing config as custom (no longer default)
     wizardState.tournamentData.rewardConfig._isDefault = false;
   }
-  renderStep(6);
+  renderRewardsStep();
 };
 
 /**
@@ -1464,7 +1545,7 @@ window.selectCustomRewards = function() {
 window.updateRewardDepth = function(depth) {
   if (!wizardState.tournamentData.rewardConfig) return;
   wizardState.tournamentData.rewardConfig.rewardDepth = parseInt(depth) || 10;
-  renderStep(6);
+  renderRewardsStep();
 };
 
 /**
@@ -1494,7 +1575,7 @@ window.updatePoolDepth = function(depth) {
     );
   }
   
-  renderStep(6);
+  renderRewardsStep();
 };
 
 /**
@@ -1504,7 +1585,7 @@ window.updatePoolDistribution = function(rank, value) {
   if (!wizardState.tournamentData.rewardConfig) return;
   const idx = rank - 1;
   wizardState.tournamentData.rewardConfig.poolDistribution[idx] = parseInt(value) || 0;
-  renderStep(6);
+  renderRewardsStep();
 };
 
 // Store current rank for item selector
@@ -1642,7 +1723,7 @@ window.confirmAddItem = function() {
   });
   
   closeItemSelector();
-  renderStep(6);
+  renderRewardsStep();
   calculateRewardCost();
 };
 
@@ -1653,7 +1734,7 @@ window.removeItemFromRank = function(rank, index) {
   if (!wizardState.tournamentData.rewardConfig || !wizardState.tournamentData.rewardConfig.itemRewards) return;
   if (wizardState.tournamentData.rewardConfig.itemRewards[rank]) {
     wizardState.tournamentData.rewardConfig.itemRewards[rank].splice(index, 1);
-    renderStep(6);
+    renderRewardsStep();
     calculateRewardCost();
   }
 };
@@ -1690,7 +1771,7 @@ window.addRandomItemToRank = function(rank) {
     quantity: 1,
   });
   
-  renderStep(6);
+  renderRewardsStep();
   calculateRewardCost();
 };
 
@@ -1723,7 +1804,7 @@ window.randomizeAllItems = function() {
   }
   
   wizardState.tournamentData.rewardConfig.itemRewards = itemRewards;
-  renderStep(6);
+  renderRewardsStep();
   calculateRewardCost();
 };
 
@@ -1732,6 +1813,11 @@ window.randomizeAllItems = function() {
  */
 async function handleCreateTournament() {
   if (!validateCurrentStep()) {
+    return;
+  }
+  const scheduleSpan = wizardState.tournamentData.endTime - wizardState.tournamentData.startTime;
+  if (!(scheduleSpan > 0) || scheduleSpan > 30 * 24 * 60 * 60 * 1000) {
+    showError('A tournament can run for at most 30 days');
     return;
   }
 
@@ -1747,6 +1833,7 @@ async function handleCreateTournament() {
   hideError();
 
   try {
+    await badgeDiscountLoad;
     const API_BASE_URL = window.GameApi ? window.GameApi.getBaseUrl() : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api');
     const walletAddress = getWalletAddress();
 
@@ -1808,12 +1895,28 @@ async function handleCreateTournament() {
     }
 
     // If payment is required, ask player to sign and execute the transaction
-    if (buildPaymentData.requiresPayment && buildPaymentData.transactionBytesBase64) {
+    const paymentTransactions = Array.isArray(buildPaymentData.transactionsBase64) && buildPaymentData.transactionsBase64.length
+      ? buildPaymentData.transactionsBase64
+      : (buildPaymentData.transactionBytesBase64 ? [buildPaymentData.transactionBytesBase64] : []);
+    if (buildPaymentData.requiresPayment && paymentTransactions.length) {
       log.info('TOURNAMENT CREATION', 'Signing payment transaction', {
         paymentToken: buildPaymentData.paymentToken,
         payment: buildPaymentData.payment,
+        legs: buildPaymentData.paymentLegs,
+        count: paymentTransactions.length,
       });
-      await signAndExecuteTransaction(buildPaymentData.transactionBytesBase64);
+      for (let i = 0; i < paymentTransactions.length; i++) {
+        try {
+          await signAndExecuteTransaction(paymentTransactions[i]);
+        } catch (signError) {
+          const leg = Array.isArray(buildPaymentData.paymentLegs) ? buildPaymentData.paymentLegs[i] : null;
+          const which = leg ? `${leg.purpose} in ${leg.token}` : `payment ${i + 1}`;
+          if (i > 0) {
+            throw new Error(`An earlier payment was sent, but ${which} failed: ${signError.message || signError}`);
+          }
+          throw new Error(`${which} failed: ${signError.message || signError}`);
+        }
+      }
     } else {
       log.info('TOURNAMENT CREATION', 'No payment required for tournament creation', {
         payment: buildPaymentData.payment,
@@ -1939,6 +2042,7 @@ function showSuccessMessage(data) {
  * Close tournament creation modal
  */
 window.closeTournamentCreation = function() {
+  tournamentCreationSession += 1;
   if (wizardState.creationSuccess && typeof window.reloadTournamentLists === 'function') {
     window.__prefetchedTournaments = null;
     window.__prefetchedMyTournaments = null;

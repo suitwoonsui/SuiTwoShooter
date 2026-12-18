@@ -97,9 +97,9 @@ async function submitScoreToBlockchain(gameStats, playerName = '') {
     }
   } catch (_) {}
   
-  // Priority 1: window.game (most direct access)
-  if (game && game.isTournamentMode) {
-    isTournamentMode = game.isTournamentMode;
+  // Prefer a live game id when it is present. Do not wipe a stored tournament id.
+  if (game && game.isTournamentMode && typeof game.tournamentObjectId === 'string' && game.tournamentObjectId.startsWith('0x')) {
+    isTournamentMode = true;
     tournamentObjectId = game.tournamentObjectId;
     tournamentCategory = game.tournamentCategory;
   }
@@ -200,18 +200,13 @@ async function submitScoreToBlockchain(gameStats, playerName = '') {
       const ctx = (typeof window !== 'undefined' && window.TournamentContext && typeof window.TournamentContext.load === 'function')
         ? window.TournamentContext.load()
         : null;
+      const anchorId = (value) => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null);
       const sessionId =
-        (typeof gameStats.anchorSessionId === 'number' && gameStats.anchorSessionId >= 1)
-          ? gameStats.anchorSessionId
-          : (ctx && typeof ctx.anchorSessionId === 'number' && ctx.anchorSessionId >= 1)
-          ? ctx.anchorSessionId
-          : (typeof window !== 'undefined' && typeof window.__tournamentAnchorSessionId === 'number' && window.__tournamentAnchorSessionId >= 1)
-          ? window.__tournamentAnchorSessionId
-          : (typeof window !== 'undefined' && window.game && typeof window.game.anchorSessionId === 'number' && window.game.anchorSessionId >= 1)
-          ? window.game.anchorSessionId
-          : (typeof window !== 'undefined' && window.gameState && typeof window.gameState.anchorSessionId === 'number' && window.gameState.anchorSessionId >= 1)
-          ? window.gameState.anchorSessionId
-          : null;
+        anchorId(gameStats.anchorSessionId)
+        ?? anchorId(ctx && ctx.anchorSessionId)
+        ?? anchorId(typeof window !== 'undefined' ? window.__tournamentAnchorSessionId : null)
+        ?? anchorId(typeof window !== 'undefined' && window.game ? window.game.anchorSessionId : null)
+        ?? anchorId(typeof window !== 'undefined' && window.gameState ? window.gameState.anchorSessionId : null);
       if (sessionId == null) {
         throw new Error(
           'No tournament session. Start the tournament from the tournament menu so a session is created; if session creation failed, you cannot submit.'
@@ -269,18 +264,19 @@ async function submitScoreToBlockchain(gameStats, playerName = '') {
             note: 'Score was validated and submitted to the tournament the player entered',
           });
           
-          return {
-            success: true,
-            digest: result.digest,
-            playerAddress: result.playerAddress,
-            gasPaidBy: result.gasPaidBy,
-            message: result.message,
-            isTournament: true,
-            tournamentId: result.tournamentId,
-            tournamentName: result.tournamentName,
-            category: result.category,
-            categoryValue: result.categoryValue,
-          };
+        return {
+          success: true,
+          digest: result.digest,
+          playerAddress: result.playerAddress,
+          gasPaidBy: result.gasPaidBy,
+          message: result.message,
+          isTournament: true,
+          tournamentId: result.tournamentId,
+          tournamentName: result.tournamentName,
+          category: result.category,
+          categoryValue: result.categoryValue,
+          playerCopy: result.playerCopy,
+        };
         } else {
           console.error('❌ [TOURNAMENT] Tournament score submission failed:', result.error, {
             clientRequestId,
@@ -357,37 +353,10 @@ async function submitScoreToBlockchain(gameStats, playerName = '') {
       // Handle badge operations if present
       if (result.badge) {
         if (result.badge.canMint) {
-          // First game - show minting modal
-          console.log('🎖️ [BADGE] Player can mint badge');
-          // Show minting modal after a short delay (let game over screen be visible)
-          setTimeout(() => {
-            (async () => {
-              try {
-                // Safety check: never prompt to mint if the wallet already has a badge.
-                // This prevents false positives when backend badge detection lags or was previously misconfigured.
-                const addr =
-                  (window.walletAPIInstance && window.walletAPIInstance.isConnected() && window.walletAPIInstance.getAddress())
-                    ? window.walletAPIInstance.getAddress()
-                    : null;
-                if (addr && window.BadgeService && typeof window.BadgeService.getBadge === 'function') {
-                  const fresh = await window.BadgeService.getBadge(addr, { includePendingUpgrade: true, bypassCache: true });
-                  if (fresh && fresh.success === true && fresh.hasBadge === true) {
-                    console.warn('⚠️ [BADGE] Skipping mint modal: wallet already has a badge', {
-                      address: addr,
-                      badgeId: fresh.badge && fresh.badge.badgeId ? fresh.badge.badgeId : undefined,
-                      tier: fresh.badge && typeof fresh.badge.tier === 'number' ? fresh.badge.tier : undefined,
-                    });
-                    return;
-                  }
-                }
-              } catch (e) {
-                console.warn('⚠️ [BADGE] Mint modal guard check failed (non-fatal); proceeding with modal', e);
-              }
-              if (window.BadgeUI && window.BadgeUI.showBadgeMintingModal) {
-                window.BadgeUI.showBadgeMintingModal();
-              }
-            })();
-          }, 1000);
+          console.log('🎖️ [BADGE] Wallet can mint.', {
+            offerMintAfterScore: result.badge.offerMintAfterScore === true,
+            totalGames: result.badge.totalGames,
+          });
         } else if (result.badge.tierUpgraded) {
           // Tier upgraded - show upgrade notification
           console.log('🎖️ [BADGE] Badge tier upgraded to:', result.badge.newTier);
@@ -467,7 +436,8 @@ async function submitScoreToBlockchain(gameStats, playerName = '') {
         playerAddress: result.playerAddress,
         gasPaidBy: result.gasPaidBy,
         message: result.message,
-        badge: result.badge // Include badge info in return value
+        badge: result.badge, // Include badge info in return value
+        playerCopy: result.playerCopy,
       };
     } else {
       throw new Error(result.error || 'Score submission failed');

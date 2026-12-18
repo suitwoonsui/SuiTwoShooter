@@ -7,7 +7,6 @@
 
 import { ReactNode } from 'react';
 import { AdminStyles } from '../types';
-import { ContractSelectionUI } from './ContractSelectionUI';
 
 interface WalletDiscoveryUIProps {
   styles: AdminStyles;
@@ -25,10 +24,6 @@ interface WalletDiscoveryUIProps {
   emptyListHint?: string;
   /** Persistent error from discovery (e.g. config not configured) - shown as a banner */
   discoveryError?: string | null;
-  // Contract selection (optional - only shown if provided)
-  contractSelection?: 'new' | 'old';
-  setContractSelection?: (selection: 'new' | 'old') => void;
-  contractSelectionEnvVar?: string; // Environment variable name for old contract (for warning message)
 }
 
 export function WalletDiscoveryUI({
@@ -45,9 +40,6 @@ export function WalletDiscoveryUI({
   badgeContent,
   emptyListHint,
   discoveryError,
-  contractSelection,
-  setContractSelection,
-  contractSelectionEnvVar,
 }: WalletDiscoveryUIProps) {
   return (
     <div className="admin-section">
@@ -122,16 +114,6 @@ export function WalletDiscoveryUI({
         <div style={{ flex: 1, height: '1px', backgroundColor: styles.border }}></div>
       </div>
 
-      {/* Contract Selection */}
-      {contractSelection !== undefined && setContractSelection && (
-        <ContractSelectionUI
-          styles={styles}
-          contractSelection={contractSelection}
-          setContractSelection={setContractSelection}
-          envVarName={contractSelectionEnvVar}
-        />
-      )}
-      
       <div style={{ marginBottom: '1.5rem' }}>
         <button
           type="button"

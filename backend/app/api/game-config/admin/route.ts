@@ -9,6 +9,7 @@ import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger'
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { getGameConfigService, GAME_CONFIG_NOT_INITIALIZED_MESSAGE } from '@/lib/services/config/game-config/game-config-service';
+import { getOrLoadGameConfigResponse } from '@/lib/cache/public-nonuser-data-cache';
 import type { BadgeConfig } from '@/lib/services/config/game-config/game-config-service';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { getConfig } from '@/config/config';
@@ -21,25 +22,20 @@ export async function OPTIONS(request: NextRequest) {
 
 /**
  * GET /api/game-config/admin
- * Get current game config (same as public endpoint, but with admin context)
+ * Fresh read for admin UI (bypass public/platform app-config caches).
  */
 export const GET = withApiHandler(
-  async (request: NextRequest) => {
-    const gameConfigService = getGameConfigService();
-    const result = await gameConfigService.getConfig();
-
-    if (!result.success) {
-      const isNotInitialized = result.error === GAME_CONFIG_NOT_INITIALIZED_MESSAGE;
+  async () => {
+    const result = await getOrLoadGameConfigResponse({ forceRefresh: true });
+    if (result.success !== true) {
+      const message = typeof result.error === 'string' ? result.error : GAME_CONFIG_NOT_INITIALIZED_MESSAGE;
+      const isNotInitialized = message === GAME_CONFIG_NOT_INITIALIZED_MESSAGE;
       throw new PlatformError(
         isNotInitialized ? PlatformErrorCode.CONFIG_MISSING : PlatformErrorCode.UNKNOWN_ERROR,
-        result.error || 'Failed to load game config'
+        message
       );
     }
-
-    return {
-      success: true,
-      config: result.config,
-    };
+    return result;
   }
 );
 

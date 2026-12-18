@@ -96,7 +96,7 @@ export async function getClaimedMilestoneIdsFromWake(
   if (sorted.length === 0) return [];
 
   const marksParam = sorted.join(',');
-  const path = `api/hydroscope/${encodeURIComponent(address)}?marks=${encodeURIComponent(marksParam)}`;
+  const path = `api/hydroscope/${encodeURIComponent(address)}?scope=app&marks=${encodeURIComponent(marksParam)}`;
   try {
     const res = await callPlatformBackend<{ success?: boolean; stats?: Record<string, unknown> }>(path, {
       method: 'GET',

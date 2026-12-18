@@ -101,7 +101,6 @@
 .achievement-item-card:hover {
   background: rgba(255, 215, 0, 0.1);
   border-color: rgba(255, 215, 0, 0.5);
-  transform: translateY(-2px);
   box-shadow: 0 min(0.5vh, 0.6vw) min(1.5vh, 2vw) rgba(255, 215, 0, 0.3);
 }
 
@@ -655,9 +654,7 @@
   transition: left 0.5s ease;
 }
 
-.milestone-claim-btn:hover {
-  background: linear-gradient(135deg, #FFED4E 0%, #FFB84D 50%, #FFA500 100%);
-  transform: translateY(-min(0.1vh, 0.15vw)) scale(1.01);
+  transform: scale(1.01);
   box-shadow: 0 min(0.25vh, 0.3vw) min(0.8vh, 1vw) rgba(255, 215, 0, 0.5),
               inset 0 min(0.05vh, 0.08vw) 0 rgba(255, 255, 255, 0.3);
   border-color: #FFED4E;
@@ -667,6 +664,8 @@
   left: 100%;
 }
 
+.milestone-claim-btn:active {
+  transform: scale(0.98);
 .milestone-claim-btn:active {
   transform: translateY(0) scale(0.98);
   box-shadow: 0 min(0.1vh, 0.15vw) min(0.5vh, 0.8vw) rgba(255, 215, 0, 0.3);

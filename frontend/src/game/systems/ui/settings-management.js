@@ -23,6 +23,12 @@ function loadSettingsToUI() {
   document.getElementById('soundEffects').checked = gameSettings.soundEffects;
   document.getElementById('backgroundMusic').checked = gameSettings.backgroundMusic;
   
+  const sensitivityInput = document.getElementById('mouseSensitivity');
+  if (sensitivityInput && sensitivityInput.dataset.bound === '1') {
+    return;
+  }
+  if (sensitivityInput) sensitivityInput.dataset.bound = '1';
+
   // Add event listeners for range inputs with throttling for immediate UI feedback
   // Throttle at 16ms (60fps) for smooth slider updates while reducing excessive calls
   let mouseSensitivityTimeout;
@@ -103,14 +109,17 @@ function loadSettingsToUI() {
   // Add event listeners for checkboxes
   document.getElementById('particleEffects').addEventListener('change', function() {
     gameSettings.particleEffects = this.checked;
+    if (typeof saveGameData === 'function') saveGameData();
   });
   
   document.getElementById('screenShake').addEventListener('change', function() {
     gameSettings.screenShake = this.checked;
+    if (typeof saveGameData === 'function') saveGameData();
   });
   
   document.getElementById('trailEffects').addEventListener('change', function() {
     gameSettings.trailEffects = this.checked;
+    if (typeof saveGameData === 'function') saveGameData();
   });
   
   document.getElementById('soundEffects').addEventListener('change', function() {
@@ -161,4 +170,11 @@ function resetSettings() {
     backgroundMusic: true
   };
   loadSettingsToUI();
+  if (typeof applySettings === 'function') applySettings();
+  if (typeof saveGameData === 'function') saveGameData();
+  try {
+    if (typeof MenuService !== 'undefined' && typeof MenuService.syncMenuMusicWithSettings === 'function') {
+      MenuService.syncMenuMusicWithSettings();
+    }
+  } catch (_) {}
 }

@@ -1,7 +1,7 @@
 // ==========================================
 // Inventory Merge Recipes Initialization (Admin)
-// Registers Reservoir merge recipes (3→1 and optional hyper 9→1) for leveled store items.
-// Recipes are stored in Aquifer (source of truth) and synced to Reservoir via register_merge_recipe for player merges.
+// Writes craft recipes (3→1 and optional hyper 9→1) into Aquifer.
+// Player craft loads reservoir_merge_recipe:<id> at build time. There is no on-chain recipe cache.
 // ==========================================
 
 import { NextRequest } from 'next/server';
@@ -11,10 +11,15 @@ import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger'
 import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { buildBatchViaChannel, platformTxClient, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
+import {
+  buildBatchViaChannel,
+  platformTxClient,
+  buildPlatformCallOptions,
+  getCatalogBuildOverrides,
+  getObjectGraphWriteParams,
+} from '@/lib/services/platform/client/platform-client';
 import { DEFAULT_PROVISIONS_SEED } from '@/lib/services/store/catalog/provisions';
 import { resolveProvisionItemType } from '@/lib/services/store/catalog/item-id';
-import { getCatalogBuildOverrides } from '@/lib/services/platform/client/platform-client';
 import { bcs } from '@mysten/bcs';
 
 export async function OPTIONS(request: NextRequest) {
@@ -150,6 +155,17 @@ export const POST = withApiHandler(async (request: NextRequest) => {
     const value = Buffer.from(valueBytes).toString('base64');
 
     const senderAddress = adminWallet.getAddress();
+    const graph = getObjectGraphWriteParams();
+    if (!graph.definitionStoreObjectId?.startsWith('0x')) {
+      results.push({
+        recipeId: r.recipeId,
+        itemId: r.itemId,
+        success: false,
+        error:
+          'AQUIFER_DEFINITIONS_OBJECT_ID_* is required in config/contracts.<network>.json for Aquifer definition writes.',
+      });
+      continue;
+    }
     const build = await buildBatchViaChannel(
       {
         operations: [
@@ -161,6 +177,9 @@ export const POST = withApiHandler(async (request: NextRequest) => {
               corridorAdminCapabilityObjectId: corridorAdminCapId,
               senderAddress,
               gasBudgetMist,
+              ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+              ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+              definitionStoreObjectId: graph.definitionStoreObjectId,
             },
           },
         ],

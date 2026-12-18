@@ -2,6 +2,7 @@ import type { NextConfig } from 'next';
 import path from 'path';
 
 const nextConfig: NextConfig = {
+  transpilePackages: ['@aqueduct/wallet-connect'],
   // API-only backend, no pages needed
   output: 'standalone',
 

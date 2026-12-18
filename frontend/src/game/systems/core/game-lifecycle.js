@@ -401,7 +401,7 @@ class GameLifecycle {
       enemiesDefeated: game.enemiesDefeated || 0,
       longestCoinStreak: game.forceField?.maxStreak || 0,
       sessionId: game.sessionId || null,
-      anchorSessionId: game.anchorSessionId != null ? game.anchorSessionId : 0, // For tournament submit (Anchor)
+      anchorSessionId: typeof game.anchorSessionId === 'number' && game.anchorSessionId >= 0 ? game.anchorSessionId : null,
       replay: replaySnapshot,
       bossTiers: game.bossTiers || [],
       enemyTypes: game.enemyTypes || [],

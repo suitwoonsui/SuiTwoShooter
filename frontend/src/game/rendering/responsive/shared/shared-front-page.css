@@ -100,13 +100,8 @@
 }
 
 .enter-game-btn:hover {
-  transform: translateY(-2px);
   box-shadow: 0 6px 20px rgba(0, 212, 255, 0.5);
   background: linear-gradient(45deg, #4ecdc4, #00d4ff);
-}
-
-.enter-game-btn:active {
-  transform: translateY(0);
 }
 
 .audio-note {

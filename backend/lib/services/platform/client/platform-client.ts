@@ -1,8 +1,8 @@
 // ==========================================
 // Platform Backend API Client
 // Utility for game backend to call platform backend APIs
-// Uses env PLATFORM_BACKEND_URL, ECOSYSTEM_ID, APP_ID,
-// ECOSYSTEM_<id>_APP_<app>_API_KEY (preferred) or ECOSYSTEM_<id>_API_KEY / API_KEY.
+// Uses env PLATFORM_BACKEND_URL and API_KEY. Routing identity is the CorridorCap object ID
+// from config/contracts.<network>.json; legacy ECOSYSTEM_ID/APP_ID env values are optional.
 //
 // Read-only chain access: games use this client only — POST api/sonar/batch (single-op or multi-op).
 // Higher-level batching (e.g. terminal store-catalog, station tournament lists) is implemented on
@@ -13,6 +13,7 @@ import { gzipSync, gunzipSync } from 'zlib';
 import { toBase64 } from '@mysten/bcs';
 import { isTransaction } from '@mysten/sui/transactions';
 import { getConfig } from '@/config/config';
+import { getContractConfig, pickNetworked } from '@/config/contract-config';
 import { fetchPlatformAppConfig } from '@/lib/services/platform/app-config/platform-app-config';
 import { PlatformLogger } from '@/lib/services/platform/logging/platform-logger';
 import { getHeader, normalizeHeaders } from '@/lib/http/headers';
@@ -132,7 +133,7 @@ export function getCorridorAdminCapabilityObjectIdFromRequest(
 }
 
 /**
- * Corridor cap (CorridorCap) object ID. From config file only (config/contracts.<network>.json). Do not set in .env.
+ * Corridor cap (CorridorCap) object ID. .env wins over config/contracts.<network>.json.
  */
 export function getCorridorCapabilityObjectIdFromEnv(): string {
   const fromConfig = getConfig().contracts.corridorCapabilityObjectId?.trim();
@@ -140,7 +141,7 @@ export function getCorridorCapabilityObjectIdFromEnv(): string {
 }
 
 /**
- * Corridor admin cap (CorridorAdminCap) object ID. From config file only (config/contracts.<network>.json). Do not set in .env.
+ * Corridor admin cap (CorridorAdminCap) object ID. .env wins over config/contracts.<network>.json.
  */
 export function getCorridorAdminCapabilityObjectIdFromEnv(): string {
   // Shooter-game backend config uses CORRIDOR_ADMIN_CAP_OBJECT_ID_*; it's mapped to old "appAdminCapId" in typed config.
@@ -150,9 +151,78 @@ export function getCorridorAdminCapabilityObjectIdFromEnv(): string {
   return fromConfig && fromConfig.startsWith('0x') ? fromConfig : '';
 }
 
+/** App Stockroom v2 catalog. From config/contracts.<network>.json (*_TESTNET / *_MAINNET only). */
+export function getStockroomCatalogV2ObjectIdFromEnv(): string {
+  const config = getConfig();
+  const fromConfig = pickNetworked(
+    getContractConfig(config.sui.network),
+    config.sui.network,
+    'STOCKROOM_CATALOG_V2_OBJECT_ID'
+  ).trim();
+  return fromConfig.startsWith('0x') ? fromConfig : '';
+}
+
+/** Network-suffixed contract object IDs only (no bare-key fallback). */
+function contractObjectIdOrEmpty(...baseKeys: string[]): string {
+  const config = getConfig();
+  const raw = pickNetworked(getContractConfig(config.sui.network), config.sui.network, ...baseKeys).trim();
+  return raw.startsWith('0x') ? raw : '';
+}
+
+/** Helm AppRuntimeConfig. From config/contracts.<network>.json. */
+export function getHelmRuntimeConfigObjectIdFromEnv(): string {
+  return contractObjectIdOrEmpty('HELM_RUNTIME_CONFIG_OBJECT_ID', 'HELM_CONFIG_REGISTRY_OBJECT_ID');
+}
+
+/** Aquifer AppDefinitionStore. From config/contracts.<network>.json. */
+export function getAquiferDefinitionStoreObjectIdFromEnv(): string {
+  return contractObjectIdOrEmpty('AQUIFER_DEFINITIONS_OBJECT_ID', 'AQUIFER_OBJECT_ID');
+}
+
+/**
+ * Eco/App + common module roots for Channel writes.
+ * Caps authenticate; these IDs are write targets — always forward when present.
+ * See Aqueduct Platform/docs/reference/INTEGRATOR_APP_WIRING.md.
+ */
+export function getObjectGraphWriteParams(): {
+  ecosystemObjectId?: string;
+  appObjectId?: string;
+  provisionsCatalogObjectId?: string;
+  stockroomCatalogV2ObjectId?: string;
+  runtimeConfigObjectId?: string;
+  definitionStoreObjectId?: string;
+  insigniaConfigObjectId?: string;
+  insigniaObjectId?: string;
+  ecosystemAccessPolicyObjectId?: string;
+  playerAccessPolicyObjectId?: string;
+  collectionRootObjectId?: string;
+  metricStoreObjectId?: string;
+} {
+  const pickId = (...baseKeys: string[]) => contractObjectIdOrEmpty(...baseKeys) || undefined;
+  return {
+    ecosystemObjectId: pickId('ECOSYSTEM_OBJECT_ID'),
+    appObjectId: pickId('APP_OBJECT_ID'),
+    provisionsCatalogObjectId: pickId('PROVISIONS_REGISTRY_ID'),
+    stockroomCatalogV2ObjectId: pickId('STOCKROOM_CATALOG_V2_OBJECT_ID'),
+    runtimeConfigObjectId: getHelmRuntimeConfigObjectIdFromEnv() || undefined,
+    definitionStoreObjectId: getAquiferDefinitionStoreObjectIdFromEnv() || undefined,
+    insigniaConfigObjectId: pickId('INSIGNIA_CONFIG_OBJECT_ID'),
+    insigniaObjectId: pickId('INSIGNIA_STATUS_ROOT_OBJECT_ID'),
+    ecosystemAccessPolicyObjectId: pickId('ECOSYSTEM_ACCESS_POLICY_OBJECT_ID'),
+    playerAccessPolicyObjectId: pickId('PLAYER_ACCESS_POLICY_OBJECT_ID'),
+    collectionRootObjectId: pickId('SHIPYARD_COLLECTION_ROOT_OBJECT_ID'),
+    metricStoreObjectId: pickId('APP_METRIC_STORE_OBJECT_ID'),
+  };
+}
+
+/** AppExecutorCap object ID for Reservoir v2 scoped writes (from config/contracts.<network>.json). */
+export function getAppExecutorCapObjectIdFromEnv(): string {
+  return contractObjectIdOrEmpty('APP_EXECUTOR_CAP_OBJECT_ID');
+}
+
 /**
  * Old corridor admin cap from contract config (config/contracts.<network>.json).
- * Used by admin vault release when contract selection is "old".
+ * Used only by tournament distribute-by-event when a TypeMismatch retry against the prior cap is needed.
  */
 export function getOldCorridorAdminCapabilityObjectIdFromEnv(): string {
   const v = getConfig().contracts.oldCorridorAdminCapObjectId?.trim();
@@ -160,11 +230,8 @@ export function getOldCorridorAdminCapabilityObjectIdFromEnv(): string {
 }
 
 /**
- * App/ecosystem identity from env (generated keys). Only this backend knows these values; frontend never sees them.
- * Returns empty string when not set — callPlatformBackend will fail with a clear error instead of using defaults.
- * Set in .env, e.g.:
- *   APP_ID=<generated key>        # e.g. openssl rand -hex 16 or UUID
- *   ECOSYSTEM_ID=<generated key>  # e.g. openssl rand -hex 16 or UUID
+ * Legacy app/ecosystem identity from env. Greenfield routing uses Corridor/AppObject IDs instead.
+ * Kept for old admin/reporting code that still labels local records by app/ecosystem.
  */
 export function getAppIdFromEnv(): string {
   const v = typeof process !== 'undefined' && process.env.APP_ID?.trim();
@@ -223,7 +290,7 @@ export function getApiKeyForEcosystem(ecosystemId: string): string | undefined {
     const key = getConfig().security.apiKey;
     if (key && key !== '') return key;
   } catch { /* ignore */ }
-  return process.env.ADMIN_API_KEY || process.env.API_KEY || undefined;
+  return process.env.AQUEDUCT_API_KEY || process.env.ADMIN_API_KEY || process.env.API_KEY || undefined;
 }
 
 /**
@@ -248,12 +315,15 @@ export function getApiKeyForEcosystemApp(ecosystemId: string, appId: string): st
   return getApiKeyForEcosystem(eco);
 }
 
-/** Resolve X-API-Key for outbound platform calls (default: app-scoped). */
+/** Resolve X-API-Key for outbound platform calls. Greenfield routing identity comes from CorridorCap. */
 export function getPlatformApiKeyForCall(options?: { apiKeyScope?: 'app' | 'ecosystem' }): string | undefined {
   const scope = options?.apiKeyScope ?? 'app';
   const ecoId = getEcosystemIdFromEnv();
-  if (scope === 'ecosystem') return getApiKeyForEcosystem(ecoId);
-  return getApiKeyForEcosystemApp(ecoId, getAppIdFromEnv());
+  const scoped =
+    scope === 'ecosystem'
+      ? getApiKeyForEcosystem(ecoId)
+      : getApiKeyForEcosystemApp(ecoId, getAppIdFromEnv());
+  return scoped || process.env.AQUEDUCT_API_KEY || process.env.API_KEY || process.env.ADMIN_API_KEY || undefined;
 }
 
 /**
@@ -416,14 +486,14 @@ export function getPlatformOptionsFromRequest(
  * calls the platform so identity is corridor-only (platform derives ecosystem/app from the cap).
  * Do not send ecosystemId or appId; send only corridor cap(s) and API key.
  * - corridorCapabilityObjectId from env when set
- * - Any route-specific extra (adminWalletAddress, corridorAdminCapabilityObjectId, contract, etc.) via third argument
- * Example: platformGamePassClient.getGamePassStatus(addr, buildPlatformCallOptions(request, undefined, { contract: 'new' }))
+ * - Any route-specific extra (adminWalletAddress, corridorAdminCapabilityObjectId, etc.) via third argument
+ * Example: platformGamePassClient.getGamePassStatus(addr, buildPlatformCallOptions(request))
  */
 export function buildPlatformCallOptions(
   request?: Request | null,
   _body?: { ecosystemId?: string; appId?: string; [k: string]: unknown } | null,
-  extra?: Partial<CallPlatformBackendOptions> & { contract?: string }
-): Partial<CallPlatformBackendOptions> & { contract?: string } {
+  extra?: Partial<CallPlatformBackendOptions>
+): Partial<CallPlatformBackendOptions> {
   const body = (_body ?? null) as { corridorCapabilityObjectId?: string; corridorAdminCapabilityObjectId?: string } | null;
   const appCapId = getCorridorCapabilityObjectIdFromRequest(request, body) ?? (getCorridorCapabilityObjectIdFromEnv() || undefined);
   const adminCapId = getCorridorAdminCapabilityObjectIdFromRequest(request, body) ?? undefined;
@@ -436,10 +506,16 @@ export function buildPlatformCallOptions(
   };
 }
 
+function objectIdFromContract(...baseKeys: string[]): string {
+  const config = getConfig();
+  const raw = pickNetworked(getContractConfig(config.sui.network), config.sui.network, ...baseKeys).trim();
+  return raw.startsWith('0x') ? raw : '';
+}
+
 /**
- * Catalog build overrides. Platform supplies PROVISIONS_PACKAGE_ID_* and PROVISIONS_REGISTRY_ID_* from platform contract config (JSON).
- * Game: CORRIDOR_ADMIN_CAP_OBJECT_ID_* in config/contracts.<network>.json. Do not send catalogPackageId/catalogRegistryId
- * (would override with game package and cause "No module found with module name provisions").
+ * Catalog build overrides.
+ * Game sends the app object-graph ids from config/contracts.<network>.json.
+ * Do not send catalogPackageId (a game package id makes the platform look up a provisions module that is not there).
  * Catalog build requires CorridorAdminCap only (Move expects &CorridorAdminCap). We do not fall back to CorridorCap
  * (CORRIDOR_CAPABILITY_OBJECT_ID_*) here—using a CorridorCap object ID causes TypeMismatch on arg 0.
  */
@@ -447,10 +523,35 @@ export function getCatalogBuildOverrides(): {
   catalogPackageId?: string;
   catalogRegistryId?: string;
   catalogAdminCapId?: string;
+  ecosystemObjectId?: string;
+  appObjectId?: string;
+  provisionsCatalogObjectId?: string;
 } {
   const capId = (getCorridorAdminCapabilityObjectIdFromEnv() || getConfig().contracts.appAdminCapId || getConfig().contracts.provisionsAdminCap || '').trim();
-  if (!capId || !capId.startsWith('0x')) return {};
-  return { catalogAdminCapId: capId };
+  const ecosystemObjectId = objectIdFromContract('ECOSYSTEM_OBJECT_ID');
+  const appObjectId = objectIdFromContract('APP_OBJECT_ID');
+  const provisionsCatalogObjectId = objectIdFromContract('PROVISIONS_REGISTRY_ID');
+  if (!capId || !capId.startsWith('0x')) {
+    return { ecosystemObjectId, appObjectId, provisionsCatalogObjectId };
+  }
+  return { catalogAdminCapId: capId, ecosystemObjectId, appObjectId, provisionsCatalogObjectId };
+}
+
+/** Object-graph ids for Provisions catalog writes. */
+export function catalogObjectGraphParams(overrides: {
+  ecosystemObjectId?: string;
+  appObjectId?: string;
+  provisionsCatalogObjectId?: string;
+}): {
+  ecosystemObjectId?: string;
+  appObjectId?: string;
+  provisionsCatalogObjectId?: string;
+} {
+  return {
+    ...(overrides.ecosystemObjectId?.startsWith('0x') ? { ecosystemObjectId: overrides.ecosystemObjectId } : {}),
+    ...(overrides.appObjectId?.startsWith('0x') ? { appObjectId: overrides.appObjectId } : {}),
+    ...(overrides.provisionsCatalogObjectId?.startsWith('0x') ? { provisionsCatalogObjectId: overrides.provisionsCatalogObjectId } : {}),
+  };
 }
 
 type ReservoirStatusShape = {
@@ -491,44 +592,65 @@ export function mergeTicketUnitsIntoReservoirStatus(
  */
 export async function fetchReservoirBundleFromPlatform(
   playerAddress: string,
-  options?: CallPlatformBackendOptions & { contract?: string; includeHoldings?: boolean }
+  options?: CallPlatformBackendOptions & { includeHoldings?: boolean }
 ): Promise<{
   reservoir: ReservoirStatusShape;
   ticketUnits: { success: boolean; tickets?: Array<unknown>; error?: string };
   holdings?: { success: boolean; address?: string; inventory?: Record<string, number>; error?: string };
 }> {
-  const { contract, includeHoldings, ...rest } = options ?? {};
-  const reservoirPath = contract
-    ? `api/reservoir/${playerAddress}?contract=${encodeURIComponent(contract)}`
-    : `api/reservoir/${playerAddress}`;
-  const holdingsPath = contract
-    ? `api/reservoir/holdings/${playerAddress}?contract=${encodeURIComponent(contract)}`
-    : `api/reservoir/holdings/${playerAddress}`;
-  const ticketPath = `api/reservoir/ticket-units/${playerAddress}`;
-
-  const [reservoir, ticketUnits, holdings] = await Promise.all([
-    callPlatformBackend(reservoirPath, { method: 'GET', ...rest }) as Promise<ReservoirStatusShape>,
-    callPlatformBackend(ticketPath, { method: 'GET', ...rest }).catch((err) => {
-      console.log('[TICKET-FLOW] ticket-units parallel fetch failed', { error: err instanceof Error ? err.message : String(err) });
-      return { success: false as const, error: err instanceof Error ? err.message : String(err) };
-    }) as Promise<{ success: boolean; tickets?: Array<unknown>; error?: string }>,
-    includeHoldings
-      ? (callPlatformBackend(holdingsPath, { method: 'GET', ...rest }).catch((err) => ({
-          success: false as const,
-          error: err instanceof Error ? err.message : String(err),
-        })) as Promise<{ success: boolean; address?: string; inventory?: Record<string, number>; error?: string }>)
-      : Promise.resolve(undefined as undefined),
+  const { includeHoldings, ...rest } = options ?? {};
+  const { readAppHoldings } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+  const { availableTickets, readPlayerTickets } = await import('@/lib/services/platform/reservoir/ticket-units');
+  const [read, ticketRead] = await Promise.all([
+    readAppHoldings(playerAddress, rest).catch((err) => ({
+      success: false as const,
+      holdingsObjectId: null,
+      inventory: {} as Record<string, number>,
+      credits: 0,
+      tickets: 0,
+      error: err instanceof Error ? err.message : String(err),
+    })),
+    readPlayerTickets(playerAddress, rest).catch((err) => ({
+      success: false as const,
+      tickets: [] as Awaited<ReturnType<typeof readPlayerTickets>>['tickets'],
+      holdingsObjectId: null,
+      error: err instanceof Error ? err.message : String(err),
+    })),
   ]);
-
+  const openTickets = ticketRead.success ? availableTickets(ticketRead.tickets) : [];
+  const reservoir: ReservoirStatusShape = read.success
+    ? {
+        success: true,
+        hasPass: read.credits > 0,
+        balance: read.credits,
+        gamesRemaining: read.credits,
+        isActive: read.credits > 0,
+        ticketCount: openTickets.length,
+      }
+    : { success: false, error: read.error };
+  const ticketUnits = {
+    success: ticketRead.success,
+    tickets: openTickets,
+    error: ticketRead.success ? undefined : ticketRead.error,
+  };
+  const holdings = includeHoldings
+    ? {
+        success: read.success,
+        address: playerAddress,
+        inventory: read.inventory,
+        error: read.error,
+      }
+    : undefined;
   return { reservoir, ticketUnits, holdings };
 }
 
 type GamePassStatusResult = {
   success: boolean;
+  credits?: number;
+  tickets?: number;
   hasPass?: boolean;
   gamesRemaining?: number;
   isActive?: boolean;
-  packType?: number;
   ticketCount?: number;
   error?: string;
 };
@@ -544,11 +666,57 @@ function readPlayerSideCacheTtlMs(envName: string, fallback: number): number {
 const PLAYER_STATS_CACHE_TTL_MS = readPlayerSideCacheTtlMs('PLAYER_HYDROSCOPE_STATS_CACHE_TTL_MS', 30_000);
 const PLAYER_GAME_PASS_CACHE_TTL_MS = readPlayerSideCacheTtlMs('PLAYER_GAME_PASS_CACHE_TTL_MS', PLAYER_STATS_CACHE_TTL_MS);
 
-const playerGamePassCacheByKey = new Map<string, { at: number; value: GamePassStatusResult }>();
-const playerGamePassInflightByKey = new Map<string, Promise<GamePassStatusResult>>();
+type GamePassCacheState = {
+  byKey: Map<string, { at: number; value: GamePassStatusResult }>;
+  inflight: Map<string, { generation: number; promise: Promise<GamePassStatusResult> }>;
+  generation: Map<string, number>;
+};
+
+const GAME_PASS_CACHE_SLOT = '__shooterPlayerGamePassCache';
+
+function gamePassCacheState(): GamePassCacheState {
+  const slot = globalThis as typeof globalThis & { [GAME_PASS_CACHE_SLOT]?: GamePassCacheState };
+  if (!slot[GAME_PASS_CACHE_SLOT]) {
+    slot[GAME_PASS_CACHE_SLOT] = {
+      byKey: new Map(),
+      inflight: new Map(),
+      generation: new Map(),
+    };
+  }
+  return slot[GAME_PASS_CACHE_SLOT];
+}
+
+const playerGamePassCacheByKey = gamePassCacheState().byKey;
+const playerGamePassInflightByKey = gamePassCacheState().inflight;
+const playerGamePassGenerationByAddress = gamePassCacheState().generation;
+
+function gamePassCacheKey(address: string): string {
+  const cap = getCorridorCapabilityObjectIdFromEnv() ?? '';
+  return `${address.trim().toLowerCase()}|${cap}`;
+}
+
+export function readStoredGamePass(address: string): GamePassStatusResult | null {
+  return playerGamePassCacheByKey.get(gamePassCacheKey(address))?.value ?? null;
+}
+
+export function storeGamePassStatus(address: string, value: GamePassStatusResult): void {
+  playerGamePassCacheByKey.set(gamePassCacheKey(address), { at: Date.now(), value });
+}
 
 export function invalidatePlayerGamePassCacheForAddress(address: string): void {
-  const prefix = `${address.toLowerCase()}|`;
+  const normalized = address.toLowerCase();
+  const prefix = `${normalized}|`;
+  const holdings = (globalThis as typeof globalThis & {
+    __shooterAppHoldingsRead?: {
+      stored: Map<string, unknown>;
+      readInflight: Map<string, unknown>;
+      bagInflight: Map<string, unknown>;
+    };
+  }).__shooterAppHoldingsRead;
+  holdings?.stored.delete(normalized);
+  holdings?.readInflight.delete(normalized);
+  holdings?.bagInflight.delete(normalized);
+  playerGamePassGenerationByAddress.set(normalized, (playerGamePassGenerationByAddress.get(normalized) ?? 0) + 1);
   for (const k of playerGamePassCacheByKey.keys()) {
     if (k.startsWith(prefix)) playerGamePassCacheByKey.delete(k);
   }
@@ -556,51 +724,42 @@ export function invalidatePlayerGamePassCacheForAddress(address: string): void {
 
 async function fetchGamePassStatusUncached(
   playerAddress: string,
-  options?: CallPlatformBackendOptions & { contract?: string }
+  options?: CallPlatformBackendOptions
 ): Promise<GamePassStatusResult> {
-  const { contract, ...rest } = options ?? {};
-  const basePath = contract
-    ? `api/reservoir/${playerAddress}?contract=${encodeURIComponent(contract)}`
-    : `api/reservoir/${playerAddress}`;
-
-  console.log('[TICKET-FLOW] platform getGamePassStatus: parallel reservoir + ticket-units', {
-    path: basePath,
-    playerAddress: playerAddress.slice(0, 10) + '...',
-  });
-
-  const [status, ticketUnits] = await Promise.all([
-    callPlatformBackend(basePath, { method: 'GET', ...rest }) as Promise<ReservoirStatusShape>,
-    callPlatformBackend(`api/reservoir/ticket-units/${playerAddress}`, { method: 'GET', ...rest }).catch((err) => {
-      console.log('[TICKET-FLOW] platform ticket-units failed (parallel)', { error: err instanceof Error ? err.message : String(err) });
-      return { success: false as const, error: err instanceof Error ? err.message : String(err) };
-    }) as Promise<{ success: boolean; tickets?: Array<unknown>; error?: string }>,
+  const rest = options ?? {};
+  const { readAppHoldings } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+  const { availableTickets, readPlayerTickets } = await import('@/lib/services/platform/reservoir/ticket-units');
+  const [holdings, ticketRead] = await Promise.all([
+    readAppHoldings(playerAddress, rest),
+    readPlayerTickets(playerAddress, rest),
   ]);
-
-  console.log('[TICKET-FLOW] platform reservoir response', {
-    success: status.success,
-    balance: status.balance,
-    itemCount: status.itemCount,
-    ticketCount: status.ticketCount,
-    hasPass: status.hasPass,
+  if (!holdings.success) {
+    return { success: false, error: holdings.error ?? 'Failed to read wallet holdings' };
+  }
+  const credits = holdings.credits;
+  const tickets = ticketRead.success ? availableTickets(ticketRead.tickets).length : 0;
+  if (!ticketRead.success) {
+    console.warn('[TICKET-FLOW] platform getGamePassStatus: ticket read failed; returning credits anyway', {
+      playerAddress: playerAddress.slice(0, 10) + '...',
+      error: ticketRead.error,
+    });
+  }
+  console.log('[TICKET-FLOW] platform getGamePassStatus: app wallet holdings', {
+    playerAddress: playerAddress.slice(0, 10) + '...',
+    holdingsObjectId: holdings.holdingsObjectId,
+    inventoryKeys: Object.keys(holdings.inventory ?? {}),
+    credits,
+    tickets,
   });
-
-  if (!status.success) {
-    return status;
-  }
-
-  if (status.gamesRemaining === undefined && typeof status.balance === 'number') {
-    status.gamesRemaining = status.balance;
-  }
-
-  mergeTicketUnitsIntoReservoirStatus(status, ticketUnits);
-
-  if (status.ticketCount === undefined && typeof status.itemCount === 'number') {
-    status.ticketCount = status.itemCount;
-    console.log('[TICKET-FLOW] platform getGamePassStatus: fallback ticketCount from itemCount', { itemCount: status.itemCount });
-  }
-
-  console.log('[TICKET-FLOW] platform getGamePassStatus: returning', { ticketCount: status.ticketCount, gamesRemaining: status.gamesRemaining });
-  return status;
+  return {
+    success: true,
+    credits,
+    tickets,
+    hasPass: credits > 0,
+    gamesRemaining: credits,
+    isActive: credits > 0,
+    ticketCount: tickets,
+  };
 }
 
 /**
@@ -611,71 +770,78 @@ export const platformGamePassClient = {
   /**
    * Get game pass status for a player.
    * Pass options.ecosystemId for multi-ecosystem (sends X-Ecosystem-Id and uses that ecosystem's API key).
-   * Pass options.contract ('new' | 'old' | 'both') to forward to platform.
-   * Cached per address + corridor + contract (same TTL as Hydroscope stats; see PLAYER_GAME_PASS_CACHE_TTL_MS).
+   * Cached per address + corridor (same TTL as Hydroscope stats; see PLAYER_GAME_PASS_CACHE_TTL_MS).
    */
-  async getGamePassStatus(playerAddress: string, options?: CallPlatformBackendOptions & { contract?: string }): Promise<{
+  async getGamePassStatus(playerAddress: string, options?: CallPlatformBackendOptions): Promise<{
     success: boolean;
+    credits?: number;
+    tickets?: number;
     hasPass?: boolean;
     gamesRemaining?: number;
     isActive?: boolean;
-    packType?: number;
     ticketCount?: number;
     error?: string;
   }> {
-    const { contract, ...rest } = options ?? {};
-    const contractEff = contract ?? '';
+    const rest = options ?? {};
     const effCap =
-      (rest as CallPlatformBackendOptions | undefined)?.corridorCapabilityObjectId ??
+      rest.corridorCapabilityObjectId ??
       getCorridorCapabilityObjectIdFromEnv() ??
       '';
-    const key = `${playerAddress.toLowerCase()}|${effCap}|${contractEff}`;
+    const addressKey = playerAddress.toLowerCase();
+    const key = `${addressKey}|${effCap}`;
+    const generation = playerGamePassGenerationByAddress.get(addressKey) ?? 0;
     const cached = playerGamePassCacheByKey.get(key);
-    if (cached && Date.now() - cached.at < PLAYER_GAME_PASS_CACHE_TTL_MS) {
-      return { ...cached.value };
-    }
-    if (cached) playerGamePassCacheByKey.delete(key);
+    if (cached) return { ...cached.value };
 
     const existing = playerGamePassInflightByKey.get(key);
-    if (existing) return existing;
+    if (existing && existing.generation === generation) return existing.promise;
 
     const promise = fetchGamePassStatusUncached(playerAddress, options)
       .then((mapped) => {
-        if (mapped.success) {
+        if (mapped.success && (playerGamePassGenerationByAddress.get(addressKey) ?? 0) === generation) {
           playerGamePassCacheByKey.set(key, { at: Date.now(), value: mapped });
         }
         return mapped;
       })
       .finally(() => {
-        playerGamePassInflightByKey.delete(key);
+        const current = playerGamePassInflightByKey.get(key);
+        if (current?.promise === promise) playerGamePassInflightByKey.delete(key);
       });
 
-    playerGamePassInflightByKey.set(key, promise);
+    playerGamePassInflightByKey.set(key, { generation, promise });
     return promise;
   },
 
   /**
-   * List players with game passes. Supports server-side pagination when the platform accepts offset/limit.
-   * Pass options.offset and options.limit to request a page; platform may return only that page and totalCount.
+   * App-scope wallet bags. Platform lists PlayerHoldingsV2 when the ecosystem object graph is configured.
+   * Identity is the corridor cap. Pass scanCursor when the previous page set truncated.
    */
   async listPlayers(
-    options?: CallPlatformBackendOptions & { offset?: number; limit?: number }
+    options?: CallPlatformBackendOptions & { offset?: number; limit?: number; scanCursor?: string }
   ): Promise<{
     success: boolean;
     players?: Array<{
       address: string;
-      gamesRemaining: number;
-      isActive: boolean;
+      gamesRemaining?: number;
+      isActive?: boolean;
       packType?: number;
       ticketCount?: number;
+      holdingsObjectIds?: string[];
     }>;
     totalCount?: number;
+    matchCount?: number;
+    scannedObjects?: number;
+    truncated?: boolean;
+    nextScanCursor?: string | null;
+    source?: string;
+    message?: string;
     error?: string;
   }> {
-    const { offset, limit, ...rest } = options ?? {};
+    const { offset, limit, scanCursor, ...rest } = options ?? {};
     const q = new URLSearchParams();
     if (offset != null && Number.isFinite(offset)) q.set('offset', String(Math.max(0, offset)));
     if (limit != null && Number.isFinite(limit)) q.set('limit', String(Math.max(1, limit)));
+    if (scanCursor?.trim()) q.set('scanCursor', scanCursor.trim());
     const path = q.toString() ? `api/admin/reservoir/list-players?${q.toString()}` : 'api/admin/reservoir/list-players';
     return callPlatformBackend(path, {
       method: 'GET',
@@ -684,8 +850,7 @@ export const platformGamePassClient = {
   },
 
   /**
-   * Admin: Add credits to a player's game pass.
-   * Uses platform generic balance API. Pass options.ecosystemId for multi-ecosystem.
+   * Admin: Add credits on the player's app-bound wallet bag.
    */
   async adminAddCredits(playerAddress: string, amount: number, options?: CallPlatformBackendOptions): Promise<{
     success: boolean;
@@ -695,19 +860,19 @@ export const platformGamePassClient = {
     message?: string;
     error?: string;
   }> {
-    const signer = options?.senderAddress ?? options?.adminWalletAddress;
-    const body: { playerAddress: string; amount: number; balanceKey?: string; senderAddress?: string } = { playerAddress, amount, balanceKey: 'credits' };
-    if (signer) body.senderAddress = signer;
-    return callPlatformBackend('api/reservoir/balance/add', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      ...options,
+    const { executeAppFungibleChange } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    return executeAppFungibleChange({
+      playerAddress,
+      unitKey: 'credits',
+      amount,
+      direction: 'fund',
+      actionRef: `admin-add-credits:${Date.now()}`,
+      options,
     });
   },
 
   /**
-   * Admin: Set credits to a specific amount.
-   * Uses platform generic balance API. Pass options.ecosystemId for multi-ecosystem.
+   * Admin: Set credits to a specific amount by funding or consuming the delta.
    */
   async adminSetCredits(playerAddress: string, amount: number, options?: CallPlatformBackendOptions): Promise<{
     success: boolean;
@@ -717,19 +882,24 @@ export const platformGamePassClient = {
     message?: string;
     error?: string;
   }> {
-    const signer = options?.senderAddress ?? options?.adminWalletAddress;
-    const body: { playerAddress: string; amount: number; balanceKey?: string; senderAddress?: string } = { playerAddress, amount, balanceKey: 'credits' };
-    if (signer) body.senderAddress = signer;
-    return callPlatformBackend('api/reservoir/balance/set', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      ...options,
+    const { readAppHoldings, executeAppFungibleChange } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const read = await readAppHoldings(playerAddress, options);
+    if (!read.success) return { success: false, error: read.error };
+    const want = Math.floor(amount);
+    const delta = want - read.credits;
+    if (delta === 0) return { success: true, gamesRemaining: read.credits };
+    return executeAppFungibleChange({
+      playerAddress,
+      unitKey: 'credits',
+      amount: Math.abs(delta),
+      direction: delta > 0 ? 'fund' : 'consume',
+      actionRef: `admin-set-credits:${Date.now()}`,
+      options,
     });
   },
 
   /**
-   * Admin: Remove credits from a player's game pass.
-   * Uses platform generic balance API. Pass options.ecosystemId for multi-ecosystem.
+   * Admin: Remove credits from the player's app-bound wallet bag.
    */
   async adminRemoveCredits(playerAddress: string, amount: number, options?: CallPlatformBackendOptions): Promise<{
     success: boolean;
@@ -739,18 +909,19 @@ export const platformGamePassClient = {
     message?: string;
     error?: string;
   }> {
-    const signer = options?.senderAddress ?? options?.adminWalletAddress;
-    const body: { playerAddress: string; amount: number; balanceKey?: string; senderAddress?: string } = { playerAddress, amount, balanceKey: 'credits' };
-    if (signer) body.senderAddress = signer;
-    return callPlatformBackend('api/reservoir/balance/remove', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      ...options,
+    const { executeAppFungibleChange } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    return executeAppFungibleChange({
+      playerAddress,
+      unitKey: 'credits',
+      amount,
+      direction: 'consume',
+      actionRef: `admin-remove-credits:${Date.now()}`,
+      options,
     });
   },
 
   /**
-   * Build unsigned purchase-pack transaction via Channel batch (`terminal-purchase-balance`).
+   * Build unsigned credit-pack checkout via Channel (`store-cart-purchase`).
    * Pass options.ecosystemId for multi-ecosystem. Returns first transaction from batch.
    */
   async buildPurchasePackTransaction(
@@ -773,24 +944,63 @@ export const platformGamePassClient = {
     playerAddress?: string;
     error?: string;
   }> {
+    const { resolveAppHoldingsObjectId } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress, options);
     const totalTokenAmount = options?.totalTokenAmount ?? String(priceUsdCents / 100);
-    const params: Record<string, unknown> = {
-      playerAddress,
-      amount: creditsAmount,
-      pricePaidUsdCents: priceUsdCents,
-      paymentToken,
-      totalTokenAmount,
-    };
-    if (options?.packType != null) params.packType = options.packType;
+    const offerId = typeof (options as { offerId?: string } | undefined)?.offerId === 'string'
+      ? (options as { offerId?: string }).offerId!.trim()
+      : '';
+    if (!offerId) {
+      return {
+        success: false,
+        error: 'Stockroom offerId is required. Credits and tickets are fungible unit keys granted by an offer, not a pack type.',
+      };
+    }
     const batchRes = await callPlatformBackend('api/channel/batch', {
       method: 'POST',
       body: JSON.stringify({
-        operations: [{ operationId: 'terminal-purchase-balance', params }],
+        operations: [{
+          operationId: 'store-cart-purchase',
+          params: {
+            playerAddress,
+            ...(holdingsObjectId ? { holdingsObjectId } : {}),
+            ensureHoldings: true,
+            allowAppExecutorSpend: true,
+            custody: 'shared',
+            binding: 'app',
+            paymentToken,
+            senderAddress: playerAddress,
+            ...(typeof (options as { recipientAddress?: string } | undefined)?.recipientAddress === 'string'
+              ? { recipientAddress: (options as { recipientAddress: string }).recipientAddress.trim() }
+              : {}),
+            fulfillmentSigner: 'app',
+            appExecutorCapObjectId: getAppExecutorCapObjectIdFromEnv(),
+            corridorCapabilityObjectId: getCorridorCapabilityObjectIdFromEnv(),
+            tokenType: paymentToken,
+            amount: totalTokenAmount,
+            lines: [{ offerId, redeemCount: 1 }],
+          },
+        }],
       }),
       ...options,
-    }) as { success?: boolean; transactions?: string[]; errors?: string[]; gasEstimateMist?: number };
+    }) as {
+      success?: boolean;
+      transactions?: string[];
+      errors?: string[];
+      gasEstimateMist?: number;
+      phase?: string;
+      message?: string;
+    };
     if (!batchRes.success || !batchRes.transactions?.length) {
       return { success: false, error: batchRes.errors?.[0] ?? 'Build failed' };
+    }
+    if (batchRes.phase === 'create-holdings') {
+      return {
+        success: false,
+        error:
+          batchRes.message ||
+          'Play wallet required: sign create-holdings (retry purchase with ensureHoldings), then checkout again.',
+      };
     }
     return {
       success: true,
@@ -803,8 +1013,7 @@ export const platformGamePassClient = {
   },
 
   /**
-   * Consume (spend) balance — builds unsigned tx. Separate from admin balance/remove.
-   * Pass balanceKey (app-defined, e.g. "lives", "entries"). Caller signs and submits.
+   * Spend a fungible unit on the player's app-bound wallet bag. The app executor signs.
    */
   async consumeBalance(
     playerAddress: string,
@@ -815,33 +1024,26 @@ export const platformGamePassClient = {
     success: boolean;
     digest?: string;
     transactionBytesBase64?: string;
-    /** @deprecated Use transactionBytesBase64. Alias for backward compat. */
     transactionBytes?: string;
     message?: string;
     balance?: number;
     playerAddress?: string;
     error?: string;
   }> {
-    const signer = options?.senderAddress ?? options?.adminWalletAddress;
-    const body: { playerAddress: string; amount: number; balanceKey: string; senderAddress?: string } = {
+    const { executeAppFungibleChange } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const res = await executeAppFungibleChange({
       playerAddress,
+      unitKey: balanceKey,
       amount,
-      balanceKey,
-    };
-    if (signer) body.senderAddress = signer;
-    const res = await callPlatformBackend('api/reservoir/balance/consume', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      ...options,
-    }) as { success: boolean; digest?: string; transactionBytesBase64?: string; message?: string; balance?: number; playerAddress?: string; error?: string };
-    return {
-      ...res,
-      transactionBytes: res.transactionBytesBase64,
-    };
+      direction: 'consume',
+      actionRef: `consume-balance:${balanceKey}:${Date.now()}`,
+      options,
+    });
+    return { ...res, playerAddress };
   },
 
   /**
-   * Admin: Add tournament tickets to a player. Identity from corridor cap only.
+   * Admin: Mint unique tickets. One metadata blob is copied onto each new unit.
    */
   async adminAddTickets(
     playerAddress: string,
@@ -849,56 +1051,80 @@ export const platformGamePassClient = {
     valuePerTicketUsdCents?: number,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; digest?: string; transactionBytesBase64?: string; message?: string; error?: string }> {
-    const signer = options?.senderAddress ?? options?.adminWalletAddress;
-    const body: { playerAddress: string; quantity: number; valuePerTicketUsdCents: number; senderAddress?: string } = {
+    const { mintAppUniqueUnits } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const { encodeTicketMetadata, TICKET_UNIT_KEY } = await import('@/lib/services/platform/reservoir/ticket-units');
+    return mintAppUniqueUnits({
       playerAddress,
+      unitKey: TICKET_UNIT_KEY,
       quantity,
-      valuePerTicketUsdCents: valuePerTicketUsdCents ?? 0,
-    };
-    if (signer) body.senderAddress = signer;
-    return callPlatformBackend('api/admin/reservoir/tickets/add', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      ...options,
+      metadata: encodeTicketMetadata({
+        valuePaidUsdCents: valuePerTicketUsdCents ?? 0,
+        purchasedAt: Math.floor(Date.now() / 1000),
+      }),
+      options,
     });
   },
 
   /**
-   * Admin: Remove a tournament ticket from a player. Identity from corridor cap only.
+   * Admin: Consume one unique ticket by its unit id.
    */
   async adminRemoveTicket(
     playerAddress: string,
-    ticketId: number,
+    unitId: number,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; digest?: string; transactionBytesBase64?: string; message?: string; error?: string }> {
-    const signer = options?.senderAddress ?? options?.adminWalletAddress;
-    const body: { playerAddress: string; ticketId: number; senderAddress?: string } = { playerAddress, ticketId };
-    if (signer) body.senderAddress = signer;
-    return callPlatformBackend('api/admin/reservoir/tickets/remove', {
-      method: 'POST',
-      body: JSON.stringify(body),
-      ...options,
+    const { consumeAppUniqueUnit } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const { TICKET_UNIT_KEY } = await import('@/lib/services/platform/reservoir/ticket-units');
+    return consumeAppUniqueUnit({
+      playerAddress,
+      unitKey: TICKET_UNIT_KEY,
+      unitId,
+      actionRef: `admin-remove-ticket:${unitId}:${Date.now()}`,
+      options,
     });
   },
 
   /**
-   * Admin: Fix ticket count (set ticket_count to match actual table count). Identity from corridor cap only.
+   * Admin: Move the fungible ticket count to correctCount by funding or consuming the delta.
    */
   async fixTickets(
     playerAddress: string,
     correctCount: number,
-    contract?: 'new' | 'old',
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; digest?: string; error?: string }> {
-    return callPlatformBackend('api/admin/reservoir/fix-tickets', {
-      method: 'POST',
-      body: JSON.stringify({
+    const { mintAppUniqueUnits, consumeAppUniqueUnit } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const { availableTickets, encodeTicketMetadata, readPlayerTickets, TICKET_UNIT_KEY } = await import(
+      '@/lib/services/platform/reservoir/ticket-units'
+    );
+    const read = await readPlayerTickets(playerAddress, options);
+    if (!read.success) return { success: false, error: read.error };
+    const have = availableTickets(read.tickets);
+    const want = Math.max(0, Math.floor(correctCount));
+    const delta = want - have.length;
+    if (delta === 0) return { success: true };
+    if (delta > 0) {
+      return mintAppUniqueUnits({
         playerAddress,
-        correctCount,
-        ...(contract ? { contract } : {}),
-      }),
-      ...options,
-    });
+        unitKey: TICKET_UNIT_KEY,
+        quantity: delta,
+        metadata: encodeTicketMetadata({ valuePaidUsdCents: 0, purchasedAt: Math.floor(Date.now() / 1000) }),
+        options,
+      });
+    }
+    const extras = [...have].sort((a, b) => a.valuePaidUsdCents - b.valuePaidUsdCents).slice(0, -delta);
+    let digest: string | undefined;
+    for (const ticket of extras) {
+      const consumed = await consumeAppUniqueUnit({
+        playerAddress,
+        unitKey: TICKET_UNIT_KEY,
+        unitId: ticket.unitId,
+        actionRef: `admin-fix-ticket:${ticket.unitId}:${Date.now()}`,
+        options,
+      });
+      if (!consumed.success) return { success: false, error: consumed.error, digest };
+      digest = consumed.digest;
+    }
+    return { success: true, digest };
   },
 
   /**
@@ -908,28 +1134,50 @@ export const platformGamePassClient = {
     playerAddress: string,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; hasPass?: boolean; balance?: number; isActive?: boolean; itemCount?: number; error?: string }> {
-    return callPlatformBackend(`api/reservoir/${encodeURIComponent(playerAddress)}`, {
-      method: 'GET',
-      ...options,
-    }) as Promise<{ success: boolean; hasPass?: boolean; balance?: number; isActive?: boolean; itemCount?: number; error?: string }>;
+    const { readAppHoldings } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const read = await readAppHoldings(playerAddress, options);
+    if (!read.success) return { success: false, error: read.error };
+    return {
+      success: true,
+      hasPass: read.credits > 0,
+      balance: read.credits,
+      isActive: read.credits > 0,
+      itemCount: read.tickets,
+    };
   },
 
   /**
-   * Get available ticket units for a player with value metadata. Use to pick highest-value ticket for tournament entry.
-   * Platform: GET api/reservoir/ticket-units/[address].
+   * Unconsumed unique tickets. Each row is one unit and its metadata.
    */
   async getAvailableTicketUnits(
     playerAddress: string,
     options?: CallPlatformBackendOptions
   ): Promise<{
     success: boolean;
-    tickets?: Array<{ ticketId: number; valuePaidUsdCents: number; purchasedAt?: number }>;
+    tickets?: Array<{
+      ticketId: number;
+      unitId: number;
+      valuePaidUsdCents: number;
+      purchasedAt?: number;
+      metadata: string;
+      data: Record<string, unknown>;
+    }>;
     error?: string;
   }> {
-    return callPlatformBackend(`api/reservoir/ticket-units/${encodeURIComponent(playerAddress)}`, {
-      method: 'GET',
-      ...options,
-    });
+    const { availableTickets, readPlayerTickets } = await import('@/lib/services/platform/reservoir/ticket-units');
+    const read = await readPlayerTickets(playerAddress, options);
+    if (!read.success) return { success: false, error: read.error };
+    return {
+      success: true,
+      tickets: availableTickets(read.tickets).map((t) => ({
+        ticketId: t.unitId,
+        unitId: t.unitId,
+        valuePaidUsdCents: t.valuePaidUsdCents,
+        purchasedAt: t.purchasedAt,
+        metadata: t.metadata,
+        data: t.data,
+      })),
+    };
   },
 };
 
@@ -968,8 +1216,9 @@ export const platformEventsClient = {
   ): Promise<{ success: boolean; events?: any[]; error?: string }> {
     const status = params?.status;
     const q = new URLSearchParams();
+    q.set('scope', 'app');
     if (status && status !== 'all') q.set('status', status);
-    const path = q.toString() ? `api/station?${q.toString()}` : 'api/station';
+    const path = `api/station?${q.toString()}`;
     return callPlatformBackend(path, {
       method: 'GET',
       ...params,
@@ -989,14 +1238,63 @@ export const platformEventsClient = {
   },
 
   /**
-   * Get past events (ended and moved to past_events). Identity from corridor cap.
+   * Open-list events past end + grace that nobody has advanced yet (computed `ended`).
+   * The app lifecycle cycle submits the public advance for these (E28).
+   */
+  async getEventsDueForAdvance(
+    options?: CallPlatformBackendOptions
+  ): Promise<{ success: boolean; events?: any[]; error?: string }> {
+    const q = new URLSearchParams();
+    q.set('scope', 'app');
+    q.set('status', 'due');
+    return callPlatformBackend(`api/station?${q.toString()}`, { method: 'GET', ...options });
+  },
+
+  /**
+   * Pending list: ended past grace, rewards not yet distributed. Fails closed when the app did not enable
+   * the pending list at Station root create (listFlags).
+   */
+  async getPendingEvents(
+    options?: CallPlatformBackendOptions
+  ): Promise<{ success: boolean; events?: any[]; error?: string }> {
+    const q = new URLSearchParams();
+    q.set('scope', 'app');
+    q.set('status', 'pending');
+    return callPlatformBackend(`api/station?${q.toString()}`, { method: 'GET', ...options });
+  },
+
+  /**
+   * Events this player entered on the app Station root, including ended ones.
+   * Platform reads that player's index. It does not scan the open list.
+   */
+  async getPlayerEnteredEvents(
+    playerAddress: string,
+    page?: { cursor?: string | null; limit?: number },
+    options?: CallPlatformBackendOptions
+  ): Promise<{
+    success: boolean;
+    events?: any[];
+    enteredCount?: number;
+    nextCursor?: string | null;
+    error?: string;
+  }> {
+    const q = new URLSearchParams();
+    q.set('scope', 'app');
+    q.set('playerAddress', playerAddress);
+    q.set('limit', String(Math.min(Math.max(page?.limit ?? 200, 1), 200)));
+    if (page?.cursor) q.set('cursor', page.cursor);
+    return callPlatformBackend(`api/station/entered?${q.toString()}`, { method: 'GET', ...options });
+  },
+
+  /**
+   * Get past events (pending + done lists the app enabled). Identity from corridor cap.
    */
   async getPastEvents(
     limit: number = 50,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; events?: any[]; error?: string }> {
     return callPlatformBackend(
-      `api/station/past?limit=${Math.min(Math.max(1, limit), 200)}`,
+      `api/station/past?limit=${Math.min(Math.max(1, limit), 200)}&scope=app`,
       { method: 'GET', ...options }
     );
   },
@@ -1019,12 +1317,18 @@ export const platformEventsClient = {
    */
   async getSubmissions(
     eventObjectId: string,
-    options?: CallPlatformBackendOptions
-  ): Promise<{ success: boolean; submissions?: Array<{ participant: string; submissionData?: Record<string, unknown>; submittedAt?: number }>; error?: string }> {
-    return callPlatformBackend(`api/station/${eventObjectId}/submissions`, {
-      method: 'GET',
-      ...options,
-    });
+    options?: CallPlatformBackendOptions & { includeRuns?: boolean }
+  ): Promise<{ success: boolean; submissions?: Array<{ participant: string; submissionData?: Record<string, unknown>; submittedAt?: number; source?: 'slot' | 'run'; runId?: number }>; error?: string }> {
+    const includeRuns = options?.includeRuns === true;
+    const { includeRuns: _omit, ...callOptions } = options ?? {};
+    void _omit;
+    return callPlatformBackend(
+      `api/station/${eventObjectId}/submissions${includeRuns ? '?runs=1' : ''}`,
+      {
+        method: 'GET',
+        ...callOptions,
+      }
+    );
   },
 
   /**
@@ -1060,27 +1364,75 @@ export const platformEventsClient = {
    */
   async buildDistribution(
     eventObjectId: string,
-    options?: CallPlatformBackendOptions & { adminWalletAddress?: string; corridorAdminCapId?: string }
+    options?: CallPlatformBackendOptions & {
+      adminWalletAddress?: string;
+      corridorAdminCapId?: string;
+      /** Player address → app PlayerHoldingsV2. Required for credit and item rewards. */
+      holdingsObjectIdByRecipient?: Record<string, string>;
+      /** Shooter rule forwarded when the event does not already store one. */
+      minUniqueParticipants?: number;
+      /** Percent of the recorded creation fee to pay back on a refund. The ante returns in full. */
+      creationFeeRefundPercent?: number;
+      /** Tickets released in the same Glacier transaction as the coin payout. */
+      uniqueReleases?: Array<{ vaultId: string; unitKey: string; unitId: number; recipient: string }>;
+    }
   ): Promise<{
     success: boolean;
     eventObjectId?: string;
     transactions?: string[];
     /** True when creator was paid from pool (Phase 3). Skip separate distributeCreatorReward. */
     creatorPaidFromPool?: boolean;
+    /** True when pool vault has no unpaid balance (or no vault). */
+    vaultSettled?: boolean;
+    /** True when mark-complete with zero payout txs is legal. */
+    allowMarkWithoutPayoutTxs?: boolean;
     message?: string;
     error?: string;
   }> {
-    const body: { adminWalletAddress?: string; corridorAdminCapId?: string } = {};
-    if (options?.adminWalletAddress?.startsWith('0x')) {
-      body.adminWalletAddress = options.adminWalletAddress;
+    const {
+      holdingsObjectIdByRecipient,
+      adminWalletAddress,
+      corridorAdminCapId,
+      minUniqueParticipants,
+      creationFeeRefundPercent,
+      uniqueReleases,
+      ...callOptions
+    } = options ?? {};
+    const body: {
+      adminWalletAddress?: string;
+      corridorAdminCapId?: string;
+      holdingsObjectIdByRecipient?: Record<string, string>;
+      minUniqueParticipants?: number;
+      creationFeeRefundPercent?: number;
+      uniqueReleases?: Array<{ vaultId: string; unitKey: string; unitId: number; recipient: string }>;
+    } = {};
+    if (adminWalletAddress?.startsWith('0x')) {
+      body.adminWalletAddress = adminWalletAddress;
     }
-    if (options?.corridorAdminCapId?.startsWith('0x')) {
-      body.corridorAdminCapId = options.corridorAdminCapId;
+    if (corridorAdminCapId?.startsWith('0x')) {
+      body.corridorAdminCapId = corridorAdminCapId;
+    }
+    if (holdingsObjectIdByRecipient && Object.keys(holdingsObjectIdByRecipient).length > 0) {
+      body.holdingsObjectIdByRecipient = holdingsObjectIdByRecipient;
+    }
+    if (typeof minUniqueParticipants === 'number' && Number.isFinite(minUniqueParticipants)) {
+      body.minUniqueParticipants = Math.floor(minUniqueParticipants);
+    }
+    if (
+      typeof creationFeeRefundPercent === 'number' &&
+      Number.isFinite(creationFeeRefundPercent) &&
+      creationFeeRefundPercent >= 0 &&
+      creationFeeRefundPercent <= 100
+    ) {
+      body.creationFeeRefundPercent = Math.floor(creationFeeRefundPercent);
+    }
+    if (uniqueReleases?.length) {
+      body.uniqueReleases = uniqueReleases;
     }
     return callPlatformBackend(`api/sustain/events/${eventObjectId}/distribute-build`, {
       method: 'POST',
       body: JSON.stringify(body),
-      ...options,
+      ...callOptions,
     });
   },
 
@@ -1133,7 +1485,7 @@ export const platformEventsClient = {
   },
 
   /**
-   * Set distribution state to SCHEDULED for retry (Phase 4). Fails if retryCount >= max_retries from Helm.
+   * Clear distribution failure: reset retryCount to 0 and set state to SCHEDULED so the app lifecycle cycle picks it up again.
    */
   async retryDistribution(
     eventObjectId: string,
@@ -1247,6 +1599,7 @@ export const platformEventsClient = {
 
   /**
    * Mark that rewards have been distributed for this event (on-chain, Sustain Rain status). Call after vault release and item/credit txs are done.
+   * The platform operator signs this. The game does not hold HarborMasterCap.
    * Aqueduct Platform: POST /api/sustain/events/[id]/mark-distribution-complete
    */
   async markRewardsDistributed(
@@ -1287,7 +1640,16 @@ export const platformTournamentClient = {
   async getTournamentFee(
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; tournamentCreationFeeMist?: number; error?: string }> {
-    return callPlatformBackend('api/regatta/tournament-fee', { method: 'GET', ...options });
+    const res = await callPlatformBackend<{
+      success: boolean;
+      regattaEventFeeMist?: number;
+      error?: string;
+    }>('api/regatta/event-fee', { method: 'GET', ...options });
+    return {
+      success: res.success,
+      tournamentCreationFeeMist: res.regattaEventFeeMist,
+      error: res.error,
+    };
   },
 
   /**
@@ -1344,6 +1706,10 @@ export const platformTournamentClient = {
       /** Full Move coin type for pool vault. When set, a vault is created for the tournament. */
       rewardTokenTypeId?: string;
       rewardConfig?: any;  // Optional custom reward configuration
+      /** Opaque field score submit writes. This game ranks `value`. */
+      rankingConfig?: { valueKey: string; sort?: 'asc' | 'desc' };
+      /** App-owned event config. Category lives here so listings can read it back. */
+      config?: { category: number; categoryLabel: string };
       createdBy?: string;  // Optional creator address (defaults to admin wallet)
       createdByApiKey?: string;  // Optional API key for creator tracking
       appId?: string;  // Optional app identifier (for multi-tenant tracking)
@@ -1417,8 +1783,13 @@ export const platformTournamentClient = {
     params: {
       tournamentObjectId: string;
       playerAddress: string;
-      ticketId: number;
-      appId?: string;  // Optional app identifier (for multi-tenant tracking)
+      /** Unique ticket unit ids to consume. */
+      unitIds: number[];
+      appId?: string;
+      /** Included on the enter transaction. Entry is not built without these. */
+      poolDepositAmountRaw?: string;
+      poolDepositCoinTypeId?: string;
+      corridorAdminCapId?: string;
     },
     options?: CallPlatformBackendOptions
   ): Promise<{
@@ -1426,14 +1797,71 @@ export const platformTournamentClient = {
     digest?: string;
     tournamentObjectId?: string;
     playerAddress?: string;
-    ticketId?: number;
+    unitIds?: number[];
     error?: string;
   }> {
-    return callPlatformBackend('api/regatta/enter', {
-      method: 'POST',
-      body: JSON.stringify(params),
-      ...options,
-    });
+    const { resolveAppHoldingsObjectId, TICKET_UNIT_KEY } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const unitIds = (params.unitIds ?? []).map((id) => Math.floor(id)).filter((id) => id > 0);
+    if (unitIds.length === 0) return { success: false, error: 'At least one ticket unitId is required' };
+    const { getReservoirExecutorWalletForCapOwner } = await import('@/lib/services/wallet/executor/reservoir-executor-wallet');
+    const holdingsObjectId = await resolveAppHoldingsObjectId(params.playerAddress, options);
+    if (!holdingsObjectId) {
+      return { success: false, error: 'No app play wallet for this address. Buy a ticket so the wallet bag is created, then enter again.' };
+    }
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      return { success: false, error: 'APP_EXECUTOR_CAP_OBJECT_ID is required for tournament entry.' };
+    }
+    const executor = await getReservoirExecutorWalletForCapOwner();
+    const gameWalletAddress = executor.getAddress();
+    const batch = await buildBatchViaChannel(
+      {
+        operations: [
+          {
+            operationId: 'events-enter',
+            params: {
+              eventObjectId: params.tournamentObjectId,
+              participantAddress: params.playerAddress,
+              playerAddress: params.playerAddress,
+              holdingsObjectId,
+              appExecutorCapObjectId,
+              corridorCapabilityObjectId: getCorridorCapabilityObjectIdFromEnv(),
+              gasOwnerAddress: gameWalletAddress,
+              poolDepositAmountRaw: params.poolDepositAmountRaw,
+              poolDepositCoinTypeId: params.poolDepositCoinTypeId,
+              corridorAdminCapId: params.corridorAdminCapId,
+              spends: unitIds.map((unitId, index) => ({
+                id: `ticket-${index}`,
+                source: 'reservoir',
+                op: 'consume',
+                unitKey: TICKET_UNIT_KEY,
+                unitId,
+                scope: 'app',
+                actionRef: `enter-ticket:${unitId}:${Date.now()}`,
+              })),
+            },
+          },
+        ],
+      },
+      options
+    );
+    if (!batch.success || !batch.transactions?.[0]) {
+      return { success: false, error: batch.errors?.[0] ?? batch.error ?? 'Failed to build tournament entry' };
+    }
+    const tx = batch.transactions[0];
+    const signed = await executor.getKeypair().signTransaction(Buffer.from(tx, 'base64'));
+    const exec = await platformTxClient.executeSigned(
+      { transactionBytesBase64: tx, signature: signed.signature },
+      options
+    );
+    return {
+      success: exec.success,
+      digest: exec.digest,
+      tournamentObjectId: params.tournamentObjectId,
+      playerAddress: params.playerAddress,
+      unitIds,
+      error: exec.error,
+    };
   },
 
   /**
@@ -1546,17 +1974,51 @@ export const platformStoreClient = {
     playerAddress?: string;
     error?: string;
   }> {
-    return callPlatformBackend('api/terminal/purchase', {
-      method: 'POST',
-      body: JSON.stringify(params),
-      ...options,
-    });
+    const { readAppHoldings } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const holdings = await readAppHoldings(params.playerAddress, options);
+    if (!holdings.holdingsObjectId) {
+      return { success: false, error: 'Player has no app holdings bag. Create one before checkout.' };
+    }
+    const batchRes = await buildBatchViaChannel(
+      {
+        operations: [
+          {
+            operationId: 'store-cart-purchase',
+            params: {
+              senderAddress: params.playerAddress,
+              playerAddress: params.playerAddress,
+              fulfillmentSigner: 'player',
+              corridorCapabilityObjectId: getCorridorCapabilityObjectIdFromEnv(),
+              tokenType: params.paymentToken,
+              amount: params.totalTokenAmount,
+              holdingsObjectId: holdings.holdingsObjectId,
+              ...(params.adminAddress?.startsWith('0x') ? { recipientAddress: params.adminAddress } : {}),
+              lines: params.items.map((item) => ({
+                offerId: String(item.itemType),
+                redeemCount: item.quantity,
+              })),
+            },
+          },
+        ],
+      },
+      options
+    );
+    if (!batchRes.success || !batchRes.transactions?.[0]) {
+      return { success: false, error: batchRes.errors?.[0] ?? batchRes.error ?? 'Failed to build cart purchase' };
+    }
+    return {
+      success: true,
+      transaction: batchRes.transactions[0],
+      totalTokenAmount: params.totalTokenAmount,
+      paymentToken: params.paymentToken,
+      items: params.items,
+      playerAddress: params.playerAddress,
+    };
   },
 
   /**
-   * Build merge transaction
-   * Game backend validates merge rules/catalog, then calls this.
-   * Pass options.ecosystemId for multi-ecosystem.
+   * Build a player-signed craft transaction (Channel reservoir-craft).
+   * itemType is the provision index (0 = extra_lives). The player signs the returned bytes.
    */
   async merge(
     params: {
@@ -1583,18 +2045,35 @@ export const platformStoreClient = {
     playerAddress?: string;
     error?: string;
   }> {
-    return callPlatformBackend('api/terminal/merge', {
-      method: 'POST',
-      body: JSON.stringify(params),
-      ...options,
+    const keys = ['extra_lives', 'force_field', 'orb_level', 'slow_time', 'destroy_all', 'boss_kill_shot', 'coin_tractor_beam'];
+    const itemId = keys[params.itemType];
+    if (!itemId) return { success: false, error: `Unknown item type: ${params.itemType}` };
+    const { buildInventoryCraftTransaction } = await import('@/lib/services/inventory/craft-transaction');
+    const built = await buildInventoryCraftTransaction({
+      playerAddress: params.playerAddress,
+      itemId,
+      sourceLevel: params.sourceLevel,
+      targetLevel: params.targetLevel,
+      isHyperMerge: params.isHyperMerge === true,
+      paymentToken: params.paymentToken,
+      options,
     });
+    return {
+      success: built.success,
+      transaction: built.transaction,
+      totalTokenAmount: built.totalTokenAmount,
+      paymentToken: built.paymentToken,
+      itemType: params.itemType,
+      sourceLevel: params.sourceLevel,
+      targetLevel: params.targetLevel,
+      isHyperMerge: params.isHyperMerge,
+      playerAddress: params.playerAddress,
+      error: built.error,
+    };
   },
 
   /**
-   * Consume items (admin wallet). Platform builds only; caller must sign and submit.
-   * Use consumeBuild + sign + platformTxClient.executeSigned, or pass options.senderAddress (or adminWalletAddress)
-   * and have the caller sign the returned transactionBytesBase64 and submit.
-   * Reservoir: POST /api/reservoir/items/consume (build-only).
+   * Consume provision items from the app wallet bag. The app executor signs and submits.
    */
   async consume(
     params: {
@@ -1614,28 +2093,34 @@ export const platformStoreClient = {
     message?: string;
     error?: string;
   }> {
-    const senderAddress = options?.senderAddress ?? options?.adminWalletAddress;
-    if (!senderAddress) {
-      return { success: false, error: 'consume requires options.senderAddress or options.adminWalletAddress (signer of the consume tx). Use consumeBuild then sign and platformTxClient.executeSigned.' };
+    const built = await this.consumeBuild(
+      { playerAddress: params.playerAddress, items: params.items, senderAddress: params.playerAddress },
+      options
+    );
+    if (!built.success || !built.transactionBytes) {
+      return { success: false, error: built.error ?? 'Failed to build item consume', playerAddress: params.playerAddress, items: params.items, appId: params.appId };
     }
-    const res = await callPlatformBackend<{
-      success: boolean;
-      transactionBytesBase64?: string;
-      playerAddress?: string;
-      items?: Array<{ itemType: number; level: number; quantity: number }>;
-      message?: string;
-      error?: string;
-    }>('api/reservoir/items/consume', {
-      method: 'POST',
-      body: JSON.stringify({ ...params, senderAddress }),
-      ...options,
-    });
-    return { ...res, transactionBytesBase64: res.transactionBytesBase64 };
+    const { getReservoirExecutorWalletForCapOwner } = await import('@/lib/services/wallet/executor/reservoir-executor-wallet');
+    const executor = await getReservoirExecutorWalletForCapOwner();
+    const signed = await executor.getKeypair().signTransaction(Buffer.from(built.transactionBytes, 'base64'));
+    const exec = await platformTxClient.executeSigned(
+      { transactionBytesBase64: built.transactionBytes, signature: signed.signature },
+      options
+    );
+    return {
+      success: exec.success,
+      digest: exec.digest,
+      transactionBytesBase64: built.transactionBytes,
+      playerAddress: params.playerAddress,
+      items: params.items,
+      appId: params.appId,
+      gasPaidBy: 'app_executor',
+      error: exec.error,
+    };
   },
 
   /**
-   * Build unsigned consume transaction. Reservoir: POST /api/reservoir/items/consume.
-   * Game backend signs and submits the returned transactionBytes (e.g. for admin remove-items).
+   * Build an unsigned provision consume. The app executor wallet must sign it.
    */
   async consumeBuild(
     params: {
@@ -1650,22 +2135,53 @@ export const platformStoreClient = {
     message?: string;
     error?: string;
   }> {
-    const res = await callPlatformBackend<{
-      success: boolean;
-      transactionBytesBase64?: string;
-      message?: string;
-      error?: string;
-    }>('api/reservoir/items/consume', {
-      method: 'POST',
-      body: JSON.stringify(params),
-      ...options,
-    });
-    return {
-      success: res.success,
-      transactionBytes: res.transactionBytesBase64,
-      message: res.message,
-      error: res.error,
-    };
+    const keys = ['extra_lives', 'force_field', 'orb_level', 'slow_time', 'destroy_all', 'boss_kill_shot', 'coin_tractor_beam'];
+    const { resolveAppHoldingsObjectId } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const { getReservoirExecutorWalletForCapOwner } = await import('@/lib/services/wallet/executor/reservoir-executor-wallet');
+    const holdingsObjectId = await resolveAppHoldingsObjectId(params.playerAddress, options);
+    if (!holdingsObjectId) return { success: false, error: 'No app play wallet for this address.' };
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      return { success: false, error: 'APP_EXECUTOR_CAP_OBJECT_ID is required for item consume.' };
+    }
+    const executor = await getReservoirExecutorWalletForCapOwner();
+    const nonce = `${Date.now()}`;
+    const lines: Array<{ unitKey: string; amount: number; actionRef: string }> = [];
+    for (const [index, item] of params.items.entries()) {
+      const unitKey = keys[item.itemType];
+      if (!unitKey || !Number.isInteger(item.quantity) || item.quantity <= 0) {
+        return { success: false, error: 'Each item needs a known itemType and a positive quantity.' };
+      }
+      lines.push({
+        unitKey,
+        amount: item.quantity,
+        actionRef: `item-consume:${unitKey}:l${item.level}:${nonce}:${index}`,
+      });
+    }
+    if (lines.length === 0) {
+      return { success: false, error: 'Each item needs a known itemType and a positive quantity.' };
+    }
+    const batch = await buildBatchViaChannel(
+      {
+        operations: [
+          {
+            operationId: 'reservoir-v2-consume-fungible-batch',
+            params: {
+              playerAddress: params.playerAddress,
+              holdingsObjectId,
+              appExecutorCapObjectId,
+              gameWalletAddress: executor.getAddress(),
+              lines,
+            },
+          },
+        ],
+      },
+      options
+    );
+    if (!batch.success || !batch.transactions?.[0]) {
+      return { success: false, error: batch.errors?.[0] ?? batch.error ?? 'Failed to build item consume' };
+    }
+    return { success: true, transactionBytes: batch.transactions[0] };
   },
 
   /**
@@ -1706,10 +2222,13 @@ export const platformStoreClient = {
     message?: string;
     error?: string;
   }> {
-    return callPlatformBackend(`api/store/settle/${digest}`, {
-      method: 'POST',
-      ...options,
-    });
+    void digest;
+    void options;
+    return {
+      success: true,
+      settled: true,
+      message: 'Checkout settles inside store-cart-purchase. There is no separate settlement transaction.',
+    };
   },
 
   /**
@@ -1722,7 +2241,7 @@ export const platformStoreClient = {
     catalog?: Record<string, { id: string; name: string; description: string; category: string; icon: string; levels: Array<{ level: number; effect: string; description: string }> }>;
     error?: string;
   }> {
-    return callPlatformBackend('api/provisions/catalog', {
+    return callPlatformBackend('api/provisions/catalog?scope=app', {
       method: 'GET',
       ...options,
     });
@@ -1818,33 +2337,29 @@ export const platformStoreClient = {
  * Inventory API Client
  * Inventory is separated from Store: inventory = reads + admin add-items; store = purchase/consume/merge.
  * Supports multi-ecosystem via options.ecosystemId (X-Ecosystem-Id).
- * Pass options.contract ('new' | 'old' | 'both') to include legacy store when platform has it configured.
  */
 export const platformInventoryClient = {
   /**
    * Get player inventory from platform.
-   * options.contract: 'new' (default) | 'old' | 'both' to include legacy store.
    */
   async getInventory(
     playerAddress: string,
-    options?: CallPlatformBackendOptions & { contract?: 'new' | 'old' | 'both'; debug?: boolean }
+    options?: CallPlatformBackendOptions & { debug?: boolean }
   ): Promise<{
     success: boolean;
     address?: string;
     inventory?: Record<string, number>;
     error?: string;
   }> {
-    const { contract, debug, ...rest } = options ?? {};
-    const qs = new URLSearchParams();
-    if (contract) qs.set('contract', contract);
-    if (debug) qs.set('debug', '1');
-    const path = qs.size
-      ? `api/reservoir/holdings/${playerAddress}?${qs.toString()}`
-      : `api/reservoir/holdings/${playerAddress}`;
-    return callPlatformBackend(path, {
-      method: 'GET',
-      ...rest,
-    });
+    const { debug: _debug, ...rest } = options ?? {};
+    const { readAppHoldings } = await import('@/lib/services/platform/reservoir/wallet-holdings');
+    const read = await readAppHoldings(playerAddress, rest);
+    return {
+      success: read.success,
+      address: playerAddress,
+      inventory: read.inventory,
+      error: read.error,
+    };
   },
 
   /**
@@ -2015,7 +2530,7 @@ export const platformStatsClient = {
     stats?: Record<string, unknown>;
     error?: string;
   }> {
-    return callPlatformBackend(`api/hydroscope/${address}`, {
+    return callPlatformBackend(`api/hydroscope/${address}?scope=app`, {
       method: 'GET',
       ...options,
     });
@@ -2029,45 +2544,70 @@ export const platformStatsClient = {
     address?: string;
     ecosystemId?: string;
     updated?: boolean;
+    transactionBytesBase64?: string;
     error?: string;
   }> {
-    return callPlatformBackend('api/hydroscope/update', {
-      method: 'POST',
-      body: JSON.stringify(params),
-      ...options,
-    });
+    const senderAddress = options?.senderAddress ?? options?.adminWalletAddress ?? '';
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!senderAddress.startsWith('0x')) {
+      return { success: false, error: 'senderAddress is required for Wake stats submit' };
+    }
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      return { success: false, error: 'APP_EXECUTOR_CAP_OBJECT_ID is required for Wake stats submit' };
+    }
+    const batchRes = await buildBatchViaChannel(
+      {
+        operations: [
+          {
+            operationId: 'hydroscope-submit-stats',
+            params: {
+              address: params.address,
+              stats: params.stats,
+              sessionId: params.sessionId ?? '',
+              senderAddress,
+              appExecutorCapObjectId,
+              corridorCapabilityObjectId:
+                options?.corridorCapabilityObjectId ?? getCorridorCapabilityObjectIdFromEnv(),
+            },
+          },
+        ],
+      },
+      options
+    );
+    if (!batchRes.success || !batchRes.transactions?.[0]) {
+      return { success: false, error: batchRes.errors?.[0] ?? batchRes.error ?? 'Wake stats build failed' };
+    }
+    return {
+      success: true,
+      address: params.address,
+      transactionBytesBase64: batchRes.transactions[0],
+    };
   },
 
   /**
-   * Get leaderboard (top players by bestScore) from platform stats storage.
-   * Pass options.ecosystemId for multi-ecosystem.
+   * One stored Wake STAT board. The platform returns entries already ranked for statKey.
    */
-  async getLeaderboard(
-    limit: number = 100,
+  async getStatLeaderboard(
+    statKey: string,
+    limit: number = 200,
     options?: CallPlatformBackendOptions
   ): Promise<{
     success: boolean;
-    leaderboard?: Array<{
-      walletAddress: string;
-      playerAddress: string;
-      playerName?: string;
-      score: number;
-      distance: number;
-      coins: number;
-      bossesDefeated: number;
-      enemiesDefeated: number;
-      longestCoinStreak: number;
-      timestamp: number;
-    }>;
+    statKey?: string;
+    entries?: Array<{ playerAddress: string; value: number; playerName?: string; teamId?: string }>;
     count?: number;
     limit?: number;
     error?: string;
   }> {
-    const limitClamped = Math.min(Math.max(limit, 1), 1000);
-    return callPlatformBackend(`api/hydroscope/leaderboard?limit=${limitClamped}`, {
-      method: 'GET',
-      ...options,
-    });
+    const key = statKey.trim();
+    const limitClamped = Math.min(Math.max(limit, 1), 200);
+    return callPlatformBackend(
+      `api/hydroscope/leaderboard?limit=${limitClamped}&scope=app&statKey=${encodeURIComponent(key)}`,
+      {
+        method: 'GET',
+        ...options,
+      }
+    );
   },
 
   /**
@@ -2076,7 +2616,8 @@ export const platformStatsClient = {
    */
   async getGameResults(
     limit: number = 200,
-    options?: CallPlatformBackendOptions
+    options?: CallPlatformBackendOptions,
+    page?: { cursor?: string | null }
   ): Promise<{
     success: boolean;
     leaderboard?: Array<{
@@ -2091,14 +2632,19 @@ export const platformStatsClient = {
       longestCoinStreak: number;
       timestamp: number;
       sessionId?: unknown;
+      stats?: Record<string, number>;
     }>;
     count?: number;
     limit?: number;
     error?: string;
     source?: string;
+    hasNextPage?: boolean;
+    nextCursor?: string | null;
   }> {
     const limitClamped = Math.min(Math.max(limit, 1), 1000);
-    return callPlatformBackend(`api/hydroscope/game-results?limit=${limitClamped}`, {
+    const cursor =
+      page?.cursor && page.cursor.length > 0 ? `&cursor=${encodeURIComponent(page.cursor)}` : '';
+    return callPlatformBackend(`api/hydroscope/game-results?limit=${limitClamped}&scope=app${cursor}`, {
       method: 'GET',
       ...options,
     });
@@ -2139,8 +2685,36 @@ type PlayerHydroStatsResult = {
  * Successful responses are also kept briefly so back-to-back routes avoid a second Hydroscope hit.
  * TTL: PLAYER_HYDROSCOPE_STATS_CACHE_TTL_MS (default 30s), defined with game pass cache above.
  */
-const playerStatsCacheByKey = new Map<string, { at: number; value: PlayerHydroStatsResult }>();
-const playerStatsInflightByAddress = new Map<string, Promise<PlayerHydroStatsResult>>();
+type PlayerStatsCacheState = {
+  byKey: Map<string, { at: number; value: PlayerHydroStatsResult }>;
+  inflight: Map<string, Promise<PlayerHydroStatsResult>>;
+};
+
+const PLAYER_STATS_CACHE_SLOT = '__shooterPlayerStatsCache';
+
+function playerStatsCacheState(): PlayerStatsCacheState {
+  const slot = globalThis as typeof globalThis & { [PLAYER_STATS_CACHE_SLOT]?: PlayerStatsCacheState };
+  if (!slot[PLAYER_STATS_CACHE_SLOT]) {
+    slot[PLAYER_STATS_CACHE_SLOT] = { byKey: new Map(), inflight: new Map() };
+  }
+  return slot[PLAYER_STATS_CACHE_SLOT];
+}
+
+const playerStatsCacheByKey = playerStatsCacheState().byKey;
+const playerStatsInflightByAddress = playerStatsCacheState().inflight;
+
+function playerStatsCacheKey(address: string): string {
+  const cap = getCorridorCapabilityObjectIdFromEnv() ?? '';
+  return `${address.trim().toLowerCase()}|${cap}`;
+}
+
+export function readStoredPlayerStats(address: string): PlayerHydroStatsResult | null {
+  return playerStatsCacheByKey.get(playerStatsCacheKey(address))?.value ?? null;
+}
+
+export function storePlayerStats(address: string, value: PlayerHydroStatsResult): void {
+  playerStatsCacheByKey.set(playerStatsCacheKey(address), { at: Date.now(), value });
+}
 
 export function invalidatePlayerStatsCacheForAddress(address: string): void {
   const prefix = `${address.toLowerCase()}|`;
@@ -2155,7 +2729,7 @@ export function invalidatePlayerStatsCacheForAddress(address: string): void {
  */
 export const platformGameScoreClient = {
   /**
-   * Submit score via Hydroscope update. Fetches current stats, merges scoreData, POST api/hydroscope/update.
+   * Submit score via Channel `hydroscope-submit-stats` (app executor). Fetches current stats, then submits this run's deltas.
    * If platform returns buildOnly + transactionBytesBase64, caller must sign and submit via platformTxClient.executeSigned; digest then comes from that.
    */
   async submitScore(
@@ -2182,6 +2756,8 @@ export const platformGameScoreClient = {
     buildOnly?: boolean;
     transactionBytesBase64?: string;
     updated?: boolean;
+    /** Games played after this run is counted. Used to tell a mint prompt from an ordinary score. */
+    totalGames?: number;
     error?: string;
   }> {
     const opts = { ...options };
@@ -2192,7 +2768,7 @@ export const platformGameScoreClient = {
     };
     let existing: { success?: boolean; stats?: Record<string, unknown>; totalGames?: number; totalScore?: number; totalDistance?: number; totalCoins?: number; totalBossesDefeated?: number; totalEnemiesDefeated?: number; totalCoinStreak?: number; bestScore?: number; bestDistance?: number; bestCoins?: number; bestBossesDefeated?: number; bestEnemiesDefeated?: number; bestCoinStreak?: number; firstGameDate?: number; lastGameDate?: number } | null = null;
     try {
-      existing = await callPlatformBackend(`api/hydroscope/${encodeURIComponent(params.playerAddress)}`, { method: 'GET', ...opts });
+      existing = await callPlatformBackend(`api/hydroscope/${encodeURIComponent(params.playerAddress)}?scope=app`, { method: 'GET', ...opts });
     } catch {
       existing = null;
     }
@@ -2275,6 +2851,7 @@ export const platformGameScoreClient = {
               stats,
               sessionId: params.sessionId ?? '',
               corridorCapabilityObjectId: effCap,
+              appExecutorCapObjectId: getAppExecutorCapObjectIdFromEnv(),
               senderAddress,
               // Append-only, on-chain "every game is a row" event in Wake.
               // This is separate from the per-wallet aggregate stats above.
@@ -2304,7 +2881,7 @@ export const platformGameScoreClient = {
     }
 
     // Return build-only tx bytes; caller signs and executes via platformTxClient.executeSigned.
-    return { success: true, buildOnly: true, transactionBytesBase64: batchRes.transactions[0] };
+    return { success: true, buildOnly: true, transactionBytesBase64: batchRes.transactions[0], totalGames };
   },
 
   /** Get player stats from Hydroscope (GET api/hydroscope/[address]). */
@@ -2343,10 +2920,7 @@ export const platformGameScoreClient = {
       '';
     const key = `${address.toLowerCase()}|${effCap}`;
     const cached = playerStatsCacheByKey.get(key);
-    if (cached && Date.now() - cached.at < PLAYER_STATS_CACHE_TTL_MS) {
-      return { ...cached.value };
-    }
-    if (cached) playerStatsCacheByKey.delete(key);
+    if (cached) return { ...cached.value };
 
     const existing = playerStatsInflightByAddress.get(key);
     if (existing) return existing;
@@ -2372,34 +2946,49 @@ export const platformGameScoreClient = {
         lastGameDate?: number;
         stats?: Record<string, unknown>;
         error?: string;
-      }>(`api/hydroscope/${encodeURIComponent(address)}`, { method: 'GET', ...options });
+      }>(`api/hydroscope/${encodeURIComponent(address)}?scope=app`, { method: 'GET', ...options });
 
       if (!res.success) return { success: false, error: res.error };
-      const totalGames = res.totalGames ?? 0;
+      const nested = res.stats && typeof res.stats === 'object' ? res.stats : {};
+      const num = (key: string): number | undefined => {
+        const top = (res as Record<string, unknown>)[key];
+        const inner = (nested as Record<string, unknown>)[key];
+        const v = top ?? inner;
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+        return undefined;
+      };
+      const totalGames = num('totalGames') ?? 0;
+      const totalScore = num('totalScore');
+      const totalDistance = num('totalDistance');
+      const totalCoins = num('totalCoins');
+      const totalBossesDefeated = num('totalBossesDefeated');
+      const totalEnemiesDefeated = num('totalEnemiesDefeated');
+      const totalCoinStreak = num('totalCoinStreak');
       return {
         success: true,
-        hasStats: res.hasStats,
-        totalGames: res.totalGames,
-        bestScore: res.bestScore,
-        bestDistance: res.bestDistance,
-        bestCoins: res.bestCoins,
-        bestBossesDefeated: res.bestBossesDefeated,
-        bestEnemiesDefeated: res.bestEnemiesDefeated,
-        bestCoinStreak: res.bestCoinStreak,
-        totalScore: res.totalScore,
-        totalDistance: res.totalDistance,
-        totalCoins: res.totalCoins,
-        totalBossesDefeated: res.totalBossesDefeated,
-        totalEnemiesDefeated: res.totalEnemiesDefeated,
-        totalCoinStreak: res.totalCoinStreak,
-        firstGameDate: res.firstGameDate,
-        lastGameDate: res.lastGameDate,
-        averageScore: totalGames > 0 && res.totalScore != null ? res.totalScore / totalGames : undefined,
-        averageDistance: totalGames > 0 && res.totalDistance != null ? res.totalDistance / totalGames : undefined,
-        averageCoins: totalGames > 0 && res.totalCoins != null ? res.totalCoins / totalGames : undefined,
-        averageBossesDefeated: totalGames > 0 && res.totalBossesDefeated != null ? res.totalBossesDefeated / totalGames : undefined,
-        averageEnemiesDefeated: totalGames > 0 && res.totalEnemiesDefeated != null ? res.totalEnemiesDefeated / totalGames : undefined,
-        averageCoinStreak: totalGames > 0 && res.totalCoinStreak != null ? res.totalCoinStreak / totalGames : undefined,
+        hasStats: res.hasStats ?? totalGames > 0,
+        totalGames,
+        bestScore: num('bestScore'),
+        bestDistance: num('bestDistance'),
+        bestCoins: num('bestCoins'),
+        bestBossesDefeated: num('bestBossesDefeated'),
+        bestEnemiesDefeated: num('bestEnemiesDefeated'),
+        bestCoinStreak: num('bestCoinStreak'),
+        totalScore,
+        totalDistance,
+        totalCoins,
+        totalBossesDefeated,
+        totalEnemiesDefeated,
+        totalCoinStreak,
+        firstGameDate: num('firstGameDate'),
+        lastGameDate: num('lastGameDate'),
+        averageScore: totalGames > 0 && totalScore != null ? totalScore / totalGames : undefined,
+        averageDistance: totalGames > 0 && totalDistance != null ? totalDistance / totalGames : undefined,
+        averageCoins: totalGames > 0 && totalCoins != null ? totalCoins / totalGames : undefined,
+        averageBossesDefeated: totalGames > 0 && totalBossesDefeated != null ? totalBossesDefeated / totalGames : undefined,
+        averageEnemiesDefeated: totalGames > 0 && totalEnemiesDefeated != null ? totalEnemiesDefeated / totalGames : undefined,
+        averageCoinStreak: totalGames > 0 && totalCoinStreak != null ? totalCoinStreak / totalGames : undefined,
       };
     })()
       .then((mapped) => {
@@ -2636,7 +3225,18 @@ export const platformAnchorClient = {
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; transactionBytesBase64?: string; transaction?: string; message?: string; error?: string }> {
     const senderAddress = params.senderAddress ?? options?.senderAddress ?? options?.adminWalletAddress;
-    const body = { ...params, ...(senderAddress ? { senderAddress } : {}) };
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      return {
+        success: false,
+        error: 'APP_EXECUTOR_CAP_OBJECT_ID is required for Anchor create_session (legacy CorridorCap path archived).',
+      };
+    }
+    const body = {
+      ...params,
+      appExecutorCapObjectId,
+      ...(senderAddress ? { senderAddress } : {}),
+    };
     const res = await callPlatformBackend<{ success: boolean; transactionBytesBase64?: string; message?: string; error?: string }>(
       'api/anchor/sessions',
       { method: 'POST', body: JSON.stringify(body), ...options }
@@ -2704,7 +3304,7 @@ export const platformMilestonesClient = {
     error?: string;
   }> {
     const res = await callPlatformBackend<{ success: boolean; definitions?: Array<{ key: string; value: string }>; error?: string }>(
-      'api/aquifer/definitions',
+      'api/aquifer/definitions?scope=app',
       { method: 'GET', ...options }
     );
     if (!res.success || !res.definitions) {
@@ -2728,7 +3328,7 @@ export const platformMilestonesClient = {
     key: string,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; key?: string; value?: string; error?: string }> {
-    return callPlatformBackend(`api/aquifer/definitions/${encodeURIComponent(key)}`, { method: 'GET', ...options });
+    return callPlatformBackend(`api/aquifer/definitions/${encodeURIComponent(key)}?scope=app`, { method: 'GET', ...options });
   },
 
   /**
@@ -2754,6 +3354,14 @@ export const platformMilestonesClient = {
     const senderAddress = adminWallet.getAddress();
     const key = 'milestone_definitions';
     const value = encodeDefinitionValue(JSON.stringify(definitions));
+    const graph = getObjectGraphWriteParams();
+    if (!graph.definitionStoreObjectId?.startsWith('0x')) {
+      return {
+        success: false,
+        error:
+          'AQUIFER_DEFINITIONS_OBJECT_ID_* is required in config/contracts.<network>.json for Aquifer definition writes.',
+      };
+    }
     const batchRes = await buildBatchViaChannel(
       {
         operations: [
@@ -2764,6 +3372,9 @@ export const platformMilestonesClient = {
               value,
               corridorAdminCapabilityObjectId: adminCapId,
               senderAddress,
+              ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+              ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+              definitionStoreObjectId: graph.definitionStoreObjectId,
             },
           },
         ],
@@ -2791,8 +3402,15 @@ export const platformMilestonesClient = {
     address: string,
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; claimedIds?: string[]; error?: string }> {
-    const q = new URLSearchParams({ address });
-    return callPlatformBackend(`api/sustain/claimed?${q.toString()}`, { method: 'GET', ...options });
+    const q = new URLSearchParams({ player: address });
+    const res = await callPlatformBackend<{
+      success: boolean;
+      milestoneIds?: number[];
+      claimedMilestoneIds?: number[];
+      error?: string;
+    }>(`api/sustain/v2/claimed?${q.toString()}`, { method: 'GET', ...options });
+    const ids = res.milestoneIds ?? res.claimedMilestoneIds ?? [];
+    return { success: res.success, claimedIds: ids.map(String), error: res.error };
   },
 
   async evaluate(
@@ -2807,9 +3425,15 @@ export const platformMilestonesClient = {
     eligible?: boolean;
     error?: string;
   }> {
-    return callPlatformBackend('api/sustain/evaluate', {
+    const milestoneId = Number((params as { milestoneId?: number }).milestoneId ?? params.definitionKey);
+    return callPlatformBackend('api/sustain/v2/evaluate', {
       method: 'POST',
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        playerAddress: params.address,
+        milestoneId,
+        rules: (params as { rules?: unknown }).rules,
+        stats: params.stats,
+      }),
       ...options,
     });
   },
@@ -2835,9 +3459,14 @@ export const platformMilestonesClient = {
     message?: string;
     error?: string;
   }> {
-    const body = { ...params };
-    if (options?.adminWalletAddress) body.adminWalletAddress = options.adminWalletAddress;
-    const claimRes = await callPlatformBackend('api/sustain/claim', {
+    const senderAddress = params.adminWalletAddress ?? options?.adminWalletAddress ?? options?.senderAddress ?? '';
+    const body = {
+      playerAddress: params.address,
+      milestoneId: Number(params.claimId),
+      senderAddress,
+      rules: (params as { rules?: unknown }).rules,
+    };
+    const claimRes = await callPlatformBackend('api/sustain/v2/claim', {
       method: 'POST',
       body: JSON.stringify(body),
       ...options,
@@ -2884,13 +3513,61 @@ export const platformInsigniaClient = {
     address?: string;
     config?: Record<string, string>;
     configSource?: string;
+    rankValue?: number | null;
+    signalNftObjectId?: string | null;
+    hasStatus?: boolean;
+    updatedAtMs?: number | null;
+    version?: number | null;
+    active?: boolean;
+    title?: string;
+    tierKey?: string;
     error?: string;
   }> {
     const addr = walletAddress.trim();
     if (!addr.startsWith('0x')) {
       return { success: false, error: 'walletAddress must be a 0x Sui address' };
     }
-    return callPlatformBackend(`api/insignia/${encodeURIComponent(addr)}`, { method: 'GET', ...options });
+    const res = await callPlatformBackend<{
+      success?: boolean;
+      status?: {
+        rankValue?: number;
+        tierKey?: string;
+        title?: string;
+        active?: boolean;
+        signalNftObjectId?: string | null;
+        updatedAtMs?: number;
+        version?: number;
+      };
+      error?: string;
+    }>(`api/insignia/${encodeURIComponent(addr)}?storage=v2&scope=app`, { method: 'GET', ...options });
+    if (!res?.success) return { success: false, error: res?.error ?? 'Insignia status read failed' };
+    const status = res.status;
+    const tierKey = typeof status?.tierKey === 'string' ? status.tierKey : '';
+    const updatedAtMs = typeof status?.updatedAtMs === 'number' && Number.isFinite(status.updatedAtMs) ? status.updatedAtMs : 0;
+    const version = typeof status?.version === 'number' && Number.isFinite(status.version) ? status.version : 0;
+    const hasStatus = Boolean(status?.active || version > 0 || updatedAtMs > 0 || tierKey.trim());
+    const rank = status?.rankValue;
+    const config: Record<string, string> = {};
+    if (hasStatus && typeof rank === 'number' && Number.isFinite(rank)) {
+      config.tier = Buffer.from(String(rank), 'utf8').toString('base64');
+    }
+    if (hasStatus && tierKey) config.tierKey = Buffer.from(tierKey, 'utf8').toString('base64');
+    const signal = typeof status?.signalNftObjectId === 'string' ? status.signalNftObjectId.trim() : '';
+    const title = typeof status?.title === 'string' ? status.title.trim() : '';
+    return {
+      success: true,
+      address: addr,
+      config,
+      configSource: 'insignia-v2',
+      hasStatus,
+      rankValue: hasStatus && typeof rank === 'number' && Number.isFinite(rank) ? rank : null,
+      signalNftObjectId: hasStatus && signal.startsWith('0x') ? signal : null,
+      updatedAtMs: hasStatus ? updatedAtMs : null,
+      version: hasStatus ? version : null,
+      active: hasStatus ? status?.active === true : false,
+      ...(title ? { title } : {}),
+      ...(tierKey ? { tierKey } : {}),
+    };
   },
 
   /**
@@ -2902,7 +3579,7 @@ export const platformInsigniaClient = {
    */
   async buildSetPlayerEntry(
     walletAddress: string,
-    params: { key: string; valueBase64: string; senderAddress: string },
+    params: { key: string; valueBase64: string; senderAddress: string; signalNftObjectId?: string },
     options?: CallPlatformBackendOptions
   ): Promise<{ success: boolean; transaction?: string; error?: string }> {
     const addr = walletAddress.trim();
@@ -2913,11 +3590,43 @@ export const platformInsigniaClient = {
     if (!key) return { success: false, error: 'key is required' };
     if (!value) return { success: false, error: 'valueBase64 is required' };
     if (!senderAddress.startsWith('0x')) return { success: false, error: 'senderAddress must be a 0x Sui address' };
-    const res = await callPlatformBackend(`api/insignia/${encodeURIComponent(addr)}`, {
-      method: 'POST',
-      body: JSON.stringify({ key, value, senderAddress }),
-      ...options,
-    }) as { success?: boolean; transaction?: string; transactionBytesBase64?: string; error?: string };
+    if (key !== 'tier') {
+      return { success: false, error: 'Insignia v2 stores player status (tier/rank), not arbitrary config keys' };
+    }
+    let rankValue = 0;
+    try {
+      rankValue = Number(Buffer.from(value, 'base64').toString('utf8'));
+    } catch {
+      rankValue = Number.NaN;
+    }
+    if (!Number.isFinite(rankValue)) return { success: false, error: 'tier value must be a number' };
+    const signalNftObjectId = params.signalNftObjectId?.trim() ?? '';
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    const built = await buildBatchViaChannel(
+      {
+        operations: [
+          {
+            operationId: 'insignia-v2-set-status',
+            params: {
+              playerAddress: addr,
+              tierKey: String(rankValue),
+              rankValue,
+              title: '',
+              scope: 'app',
+              appExecutorCapObjectId,
+              gameWalletAddress: senderAddress,
+              ...(signalNftObjectId.startsWith('0x') ? { signalNftObjectId } : {}),
+            },
+          },
+        ],
+      },
+      options
+    );
+    const res = {
+      success: built.success && Boolean(built.transactions?.[0]),
+      transactionBytesBase64: built.transactions?.[0],
+      error: built.errors?.[0] ?? built.error,
+    } as { success?: boolean; transaction?: string; transactionBytesBase64?: string; error?: string };
 
     // Platform returns `transactionBytesBase64`; normalize to `transaction` for game-side helpers.
     if (res && res.success === true) {
@@ -3028,25 +3737,6 @@ export const platformAppConfigClient = {
       };
     } catch (e) {
       return { success: false, creatorRewardConfig: null, error: e instanceof Error ? e.message : String(e) };
-    }
-  },
-
-  /**
-   * Get decoded tide_callback_config from platform (Helm). Used for per-app Tide callback URL.
-   */
-  async getTideCallbackConfig(options?: CallPlatformBackendOptions): Promise<{
-    success: boolean;
-    tideCallbackConfig?: { callback_url?: string } | null;
-    error?: string;
-  }> {
-    try {
-      const res = await callPlatformBackend('api/helm/tide-callback-config', { method: 'GET', ...options });
-      return {
-        success: res.success === true,
-        tideCallbackConfig: res.tideCallbackConfig ?? null,
-      };
-    } catch (e) {
-      return { success: false, tideCallbackConfig: null, error: e instanceof Error ? e.message : String(e) };
     }
   },
 
@@ -3164,7 +3854,7 @@ export async function signAndExecuteSigned(params: {
   keypair: import('@mysten/sui/cryptography').Keypair;
   transactionBytesBase64: string;
   options?: CallPlatformBackendOptions;
-}): Promise<{ success: boolean; digest?: string; error?: string }> {
+}): Promise<{ success: boolean; digest?: string; error?: string; objectChanges?: unknown }> {
   const { keypair, transactionBytesBase64, options } = params;
   const txBytesBuf = Buffer.from(transactionBytesBase64, 'base64');
   const signed = await keypair.signTransaction(txBytesBuf);
@@ -3237,6 +3927,9 @@ export async function buildBatchViaChannel(
   errors?: string[];
   gasEstimateMist?: number;
   error?: string;
+  /** e.g. create-holdings when store-cart-purchase ensureHoldings finds no bag. */
+  phase?: string;
+  message?: string;
 }> {
   const body: { operations: typeof params.operations } = {
     operations: params.operations,
@@ -3322,15 +4015,21 @@ export const platformTxClient = {
  */
 export const platformGaugeClient = {
   async getTokenPrices(
-    options?: CallPlatformBackendOptions
+    options?: CallPlatformBackendOptions & { coinType?: string }
   ): Promise<{
     success: boolean;
-    prices?: { sui: number; mews: number; usdc: number };
-    sources?: { sui: string; mews: string; usdc: string };
+    prices?: { sui: number; usdc: number; mews?: number; extras?: Record<string, number> };
+    sources?: { sui: string; usdc: string; mews?: string; extras?: Record<string, string> };
     timestamp?: number;
     error?: string;
   }> {
-    return callPlatformBackend('api/gauge', { method: 'GET', ...options });
+    const coinType = options?.coinType?.trim();
+    const { coinType: _coinType, ...callOptions } = options ?? {};
+    const path =
+      coinType && coinType.includes('::')
+        ? `api/gauge?coinType=${encodeURIComponent(coinType)}`
+        : 'api/gauge';
+    return callPlatformBackend(path, { method: 'GET', ...callOptions });
   },
 };
 
@@ -3349,6 +4048,12 @@ export function getDefaultBadgeCollectionId(_ecosystemId?: string): string {
   return 'SuiTwo Shooter Game Player Badges';
 }
 
+function moveObjectType(obj: unknown): string {
+  const record = obj as { data?: { type?: string }; type?: string };
+  const data = record?.data ?? record;
+  return typeof data?.type === 'string' ? data.type : '';
+}
+
 /**
  * Check if an address owns a platform-minted soulbound badge (ShipyardNFT).
  * Sends only X-Corridor-Capability-Object-Id and X-API-Key; platform derives ecosystem/app from the cap.
@@ -3365,12 +4070,64 @@ export async function getHasSoulboundBadge(
   if (typeof collectionId === 'string' && collectionId.trim() !== '') {
     q.set('collectionId', collectionId.trim());
   }
-  return callPlatformBackend(`api/shipyard/has-badge?${q.toString()}`, {
+  const res = await callPlatformBackend<{
+    success?: boolean;
+    hasBadge?: boolean;
+    hasSoulbound?: boolean;
+    badgeId?: string;
+    objectId?: string;
+    error?: string;
+  }>(`api/shipyard/has-badge?${q.toString()}`, {
     ...options,
     method: 'GET',
     identityFromCapOnly: true,
     corridorCapabilityObjectId: options?.corridorCapabilityObjectId ?? (getCorridorCapabilityObjectIdFromEnv() || undefined),
   });
+  const badgeId = (res.badgeId || res.objectId || '').trim();
+  if (!badgeId) {
+    return {
+      success: res.success !== false,
+      hasBadge: false,
+      ...(res.error ? { error: res.error } : {}),
+    };
+  }
+  let objectType = '';
+  try {
+    const obj = await platformSonarClient.getObject(badgeId, { showType: true });
+    objectType = moveObjectType(obj);
+  } catch (err) {
+    return {
+      success: false,
+      hasBadge: false,
+      error: err instanceof Error ? err.message : 'Could not read the reported badge object',
+    };
+  }
+  if (!objectType.includes(SOULBOUND_NFT_TYPE_FRAGMENT)) {
+    return { success: true, hasBadge: false };
+  }
+  return {
+    success: res.success !== false,
+    hasBadge: res.hasBadge === true || res.hasSoulbound === true,
+    badgeId,
+    ...(res.error ? { error: res.error } : {}),
+  };
+}
+
+/** Match `SoulboundNFT` in Sui `objectChanges` after a Shipyard soulbound mint. */
+const SOULBOUND_NFT_TYPE_FRAGMENT = '::shipyard::SoulboundNFT';
+
+export function findSoulboundNftCreatedObjectId(objectChanges: unknown): string | undefined {
+  if (!Array.isArray(objectChanges)) return undefined;
+  for (const raw of objectChanges) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ch = raw as Record<string, unknown>;
+    if (ch.type !== 'created') continue;
+    const objectType = String(ch.objectType ?? ch.object_type ?? '');
+    if (!objectType.includes(SOULBOUND_NFT_TYPE_FRAGMENT)) continue;
+    const id = ch.objectId ?? ch.object_id;
+    if (typeof id === 'string' && id.startsWith('0x')) return id;
+  }
+  return undefined;
 }
 
 /** Match `SoulboundMintPermit` in Sui `objectChanges` after `issue_soulbound_mint_permit`. */
@@ -3429,6 +4186,7 @@ export async function buildShipyardIssueSoulboundMintPermit(
     typeof params.collectionId === 'string' && params.collectionId.trim() !== ''
       ? params.collectionId.trim()
       : undefined;
+  const graph = getObjectGraphWriteParams();
   const opts = {
     identityFromCapOnly: true,
     corridorCapabilityObjectId: options?.corridorCapabilityObjectId ?? (getCorridorCapabilityObjectIdFromEnv() || undefined),
@@ -3445,6 +4203,11 @@ export async function buildShipyardIssueSoulboundMintPermit(
             ...(collectionId ? { collectionId } : {}),
             corridorAdminCapId,
             metadata: params.metadata ?? {},
+            ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+            ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+            ...(graph.collectionRootObjectId
+              ? { collectionRootObjectId: graph.collectionRootObjectId }
+              : {}),
           },
         },
       ],
@@ -3547,6 +4310,7 @@ export async function buildShipyardBadgeMint(
       ? params.collectionId.trim()
       : undefined;
   const sender = params.sender && params.sender.startsWith('0x') ? params.sender : params.recipient;
+  const graph = getObjectGraphWriteParams();
   const opts = {
     identityFromCapOnly: true,
     corridorCapabilityObjectId: options?.corridorCapabilityObjectId ?? (getCorridorCapabilityObjectIdFromEnv() || undefined),
@@ -3564,6 +4328,11 @@ export async function buildShipyardBadgeMint(
             ...(collectionId ? { collectionId } : {}),
             corridorAdminCapId,
             metadata: params.metadata ?? {},
+            ...(graph.ecosystemObjectId ? { ecosystemObjectId: graph.ecosystemObjectId } : {}),
+            ...(graph.appObjectId ? { appObjectId: graph.appObjectId } : {}),
+            ...(graph.collectionRootObjectId
+              ? { collectionRootObjectId: graph.collectionRootObjectId }
+              : {}),
           },
         },
       ],
@@ -3594,7 +4363,7 @@ export async function buildShipyardBadgeUpgrade(
   options?: CallPlatformBackendOptions
 ): Promise<{ success: boolean; transactionBytesBase64?: string; transaction?: string; message?: string; error?: string }> {
   const res = await callPlatformBackend<{ success: boolean; transactionBytesBase64?: string; message?: string; error?: string }>(
-    'api/shipyard/upgrade',
+    'api/shipyard/set-metadata',
     {
       ...options,
       method: 'POST',
@@ -3812,6 +4581,18 @@ export const platformSonarClient = {
       limit: params.limit ?? 50,
       order: params.order ?? 'descending',
       ...(params.cursor != null ? { cursor: params.cursor } : {}),
+    });
+  },
+
+  async queryObjectsByType(params: {
+    type: string;
+    first?: number;
+    after?: string | null;
+  }): Promise<unknown> {
+    return sonarSingleOp('queryObjectsByType', {
+      type: params.type,
+      first: params.first ?? 50,
+      ...(params.after ? { after: params.after } : {}),
     });
   },
 

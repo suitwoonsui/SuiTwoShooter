@@ -1,0 +1,106 @@
+    <div class="main-menu-overlay main-menu-overlay-hidden" id="mainMenuOverlay">
+      <div class="main-menu-content">
+        <div class="game-title">
+          <div class="game-title-left">
+            <h1><img src="assets/SuiTwo_Profile.webp" alt="SuiTwo" class="title-profile-image"> SuiTwo</h1>
+            <div class="version-badge">Alpha v0.1</div>
+          </div>
+          <!-- Badge Display (if player has badge) - Left of wallet section -->
+          <div id="menuBadgeDisplay" class="menu-badge-display" style="display: none;"></div>
+          <!-- Wallet Connection Section - Upper Right (like Insomnia) -->
+          <div class="wallet-connection-section" id="walletConnectionSection">
+            <div class="wallet-status" id="walletStatus">
+              <div class="wallet-status-text" id="walletStatusText" style="display: none;">
+                <span class="wallet-icon">🔒</span>
+                <span>Connect Wallet</span>
+              </div>
+            </div>
+            <!-- Button container - button and connected state share the same space -->
+            <div class="wallet-button-container">
+              <button class="wallet-connect-btn" id="connectWalletBtn" onclick="handleConnectWallet()" onmouseover="playMenuHoverSound()">
+                <span class="btn-icon">🔗</span>
+                <span id="connectWalletBtnText">Connect</span>
+              </button>
+              <div class="wallet-connected-state wallet-connect-btn" id="walletConnectedState" style="display: none;">
+                <div class="wallet-connected-info">
+                  <div class="wallet-address-compact" id="walletAddressCompact"></div>
+                </div>
+                <button class="wallet-disconnect-btn-compact" onclick="handleDisconnectWallet()" title="Disconnect">✕</button>
+              </div>
+            </div>
+            <!-- Balance display - below the button -->
+            <div class="wallet-balance-display" id="mewsBalanceDisplay" style="display: none;">
+              <span class="wallet-balance-value" id="mewsBalance">--</span>
+            </div>
+            <!-- Minimum requirement notice -->
+            <div class="wallet-minimum-notice" id="walletMinimumNotice">
+              <span class="minimum-notice-icon">⚠️</span>
+              <span class="minimum-notice-text" id="minimumNoticeText">Loading minimum requirement...</span>
+            </div>
+            <!-- Legacy display elements (for backward compatibility) -->
+            <div class="wallet-address-display" id="walletAddressDisplay" style="display: none;">
+              <span class="wallet-address-label">Connected:</span>
+              <span class="wallet-address-value" id="walletAddressValue"></span>
+              <button class="wallet-disconnect-btn" onclick="handleDisconnectWallet()" title="Disconnect">✕</button>
+            </div>
+          </div>
+        </div>
+        
+        <div class="menu-buttons">
+          <button class="menu-btn primary" id="startGameBtn" onclick="startGame()" onmouseover="playMenuHoverSound()" disabled>
+            <span class="btn-icon">▶️</span>
+            Start Game
+          </button>
+          <button class="menu-btn" id="startGameTestBtn" onclick="startGameTest()" onmouseover="playMenuHoverSound()" style="background: linear-gradient(135deg, #ff6b6b 0%, #ee5a6f 100%); border-color: #ff4444; opacity: 0.5;" title="Test Mode: Bypass gatekeeping (for development/testing)" disabled>
+            <span class="btn-icon">🧪</span>
+            Start Game (Test Mode)
+          </button>
+          <button class="menu-btn" onclick="showSettings()" onmouseover="playMenuHoverSound()">
+            <span class="btn-icon">⚙️</span>
+            Settings
+          </button>
+          <button class="menu-btn" onclick="showInstructions()" onmouseover="playMenuHoverSound()">
+            <span class="btn-icon">📖</span>
+            How to Play
+          </button>
+          <button class="menu-btn" id="leaderboardMenuBtn" onclick="showLeaderboard()" onmouseover="playMenuHoverSound()">
+            <span class="btn-icon">🏆</span>
+            Leaderboard & Milestones
+            <span class="claim-count-badge" id="leaderboardClaimCountBadge" style="display: none;">0</span>
+          </button>
+          <button class="menu-btn" onclick="showTournaments()" onmouseover="playMenuHoverSound()">
+            <span class="btn-icon">🎯</span>
+            Tournaments
+          </button>
+          <button class="menu-btn" onclick="showStore()" onmouseover="playMenuHoverSound()">
+            <span class="btn-icon">🛒</span>
+            Inventory & Store
+          </button>
+          <button class="menu-btn" onclick="showSoundTest()" onmouseover="playMenuHoverSound()">
+            <span class="btn-icon">🔊</span>
+            Sound Test
+          </button>
+        </div>
+        
+        <div class="menu-footer">
+          <div class="game-stats">
+            <div class="stat-item">
+              <span class="stat-label">Best Score:</span>
+              <span class="stat-value" id="bestScoreDisplay">--</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-label">Games Played:</span>
+              <span class="stat-value" id="gamesPlayedDisplay">--</span>
+            </div>
+            <div class="stat-item" id="gamePassCreditsDisplay">
+              <span class="stat-label">Credits:</span>
+              <span class="stat-value" id="gamePassCreditsValue">--</span>
+            </div>
+            <div class="stat-item" id="gamePassTicketsDisplay">
+              <span class="stat-label">Tickets:</span>
+              <span class="stat-value" id="gamePassTicketsValue">--</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>

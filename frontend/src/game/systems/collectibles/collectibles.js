@@ -208,6 +208,9 @@ function resetCoinStreak() {
     console.warn('⚠️ [COLLECTIBLES] Cannot reset coin streak - game state not available');
     return;
   }
+  if (game.forceField.coinStreak > 0 && typeof window !== 'undefined' && window.ReplayRecorder && typeof window.ReplayRecorder.recordStreakBreak === 'function') {
+    window.ReplayRecorder.recordStreakBreak();
+  }
   game.forceField.coinStreak = 0;
 }
 

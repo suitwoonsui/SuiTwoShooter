@@ -11,6 +11,7 @@ import { withApiHandler, getRequestBody } from '@/lib/api/api-handler';
 import { PlatformError, PlatformErrorCode } from '@/lib/services/platform/errors/platform-errors';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { getCorridorAdminCapabilityObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { provisionCategoryToU8 } from '@/lib/services/store/catalog/provision-category';
 import {
   isPlatformAppConfigEnabled,
   platformSetStockroomItemListing,
@@ -20,6 +21,7 @@ import {
   buildBatchViaChannel,
   buildPlatformCallOptions,
   getCatalogBuildOverrides,
+  catalogObjectGraphParams,
   platformTxClient,
 } from '@/lib/services/platform/client/platform-client';
 import { clearProvisionsCache } from '@/lib/services/store/catalog/provisions';
@@ -83,13 +85,15 @@ export const POST = withApiHandler(
             itemId: 'tickets',
             name: 'Tickets',
             description: 'Standalone tickets item for stockroom pricing.',
-            category: 'utility',
+            category: provisionCategoryToU8('utility'),
             icon: '🎟️',
+            unitKind: 1,
             active: true,
             catalogSender: adminWallet.getAddress(),
             corridorAdminCapId,
             ...(catalogOverrides.catalogPackageId && { catalogPackageId: catalogOverrides.catalogPackageId }),
             ...(catalogOverrides.catalogRegistryId && { catalogRegistryId: catalogOverrides.catalogRegistryId }),
+            ...catalogObjectGraphParams(catalogOverrides),
           },
         }],
       },
@@ -145,7 +149,7 @@ export const POST = withApiHandler(
         description,
         active: true,
         additionalData: JSON.stringify({ name, kind: 'ticket_pack' }),
-        bundleLines: [{ balanceKey: 'tickets', amount: Math.max(1, Math.floor(pack.tickets)) }],
+        bundleLines: [{ balanceKey: 'tickets', amount: Math.max(1, Math.floor(pack.tickets)), unitKind: 1 }],
       });
       if (!offerRes.success) {
         throw new PlatformError(

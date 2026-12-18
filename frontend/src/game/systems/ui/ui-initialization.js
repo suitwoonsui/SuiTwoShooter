@@ -474,15 +474,8 @@ function initializeUI() {
         (window.walletAPIInstance && window.walletAPIInstance.isConnected() && window.walletAPIInstance.getAddress());
       if (!address) return Promise.resolve();
       const base = (window.GAME_CONFIG && (window.GAME_CONFIG.GAME_BACKEND_URL || window.GAME_CONFIG.API_BASE_URL)) || gameApiBase;
-      const ttl = window.TOURNAMENTS_PREFETCH_TTL_MS || 120000;
       const prev = window.__prefetchedMyTournaments;
-      if (
-        prev &&
-        prev.success !== false &&
-        prev.address === address &&
-        prev.at &&
-        Date.now() - prev.at < ttl
-      ) {
+      if (prev && prev.success !== false && prev.address === address && Array.isArray(prev.tournaments)) {
         return Promise.resolve();
       }
       const inflightKey = String(base) + '\0' + String(address);
@@ -501,6 +494,14 @@ function initializeUI() {
               address: address,
               at: Date.now(),
               playerTicketCount: data.playerTicketCount,
+            };
+          } else if (data && data.success === false) {
+            window.__prefetchedMyTournaments = {
+              success: false,
+              tournaments: [],
+              address: address,
+              at: Date.now(),
+              error: data.error || 'Could not load entered tournaments',
             };
           } else {
             window.__prefetchedMyTournaments = {
@@ -968,12 +969,15 @@ function loadCSSLoader() {
   // Load badge and loading modal styles (non-critical)
   const badgeStyles = document.createElement('link');
   badgeStyles.rel = 'stylesheet';
-  badgeStyles.href = 'src/game/rendering/ui/badge-styles.css';
+  const badgeHref = 'src/game/rendering/ui/badge-styles.css';
+  const badgeLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  badgeStyles.href = badgeLocal ? `${badgeHref}?v=${Date.now()}` : badgeHref;
   document.head.appendChild(badgeStyles);
   
   const loadingStyles = document.createElement('link');
   loadingStyles.rel = 'stylesheet';
-  loadingStyles.href = 'src/game/rendering/ui/loading-modal.css';
+  const loadingHref = 'src/game/rendering/ui/loading-modal.css';
+  loadingStyles.href = badgeLocal ? `${loadingHref}?v=${Date.now()}` : loadingHref;
   document.head.appendChild(loadingStyles);
 
   // Game Pass / store footer credits & tickets: styled in store-inventory-ui.css (loaded by CSSLoader with shared CSS).

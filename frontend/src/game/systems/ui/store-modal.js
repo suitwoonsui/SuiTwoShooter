@@ -26,21 +26,30 @@ let _storeModalCache = {
   storeModal: null
 };
 
-/** Right column (≈1/3): cart panel on commerce tabs — duplicated markup, synced by updateStoreUI */
-const _STORE_COMMERCE_CART_ASIDE_HTML = `
-<aside class="store-commerce-cart" aria-label="Shopping cart">
-  <div class="store-cart-sticky">
-    <section class="store-selected-summary store-cart-panel" data-store-cart-panel>
-      <h3 class="store-cart-heading">Cart</h3>
-      <p class="store-cart-empty-hint" data-store-cart-empty>Your cart is empty. Add items or bundles from the list. Credit and ticket packs use Purchase on each card.</p>
-      <div class="store-selected-items-list" data-selected-items-list></div>
-      <div class="store-total store-cart-total" data-store-cart-total><span>Total: $0.00 (0 MEWS)</span></div>
-      <button type="button" class="menu-btn primary store-cart-purchase-btn" data-store-cart-purchase onclick="proceedToPurchase()" style="display: none;" disabled>
-        <span class="btn-icon">💳</span> Purchase
-      </button>
-    </section>
+/** Review receipt. Purchase sits on the store action row with Clear Selection. */
+const _STORE_CHECKOUT_HTML = `
+<div class="store-receipt-overlay store-merge-overlay" data-store-merge hidden onclick="if (event.target === this) closeStoreMerge()">
+  <div class="store-receipt store-merge-sheet" role="dialog" aria-modal="true" aria-label="Merge" data-inventory-merge-panel>
+    <div class="store-receipt-header">
+      <h3 class="store-cart-heading" data-store-merge-title>Merge</h3>
+      <button type="button" class="cart-line-clear" onclick="closeStoreMerge()" title="Close">×</button>
+    </div>
+    <div class="store-merge-body" data-inventory-merge-body></div>
   </div>
-</aside>`;
+</div>
+<div class="store-receipt-overlay" data-store-receipt hidden onclick="if (event.target === this) closeStoreReceipt()">
+  <div class="store-receipt" role="dialog" aria-modal="true" aria-label="Review purchase" data-store-cart-panel>
+    <div class="store-receipt-header">
+      <h3 class="store-cart-heading">Review purchase</h3>
+      <button type="button" class="cart-line-clear" onclick="closeStoreReceipt()" title="Close">×</button>
+    </div>
+    <div class="store-selected-items-list" data-selected-items-list></div>
+    <div class="store-total store-cart-total" data-store-cart-total hidden></div>
+    <button type="button" class="menu-btn primary store-cart-purchase-btn" data-store-cart-purchase onclick="proceedToPurchase()" disabled>
+      <span class="btn-icon">💳</span> Confirm purchase
+    </button>
+  </div>
+</div>`;
 
 /**
  * Ordered phases for the full-store load (matches showStoreInternal sequence).
@@ -51,28 +60,55 @@ function buildStoreLoadSteps(context) {
   const surf = getStoreSurfaceRulesResolved(context);
   const steps = [];
   if (typeof window !== 'undefined' && window.StoreDataSources && window.StoreDataSources.fetchStoreCatalogRaw) {
-    steps.push({ id: 'catalog', label: 'Syncing store catalog' });
+    steps.push({ id: 'catalog', label: 'Loading the store catalog.' });
   }
   if (context !== 'credits-only' && surf.loadItemsCatalog) {
-    steps.push({ id: 'items', label: 'Loading store items' });
+    steps.push({ id: 'items', label: 'Loading store items.' });
   }
   if (context !== 'credits-only') {
-    steps.push({ id: 'inventory', label: 'Loading inventory' });
+    steps.push({ id: 'inventory', label: 'Loading inventory.' });
   }
-  steps.push({ id: 'gamepass', label: 'Loading credits and tickets' });
-  if (surf.preloadTicketsTab) {
-    steps.push({ id: 'tickets', label: 'Loading tournament tickets' });
-  }
-  steps.push({ id: 'balance', label: 'Loading wallet balance' });
-  steps.push({ id: 'badge', label: 'Loading badge' });
+  steps.push({ id: 'gamepass', label: 'Loading credits and tickets.' });
+  steps.push({ id: 'balance', label: 'Loading wallet balance.' });
+  steps.push({ id: 'badge', label: 'Loading your badge.' });
   if (surf.commerceFinalize) {
-    steps.push({ id: 'finalize', label: 'Finalizing store' });
+    steps.push({ id: 'finalize', label: 'Finishing the store.' });
   }
   return steps;
 }
 
+function storeLoadingModalId() {
+  return (typeof MENU_PANEL_LOADING_MODAL_ID !== 'undefined' && MENU_PANEL_LOADING_MODAL_ID)
+    || (typeof window !== 'undefined' && window.MENU_PANEL_LOADING_MODAL_ID)
+    || 'menuPanelLoadingModal';
+}
+
 function storeLoadingGoToStep(stepId) {
-  // Store step-list/checklist loading UI removed for consistency with other loaders.
+  if (stepId && typeof setLoadingModalActiveStep === 'function') {
+    setLoadingModalActiveStep(storeLoadingModalId(), stepId);
+  }
+}
+
+function storeLoadingStepsActive(stepIds) {
+  if (typeof setLoadingModalStepsActive === 'function') {
+    setLoadingModalStepsActive(storeLoadingModalId(), stepIds);
+  }
+}
+
+function storeLoadingStepDone(stepId) {
+  if (typeof markLoadingModalStepDone === 'function') {
+    markLoadingModalStepDone(storeLoadingModalId(), stepId);
+  }
+}
+
+/** Run one refresh step. Does not pause the work. */
+async function withStoreLoadingStep(stepId, work) {
+  storeLoadingGoToStep(stepId);
+  if (typeof work === 'function') await work();
+}
+
+if (typeof window !== 'undefined') {
+  window.withStoreLoadingStep = withStoreLoadingStep;
 }
 
 /**
@@ -169,13 +205,73 @@ function getStoreSurfaceRulesResolved(context) {
 }
 
 /**
+ * Which gear tab opens for this visit.
+ * Menu Store lands on the shop. Menu Inventory lands on the locker.
+ * Loadout stays on inventory. Tickets and credits keep their own landing.
+ * @param {string} context
+ * @param {string|null|undefined} landing
+ * @returns {string}
+ */
+function resolveGearLanding(context, landing) {
+  if (context === 'gamePass' || context === 'credits-only') return 'gamePass';
+  if (context === 'tickets') return 'tickets';
+  if (typeof isPrepLoadoutContext === 'function' && isPrepLoadoutContext(context)) {
+    if (landing === 'items' || landing === 'bundles') return landing;
+    return 'inventory';
+  }
+  if (landing === 'inventory' || landing === 'items' || landing === 'bundles' || landing === 'gamePass' || landing === 'tickets') {
+    return landing;
+  }
+  return 'items';
+}
+
+function activateGearLandingChrome(context, landing) {
+  const landingTab = resolveGearLanding(context, landing);
+  const shown = landingTab === 'tickets' ? 'gamePass' : landingTab;
+  const storeModal = document.getElementById('storeModal');
+  if (storeModal) {
+    storeModal.dataset.storeContext = context;
+    storeModal.dataset.storeTab = shown;
+  }
+  const buttonId = {
+    inventory: 'storeTabInventory',
+    items: 'storeTabItems',
+    bundles: 'storeTabBundles',
+    gamePass: 'storeTabGamePass',
+  }[shown];
+  const contentId = {
+    inventory: 'storeTabContentInventory',
+    items: 'storeTabContentItems',
+    bundles: 'storeTabContentBundles',
+    gamePass: 'storeTabContentGamePass',
+  }[shown];
+  document.querySelectorAll('#storeModal .store-tab').forEach((tab) => tab.classList.remove('active'));
+  document.querySelectorAll('#storeModal .store-tab-content').forEach((tab) => tab.classList.remove('active'));
+  const button = buttonId ? document.getElementById(buttonId) : null;
+  const content = contentId ? document.getElementById(contentId) : null;
+  if (button) button.classList.add('active');
+  if (content) content.classList.add('active');
+  syncGearRoomTitle(shown, context);
+  return shown;
+}
+
+function syncGearRoomTitle(tabName, context) {
+  if (typeof isPrepLoadoutContext === 'function' && isPrepLoadoutContext(context)) return;
+  if (context === 'credits-only' || context === 'gamePass') return;
+  const first = document.querySelector('#storeTitle span:first-child');
+  if (!first) return;
+  first.textContent = tabName === 'inventory' ? 'Inventory' : 'Store';
+}
+
+/**
  * Tab strip, payment row, header/back labels, and tournament gold chrome.
- * Commerce tab visibility is driven by {@link StoreContextRules} (inventory / items / bundles vs full store).
+ * Commerce tab visibility is driven by StoreContextRules (inventory / items / bundles vs full store).
  * @param {string} context
  */
 function applyStoreContextChrome(context) {
   const storeModal = document.getElementById('storeModal');
   if (!storeModal) return;
+  storeModal.dataset.storeContext = context;
 
   const surf = getStoreSurfaceRulesResolved(context);
 
@@ -198,7 +294,7 @@ function applyStoreContextChrome(context) {
   if (surf.useTournamentChrome) {
     if (title) {
       const first = title.querySelector('span:first-child');
-      if (first) first.textContent = '🏆 Tournament — loadout & purchases';
+      if (first) first.textContent = 'Tournament loadout & purchases';
     }
     if (back) {
       back.setAttribute('onclick', 'cancelTournamentEntryStore()');
@@ -207,7 +303,7 @@ function applyStoreContextChrome(context) {
   } else if (context === 'regular-entry') {
     if (title) {
       const first = title.querySelector('span:first-child');
-      if (first) first.textContent = '🎮 Get ready — loadout & purchases';
+      if (first) first.textContent = 'Loadout & purchases';
     }
     if (back) {
       back.setAttribute('onclick', 'hideStore()');
@@ -216,7 +312,7 @@ function applyStoreContextChrome(context) {
   } else {
     if (title) {
       const first = title.querySelector('span:first-child');
-      if (first) first.textContent = '🛒 Store & Inventory';
+      if (first) first.textContent = storeModal.dataset.storeTab === 'inventory' ? 'Inventory' : 'Store';
     }
     if (back) {
       back.setAttribute('onclick', 'hideStore()');
@@ -261,8 +357,31 @@ async function startGameFromPrepLoadoutStore() {
       if (useTestMode) {
         window.GameService._pendingPrepStartIsTest = false;
       }
+      if (isTournamentMode) {
+        const saved = window.TournamentContext && typeof window.TournamentContext.load === 'function'
+          ? window.TournamentContext.load()
+          : null;
+        const tournamentObjectId = saved && typeof saved.tournamentObjectId === 'string' ? saved.tournamentObjectId : '';
+        if (!tournamentObjectId || typeof window.GameService.startTournamentGame !== 'function') {
+          window.GameService._pendingPrepItemModalResult = null;
+          alert('This tournament could not be started. Go back and enter it again.');
+          return;
+        }
+        if (typeof hideStore === 'function') {
+          hideStore({ skipMainMenuReveal: true });
+        }
+        await window.GameService.startTournamentGame({
+          objectId: tournamentObjectId,
+          name: saved.tournamentName,
+          category: saved.tournamentCategory,
+          entryFeeTickets: saved.tournamentEntryFeeTickets,
+          endTime: saved.tournamentEndTime,
+          status: saved.tournamentStatus,
+        });
+        return;
+      }
       if (typeof showLoadingModal === 'function') {
-        showLoadingModal('Starting game... Please wait', 'gameStartLoadingModal');
+        showLoadingModal('Starting the game.', 'gameStartLoadingModal');
       }
       if (typeof hideStore === 'function') {
         hideStore({ skipMainMenuReveal: true });
@@ -292,6 +411,27 @@ async function startGameFromPrepLoadoutStore() {
   }
 }
 
+function presentStoreWalletGate(storeModal, context, handleClickOutside) {
+  storeModal.classList.add('store-modal--needs-wallet', 'store-modal-visible');
+  storeModal.classList.remove('store-modal-hidden');
+  const gate = document.getElementById('storeWalletGate');
+  if (gate) gate.hidden = false;
+  if (typeof applyStoreContextChrome === 'function') {
+    applyStoreContextChrome(context);
+  }
+  if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
+    MenuPanelLoading.hide();
+  }
+  if (typeof window.watchStoreWalletGate === 'function') {
+    window.watchStoreWalletGate();
+  }
+  setTimeout(() => {
+    if (typeof handleClickOutside === 'function') {
+      document.addEventListener('click', handleClickOutside);
+    }
+  }, 0);
+}
+
 function handleStoreContinueToGameClick() {
   const ctx = getStoreUiContext();
   if (isPrepLoadoutContext(ctx)) {
@@ -308,7 +448,7 @@ function handleStoreContinueToGameClick() {
  * Creates the modal HTML and sets up event handlers
  * @param {string} context - Context for showing store ('main-menu' | 'gameplay-paywall' | 'gamePass')
  */
-async function showStoreInternal(context = 'main-menu') {
+async function showStoreInternal(context = 'main-menu', landing = null) {
   // Hide main menu
   const mainMenu = _getMainMenu();
   if (mainMenu) {
@@ -332,7 +472,7 @@ async function showStoreInternal(context = 'main-menu') {
     const hasItems = itemsContainer && itemsContainer.children.length > 0;
     
     // If items are missing, we need to fully reload the store
-    if (!hasItems) {
+    if (!hasItems || storeModal.classList.contains('store-modal--needs-wallet')) {
       // Remove the existing modal and recreate it
       log.debug('STORE MODAL', 'Modal exists but items are missing, recreating modal');
       storeModal.remove();
@@ -381,6 +521,11 @@ async function showStoreInternal(context = 'main-menu') {
         setTimeout(() => {
           switchStoreTab('gamePass');
         }, 100);
+      } else if (context === 'tickets') {
+        applyStoreContextChrome(context);
+        setTimeout(() => {
+          switchStoreTab('tickets');
+        }, 100);
       } else {
         applyStoreContextChrome(context);
         updateStoreButtons('inventory', context);
@@ -395,10 +540,15 @@ async function showStoreInternal(context = 'main-menu') {
       if (!storeModal.classList.contains('store-modal-visible')) {
         return; // Modal is not visible, ignore this event
       }
+      if (typeof isStorePurchaseClick === 'function' && isStorePurchaseClick()) {
+        return;
+      }
       
       // Don't close if clicking on clear button (X button on items)
       if (event.target.classList.contains('level-clear-btn') || 
-          event.target.closest('.level-clear-btn')) {
+          event.target.closest('.level-clear-btn') ||
+          event.target.classList.contains('cart-line-clear') ||
+          event.target.closest('.cart-line-clear')) {
         return; // Ignore clicks on clear buttons
       }
       
@@ -447,19 +597,22 @@ async function showStoreInternal(context = 'main-menu') {
     
     // Show loading modal while refreshing
     if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-      MenuPanelLoading.show('Refreshing store... Please wait');
+      MenuPanelLoading.show('Refreshing the store.');
+    }
+    if (typeof initStoreRefreshLoadingStepList === 'function') {
+      initStoreRefreshLoadingStepList();
     }
     // Wait for cards to exist, then load inventory and balance
     setTimeout(async () => {
       try {
         if (typeof loadInventoryDisplay === 'function') {
-          await loadInventoryDisplay();
+          await withStoreLoadingStep('refresh-inventory', () => loadInventoryDisplay());
         }
         if (typeof updateStoreBalance === 'function') {
-          await updateStoreBalance();
+          await withStoreLoadingStep('refresh-balance', () => updateStoreBalance());
         }
         if (typeof updateStoreUI === 'function') {
-          await updateStoreUI();
+          await withStoreLoadingStep('refresh-ui', () => updateStoreUI());
         }
       } finally {
         // Hide loading modal when refresh is complete
@@ -474,10 +627,13 @@ async function showStoreInternal(context = 'main-menu') {
   
   // Show loading modal FIRST - before any loading starts
   if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Loading store... Please wait');
+    MenuPanelLoading.show('Opening the store.');
   }
   const storeLoadSteps = buildStoreLoadSteps(context);
-  // Step-list/checklist loading UI removed for consistency with other loaders.
+  if (storeLoadSteps.length && typeof initLoadingModalStepList === 'function') {
+    initLoadingModalStepList(storeLoadingModalId(), storeLoadSteps);
+    storeLoadingGoToStep(storeLoadSteps[0].id);
+  }
 
   // Get payment token from state (needed for modal HTML)
   let paymentToken = 'mews';
@@ -501,58 +657,33 @@ async function showStoreInternal(context = 'main-menu') {
   storeContent.className = 'store';
   
   storeContent.innerHTML = `
-    <!-- Store Header -->
-    <div class="store-header">
-      <div class="store-header-spacer" aria-hidden="true"></div>
-      <h2 id="storeTitle" class="store-header-title">
-        <span>🛒 Store & Inventory</span>
-        <span id="storeBadgeDisplay" class="store-badge-icon" style="display: none;"></span>
-      </h2>
-      <div class="store-header-actions">
-        <button type="button" class="menu-btn store-header-back" onclick="hideStore()" id="backToMenuBtn">
-          <span class="btn-icon">←</span> Back to Menu
-        </button>
-      </div>
-    </div>
+    ${window.roomHeaderHtml({
+      className: 'store-header',
+      titleId: 'storeTitle',
+      titleClass: 'store-header-title',
+      titleHtml: '<span>🛒 Store & Inventory</span><span id="storeBadgeDisplay" class="store-badge-icon" style="display: none;"></span>',
+      leadingHtml: '<div class="store-header-badge" id="storeBadgePlateSlot"><div id="storeBadgePlate" class="menu-badge-display" hidden></div></div>',
+      actionsClass: 'store-header-actions',
+      back: { id: 'backToMenuBtn', className: 'store-header-back', label: 'Back to Menu', onclick: 'hideStore()' }
+    })}
     
     <!-- Store Tabs -->
     <div class="store-tabs" id="storeTabs">
-      <button class="store-tab active" onclick="switchStoreTab('inventory')" id="storeTabInventory">Inventory</button>
-      <button class="store-tab" onclick="switchStoreTab('items')" id="storeTabItems">Items</button>
-      <button class="store-tab" onclick="switchStoreTab('bundles')" id="storeTabBundles">Bundles</button>
-      <button class="store-tab" onclick="switchStoreTab('gamePass')" id="storeTabGamePass">Game Pass</button>
-      <button class="store-tab" onclick="switchStoreTab('tickets')" id="storeTabTickets">Tournament Tickets</button>
-    </div>
-    
-    <!-- Payment Token Selector -->
-    <div class="store-payment-selector">
-      <div>
-        <label>Payment Method:</label>
-        <div class="payment-token-buttons">
-          <button class="payment-token-btn ${(paymentToken === 'mews') ? 'active' : ''}" 
-                  onclick="setPaymentToken('mews')" id="paymentTokenMews">
-            <img src="assets/SuiTwo_Profile.webp" alt="MEWS" class="token-icon" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
-            <span class="token-fallback" style="display: none;">💰</span>
-            <span>MEWS</span>
-          </button>
-          <button class="payment-token-btn ${(paymentToken === 'sui') ? 'active' : ''}" 
-                  onclick="setPaymentToken('sui')" id="paymentTokenSui">
-            <img src="assets/sui.svg" alt="SUI" class="token-icon" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
-            <span class="token-fallback" style="display: none;">💎</span>
-            <span>SUI</span>
-          </button>
-          <button class="payment-token-btn ${(paymentToken === 'usdc') ? 'active' : ''}" 
-                  onclick="setPaymentToken('usdc')" id="paymentTokenUsdc">
-            <img src="assets/usdc.svg" alt="USDC" class="token-icon" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
-            <span class="token-fallback" style="display: none;">💵</span>
-            <span>USDC</span>
-          </button>
-        </div>
+      <button class="store-tab store-tab--inventory active" onclick="switchStoreTab('inventory')" id="storeTabInventory">Inventory</button>
+      <div class="store-tab-purchase" role="group" aria-label="Purchases">
+        <button class="store-tab store-tab--purchase" onclick="switchStoreTab('items')" id="storeTabItems">Buy</button>
+        <button class="store-tab store-tab--purchase" onclick="switchStoreTab('bundles')" id="storeTabBundles">Bundles</button>
+        <button class="store-tab store-tab--purchase" onclick="switchStoreTab('gamePass')" id="storeTabGamePass">Game Pass</button>
       </div>
-      <!-- Balance display -->
-      <div class="store-wallet-balance-display" id="storeBalanceDisplay" style="display: none;">
-        <span class="store-balance-label">Balance: </span>
-        <span class="store-balance-value" id="storeBalanceValue">--</span>
+    </div>
+
+    <div id="storeWalletGate" class="store-wallet-gate" hidden>
+      <p>Please connect your wallet to access the store.</p>
+      <p class="store-wallet-connect-hint">You need a connected wallet to purchase items and view your inventory.</p>
+      <div class="store-wallet-gate-actions">
+        ${typeof window.renderWalletConnectionSection === 'function'
+          ? window.renderWalletConnectionSection({ onConnect: 'handleStoreWalletConnect(event)' })
+          : ''}
       </div>
     </div>
     
@@ -560,7 +691,7 @@ async function showStoreInternal(context = 'main-menu') {
     <div class="store-tab-content-container">
       <!-- Inventory Tab Content -->
       <div class="store-tab-content active" id="storeTabContentInventory">
-        <div class="store-commerce-layout">
+        <div class="store-commerce-layout store-commerce-layout--single-column">
           <div class="store-commerce-products">
             <div id="storeInventoryTabContent">
               <div class="store-loading">
@@ -568,23 +699,12 @@ async function showStoreInternal(context = 'main-menu') {
               </div>
             </div>
           </div>
-          <aside class="store-commerce-cart inventory-merge-aside" aria-label="Item merge">
-            <div class="store-cart-sticky">
-              <section class="store-selected-summary store-cart-panel inventory-merge-panel" data-inventory-merge-panel>
-                <h3 class="store-cart-heading">Merge</h3>
-                <p class="store-cart-empty-hint" data-inventory-merge-hint>
-                  Select an item level on the left to see merge options.
-                </p>
-                <div class="store-selected-items-list" data-inventory-merge-body></div>
-              </section>
-            </div>
-          </aside>
         </div>
       </div>
       
       <!-- Items Tab Content -->
       <div class="store-tab-content store-tab-content-commerce" id="storeTabContentItems">
-        <div class="store-commerce-layout">
+        <div class="store-commerce-layout store-commerce-layout--single-column">
           <div class="store-commerce-products">
             <div class="store-items-container" id="storeItemsContainer">
               <div class="store-loading" id="storeLoading">
@@ -592,13 +712,12 @@ async function showStoreInternal(context = 'main-menu') {
               </div>
             </div>
           </div>
-          ${_STORE_COMMERCE_CART_ASIDE_HTML}
         </div>
       </div>
 
       <!-- Bundles Tab Content -->
       <div class="store-tab-content store-tab-content-commerce" id="storeTabContentBundles">
-        <div class="store-commerce-layout">
+        <div class="store-commerce-layout store-commerce-layout--single-column">
           <div class="store-commerce-products">
             <div id="storeBundlesTabContent">
               <div class="store-loading">
@@ -606,13 +725,13 @@ async function showStoreInternal(context = 'main-menu') {
               </div>
             </div>
           </div>
-          ${_STORE_COMMERCE_CART_ASIDE_HTML}
         </div>
       </div>
       
       <!-- Game Pass Tab Content -->
       <div class="store-tab-content store-tab-content-commerce" id="storeTabContentGamePass">
-        <div class="store-commerce-layout store-commerce-layout--single-column">
+        <div class="store-commerce-layout store-commerce-layout--single-column store-pass-layout">
+          <div id="storeGamePassBalance" class="game-pass-balance" aria-label="Your balance" hidden></div>
           <div class="store-commerce-products">
             <div id="storeGamePassTabContent">
               <div class="store-loading">
@@ -636,11 +755,48 @@ async function showStoreInternal(context = 'main-menu') {
         </div>
       </div>
     </div>
+
+    ${_STORE_CHECKOUT_HTML}
     
+    <div class="store-footer">
+    <div class="store-payment-selector">
+      <div class="payment-token-buttons">
+        <button class="payment-token-btn ${(paymentToken === 'mews') ? 'active' : ''}" 
+                onclick="setPaymentToken('mews')" id="paymentTokenMews">
+          <img src="assets/SuiTwo_Profile.webp" alt="" class="token-icon" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+          <span class="token-fallback" style="display: none;">💰</span>
+          <span>MEWS</span>
+        </button>
+        <button class="payment-token-btn ${(paymentToken === 'sui') ? 'active' : ''}" 
+                onclick="setPaymentToken('sui')" id="paymentTokenSui">
+          <img src="assets/sui.svg" alt="" class="token-icon" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+          <span class="token-fallback" style="display: none;">💎</span>
+          <span>SUI</span>
+        </button>
+        <button class="payment-token-btn ${(paymentToken === 'usdc') ? 'active' : ''}" 
+                onclick="setPaymentToken('usdc')" id="paymentTokenUsdc">
+          <img src="assets/usdc.svg" alt="" class="token-icon" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+          <span class="token-fallback" style="display: none;">💵</span>
+          <span>USDC</span>
+        </button>
+      </div>
+      <div class="store-wallet-balance-display" id="storeBalanceDisplay" style="display: none;">
+        <span class="store-balance-label">Balance: </span>
+        <span class="store-balance-value" id="storeBalanceValue">--</span>
+      </div>
+    </div>
+
     <!-- Store Actions -->
     <div class="store-actions" id="storeActions">
+      <div class="store-checkout-summary" data-store-checkout-summary data-store-checkout-bar hidden></div>
       <button class="menu-btn" onclick="clearStoreSelection()" id="clearSelectionBtn" style="display: none;">
         <span class="btn-icon">🗑️</span> Clear Selection
+      </button>
+      <button class="menu-btn" onclick="clearPrepLoadoutFromStore()" id="clearLoadoutBtn" style="display: none;">
+        Clear loadout
+      </button>
+      <button type="button" class="menu-btn primary store-checkout-open" data-store-checkout-purchase onclick="openStoreReceipt()" hidden>
+        <span class="btn-icon">💳</span> Purchase
       </button>
       <button class="menu-btn primary" onclick="handleStoreContinueToGameClick()" id="continueToGameBtn" style="display: none;">
         <span class="btn-icon">▶️</span> Continue to Game
@@ -649,16 +805,23 @@ async function showStoreInternal(context = 'main-menu') {
         <span class="btn-icon">←</span> Back to Previous Modal
       </button>
     </div>
+    </div>
   `;
   
   storeModal.appendChild(storeContent);
   viewportContainer.appendChild(storeModal);
+  if (typeof window.repaintBadgePlates === 'function') {
+    void window.repaintBadgePlates();
+  }
   
   // Setup click-outside handler to close store
   const handleClickOutside = (event) => {
     // Only process if store modal is actually visible
     if (!storeModal.classList.contains('store-modal-visible')) {
       return; // Modal is not visible, ignore this event
+    }
+    if (typeof isStorePurchaseClick === 'function' && isStorePurchaseClick()) {
+      return;
     }
     
     // Don't close if clicking on clear button (X button on items)
@@ -713,24 +876,40 @@ async function showStoreInternal(context = 'main-menu') {
     }
   };
   
+  let connectedAddress = null;
+  if (typeof readConnectedWalletAddress === 'function') {
+    connectedAddress = readConnectedWalletAddress();
+  } else if (typeof getWalletAddress === 'function') {
+    connectedAddress = getWalletAddress();
+  } else if (window.walletAPIInstance && window.walletAPIInstance.isConnected()) {
+    connectedAddress = window.walletAPIInstance.getAddress();
+  }
+  if (!connectedAddress) {
+    activateGearLandingChrome(context, landing);
+    presentStoreWalletGate(storeModal, context, handleClickOutside);
+    return;
+  }
+
   // Load all data BEFORE showing the modal
   try {
     // Warm catalog for store tabs. Use short-lived cache for fast modal open,
     // and avoid forced refreshes during store open (cached store should open without network).
     if (typeof window !== 'undefined' && window.StoreDataSources && window.StoreDataSources.fetchStoreCatalogRaw) {
-      try {
-        storeLoadingGoToStep('catalog');
-        // Uses `window.STORE_CATALOG_CACHE_TTL_MS` (set in ui-initialization.js, default 1h); often a hit after menu bootstrap prefetch.
-        const catalog = await window.StoreDataSources.fetchStoreCatalogRaw();
-        // If cache was missing or the cached call failed, do a single forced fetch (still awaited)
-        // so the store has usable catalog data.
-        if (!catalog || catalog.success !== true) {
-          await window.StoreDataSources.fetchStoreCatalogRaw({ forceFetch: true });
+      await withStoreLoadingStep('catalog', async () => {
+        try {
+          // Uses `window.STORE_CATALOG_CACHE_TTL_MS` (set in ui-initialization.js, default 1h); often a hit after menu bootstrap prefetch.
+          const catalog = await window.StoreDataSources.fetchStoreCatalogRaw();
+          // If cache was missing or the cached call failed, do a single forced fetch (still awaited)
+          // so the store has usable catalog data.
+          if (!catalog || catalog.success !== true) {
+            await window.StoreDataSources.fetchStoreCatalogRaw({ forceFetch: true });
+          }
+        } catch (e) {
+          // Non-fatal: store can still open; tabs will fallback to empty states.
+          console.warn('[STORE MODAL] Failed to refresh store catalog', e);
         }
-      } catch (e) {
-        // Non-fatal: store can still open; tabs will fallback to empty states.
-        console.warn('[STORE MODAL] Failed to refresh store catalog', e);
-      }
+      });
+      storeLoadingStepDone('catalog');
     }
 
     let walletAddress = null;
@@ -744,21 +923,29 @@ async function showStoreInternal(context = 'main-menu') {
     let storeBundleLoadedGamePass = false;
 
     const surf = getStoreSurfaceRulesResolved(context);
+    const loadItems = context !== 'credits-only' && surf.loadItemsCatalog && typeof loadStoreItems === 'function';
+    const loadInventory = context !== 'credits-only';
+    const alongsideItems = [];
+    if (loadItems) alongsideItems.push('items');
+    if (loadInventory) alongsideItems.push('inventory');
+    alongsideItems.push('gamepass', 'balance', 'badge');
+    storeLoadingStepsActive(alongsideItems);
 
-    if (context === 'credits-only') {
-      storeLoadingGoToStep('gamepass');
-    } else {
-      storeLoadingGoToStep('items');
+    const storeLoads = [];
+
+    if (loadItems) {
+      storeLoads.push((async () => {
+        try {
+          await loadStoreItems();
+        } finally {
+          storeLoadingStepDone('items');
+        }
+      })());
     }
 
-    if (surf.loadItemsCatalog) {
-      if (typeof loadStoreItems === 'function') {
-        await loadStoreItems();
-      }
-    }
-
-    if (context !== 'credits-only') {
-      storeLoadingGoToStep('inventory');
+    storeLoads.push((async () => {
+      try {
+    if (loadInventory) {
       if (walletAddress) {
         try {
           // If we already have fresh inventory + cached credits/tickets, skip extra network calls.
@@ -833,9 +1020,10 @@ async function showStoreInternal(context = 'main-menu') {
         await loadInventoryDisplay();
       }
     }
-
-    storeLoadingGoToStep('gamepass');
-
+      } finally {
+        if (loadInventory) storeLoadingStepDone('inventory');
+      }
+      try {
     if (walletAddress && typeof GamePassService !== 'undefined' && GamePassService.getGamePassStatus && !storeBundleLoadedGamePass) {
       try {
         // Balances are wallet-specific and should already be prefetched on wallet connect and on main menu load.
@@ -869,16 +1057,40 @@ async function showStoreInternal(context = 'main-menu') {
         // Don't fail the entire store load if game pass fails
       }
     }
-    
-    // Tournament Tickets tab content — only when that tab exists in this surface (see StoreContextRules)
-    if (surf.preloadTicketsTab) {
-      storeLoadingGoToStep('tickets');
-      // Note: Tournament tickets are stored in the GamePass object's tournament_tickets field
-      // The backend's getGamePassStatus() currently doesn't extract tickets, but when it does,
-      // they will be available in the gamePassStatus object above
-      // For now, tickets are prepared to be loaded as part of game pass status
-      // Future: Backend needs to extract tournament_tickets Table from GamePass object and return it
-    }
+      } finally {
+        storeLoadingStepDone('gamepass');
+      }
+    })());
+
+    storeLoads.push((async () => {
+      try {
+        if (typeof updateStoreBalance === 'function') {
+          await updateStoreBalance();
+        }
+      } catch (e) {
+        log.warn('STORE MODAL', 'Balance update after store open failed', e);
+      } finally {
+        storeLoadingStepDone('balance');
+      }
+    })());
+
+    const defaultTabForBadge =
+      context === 'credits-only' ? 'gamePass' : isPrepLoadoutContext(context) ? 'inventory' : 'items';
+    storeLoads.push((async () => {
+      try {
+        if (typeof loadStoreBadgeDisplay === 'function') {
+          await loadStoreBadgeDisplay(defaultTabForBadge);
+        }
+      } catch (e) {
+        log.warn('STORE MODAL', 'Badge display load failed', e);
+      } finally {
+        storeLoadingStepDone('badge');
+      }
+    })());
+
+    await Promise.all(storeLoads);
+
+    // Tournament tickets ride along with credits. There is no separate tickets request.
     
     // Store context in state for later use
     if (typeof StoreService !== 'undefined' && StoreService._state) {
@@ -892,71 +1104,40 @@ async function showStoreInternal(context = 'main-menu') {
     }
     bumpPrepLoadoutStoreSessionIfNeeded(context);
 
-    // All data loaded - now show the modal
-    storeModal.classList.remove('store-modal-hidden');
-    storeModal.classList.add('store-modal-visible');
-    
-    applyStoreContextChrome(context);
-    
-    // Update buttons based on initial tab (inventory is default)
-    updateStoreButtons('inventory', context);
-    
-    // Initialize inventory tab content
-    if (typeof switchStoreTab === 'function') {
-      await switchStoreTab('inventory');
-    }
-
-    // Dismiss the full-store loading overlay as soon as the modal + default tab are usable.
-    // Balance and pending-upgrade badge checks are quick follow-ups (network); they should not block the overlay.
-    storeLoadingGoToStep('balance');
-    if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-      MenuPanelLoading.hide();
-    }
-    if (typeof updateStoreBalance === 'function') {
-      void updateStoreBalance().catch((e) =>
-        log.warn('STORE MODAL', 'Balance update after store open failed', e)
-      );
-    }
-
-    storeLoadingGoToStep('badge');
-    const defaultTabForBadge =
-      context === 'credits-only' ? 'gamePass' : isPrepLoadoutContext(context) ? 'inventory' : 'items';
-    if (typeof loadStoreBadgeDisplay === 'function') {
-      void loadStoreBadgeDisplay(defaultTabForBadge).catch((e) =>
-        log.warn('STORE MODAL', 'Badge display load failed', e)
-      );
-    }
-
-    if (surf.commerceFinalize) {
-      storeLoadingGoToStep('finalize');
-      if (typeof updateStoreUI === 'function') {
-        await updateStoreUI();
-      }
-    }
-    
-    // Handle special contexts (credits-only or gamePass)
-    if (context === 'gamePass' || context === 'credits-only') {
-      // Hide Items/Bundles/Tickets tabs for credits-only mode
+    if (context === 'credits-only') {
       const itemsTab = document.getElementById('storeTabItems');
       const bundlesTab = document.getElementById('storeTabBundles');
       const ticketsTab = document.getElementById('storeTabTickets');
+      const inventoryTab = document.getElementById('storeTabInventory');
       const storeTabsContainer = document.getElementById('storeTabs');
-      
-      if (context === 'credits-only') {
-        // Credits-only mode: hide Items, Bundles, Inventory, and Tickets tabs
-        const inventoryTab = document.getElementById('storeTabInventory');
-        if (itemsTab) itemsTab.style.display = 'none';
-        if (bundlesTab) bundlesTab.style.display = 'none';
-        if (inventoryTab) inventoryTab.style.display = 'none';
-        if (ticketsTab) ticketsTab.style.display = 'none';
-        if (storeTabsContainer) storeTabsContainer.style.justifyContent = 'center'; // Center the single tab
-      }
-      
-      // Switch to Game Pass tab
-      setTimeout(() => {
-        switchStoreTab('gamePass');
-      }, 200);
+      if (itemsTab) itemsTab.style.display = 'none';
+      if (bundlesTab) bundlesTab.style.display = 'none';
+      if (inventoryTab) inventoryTab.style.display = 'none';
+      if (ticketsTab) ticketsTab.style.display = 'none';
+      if (storeTabsContainer) storeTabsContainer.style.justifyContent = 'center';
     }
+
+    applyStoreContextChrome(context);
+
+    const landingTab = resolveGearLanding(context, landing);
+    updateStoreButtons(landingTab === 'tickets' ? 'gamePass' : landingTab, context);
+
+    if (surf.commerceFinalize) {
+      await withStoreLoadingStep('finalize', async () => {
+        if (typeof switchStoreTab === 'function') {
+          await switchStoreTab(landingTab);
+        }
+        if (typeof updateStoreUI === 'function') {
+          await updateStoreUI();
+        }
+      });
+    } else if (typeof switchStoreTab === 'function') {
+      await switchStoreTab(landingTab);
+    }
+
+    // Show the store only after the active tab has rendered. Until then the loading card stays in front.
+    storeModal.classList.remove('store-modal-hidden');
+    storeModal.classList.add('store-modal-visible');
     
     // Setup click-outside handler after modal is visible
     setTimeout(() => {
@@ -1013,6 +1194,10 @@ async function showStoreInternal(context = 'main-menu') {
         // Switch to Game Pass tab
         setTimeout(() => {
           switchStoreTab('gamePass');
+        }, 200);
+      } else if (context === 'tickets') {
+        setTimeout(() => {
+          switchStoreTab('tickets');
         }, 200);
       }
     } else {
@@ -1243,17 +1428,20 @@ async function loadStoreBadgeDisplay(activeTab = 'items') {
 
                         if (typeof StoreService !== 'undefined') {
                           if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-                            MenuPanelLoading.show('Refreshing store... Please wait');
+                            MenuPanelLoading.show('Refreshing the store.');
+                          }
+                          if (typeof initStoreRefreshLoadingStepList === 'function') {
+                            initStoreRefreshLoadingStepList();
                           }
                           try {
                             if (StoreService._loadInventoryDisplay) {
-                              await StoreService._loadInventoryDisplay();
+                              await withStoreLoadingStep('refresh-inventory', () => StoreService._loadInventoryDisplay());
                             }
                             if (StoreService._updateBalance) {
-                              await StoreService._updateBalance();
+                              await withStoreLoadingStep('refresh-balance', () => StoreService._updateBalance());
                             }
                             if (StoreService._updateUI) {
-                              await StoreService._updateUI();
+                              await withStoreLoadingStep('refresh-ui', () => StoreService._updateUI());
                             }
                           } finally {
                             if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
@@ -1334,6 +1522,10 @@ async function getTabDiscount(tabName, walletAddress) {
  */
 async function switchStoreTab(tabName) {
   console.log('🔄 [STORE MODAL] switchStoreTab called', tabName);
+  if (tabName === 'tickets') {
+    if (window.StoreGamePassTab) window.StoreGamePassTab._focusSection = 'tickets';
+    tabName = 'gamePass';
+  }
   
   const context = getStoreUiContext();
   if (
@@ -1348,6 +1540,17 @@ async function switchStoreTab(tabName) {
   
   // Update buttons based on active tab
   updateStoreButtons(tabName, context);
+  const storeModalEl = document.getElementById('storeModal');
+  if (storeModalEl) storeModalEl.dataset.storeTab = tabName;
+  if (tabName !== 'items' && tabName !== 'bundles' && typeof closeStoreReceipt === 'function') {
+    closeStoreReceipt();
+  }
+  if (tabName !== 'inventory' && typeof closeStoreMerge === 'function') {
+    closeStoreMerge();
+  }
+  if (typeof syncStoreCheckoutBar === 'function') {
+    syncStoreCheckoutBar();
+  }
   
   // For credits-only mode, ensure only Game Pass tab is accessible
   const itemsTab = document.getElementById('storeTabItems');
@@ -1374,6 +1577,8 @@ async function switchStoreTab(tabName) {
     return;
   }
   
+  syncGearRoomTitle(tabName, context);
+
   // Hide all tab contents
   const allTabContents = document.querySelectorAll('.store-tab-content');
   allTabContents.forEach(tab => {
@@ -1699,6 +1904,15 @@ async function switchStoreTab(tabName) {
   }
 }
 
+function clearPrepLoadoutFromStore() {
+  if (typeof window.clearPrepLoadoutGameItemSelection === 'function') {
+    window.clearPrepLoadoutGameItemSelection();
+  }
+  if (window.StoreInventoryTab && typeof window.StoreInventoryTab._applyPrepRunSelectionHighlights === 'function') {
+    window.StoreInventoryTab._applyPrepRunSelectionHighlights();
+  }
+}
+
 /**
  * Update store action buttons based on active tab and context
  * @param {string} activeTab - Active tab name ('items', 'bundles', 'gamePass', 'tickets')
@@ -1706,29 +1920,23 @@ async function switchStoreTab(tabName) {
  */
 function updateStoreButtons(activeTab = 'items', context = 'main-menu') {
   const clearBtn = document.getElementById('clearSelectionBtn');
+  const clearLoadoutBtn = document.getElementById('clearLoadoutBtn');
   const backToMenuBtn = document.getElementById('backToMenuBtn');
   const continueToGameBtn = document.getElementById('continueToGameBtn');
   const backToPreviousModalBtn = document.getElementById('backToPreviousModalBtn');
-  const cartPurchaseBtns = document.querySelectorAll('[data-store-cart-purchase]');
-
-  const setCartPurchaseVisible = (on) => {
-    cartPurchaseBtns.forEach((b) => {
-      b.style.display = on ? '' : 'none';
-    });
-  };
-
   // Hide all buttons first
   if (clearBtn) clearBtn.style.display = 'none';
+  if (clearLoadoutBtn) clearLoadoutBtn.style.display = 'none';
   if (backToMenuBtn) backToMenuBtn.style.display = 'none';
   if (continueToGameBtn) continueToGameBtn.style.display = 'none';
   if (backToPreviousModalBtn) backToPreviousModalBtn.style.display = 'none';
-  setCartPurchaseVisible(false);
+  const showClearLoadout = typeof isPrepLoadoutContext === 'function' && isPrepLoadoutContext(context);
 
   // Show buttons based on active tab and context
   if (activeTab === 'items' || activeTab === 'bundles') {
     if (clearBtn) clearBtn.style.display = '';
+    if (showClearLoadout && clearLoadoutBtn) clearLoadoutBtn.style.display = '';
     if (backToMenuBtn) backToMenuBtn.style.display = '';
-    setCartPurchaseVisible(true);
     if (isPrepLoadoutContext(context) && continueToGameBtn) {
       continueToGameBtn.style.display = '';
       continueToGameBtn.innerHTML = '<span class="btn-icon">▶️</span> Start game';
@@ -1736,6 +1944,7 @@ function updateStoreButtons(activeTab = 'items', context = 'main-menu') {
   } else if (activeTab === 'inventory') {
     if (isPrepLoadoutContext(context)) {
       if (backToMenuBtn) backToMenuBtn.style.display = '';
+      if (clearLoadoutBtn) clearLoadoutBtn.style.display = '';
       if (continueToGameBtn) {
         continueToGameBtn.style.display = '';
         continueToGameBtn.innerHTML = '<span class="btn-icon">▶️</span> Start game';
@@ -1922,6 +2131,7 @@ if (typeof window !== 'undefined') {
   window.showStoreInternal = showStoreInternal;
   window.loadStoreBadgeDisplay = loadStoreBadgeDisplay;
   window.switchStoreTab = switchStoreTab;
+  window.resolveGearLanding = resolveGearLanding;
   window.updateStoreButtons = updateStoreButtons;
   window.continueToGameAfterPurchase = continueToGameAfterPurchase;
   window.backToPreviousModal = backToPreviousModal;

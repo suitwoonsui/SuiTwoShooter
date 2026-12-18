@@ -13,7 +13,6 @@ import { platformAppConfigClient, platformTxClient } from '@/lib/services/platfo
 
 const EVENT_DISTRIBUTION_CONFIG_KEY = 'event_distribution_config';
 const CREATOR_REWARD_CONFIG_KEY = 'creator_reward_config';
-const TIDE_CALLBACK_CONFIG_KEY = 'tide_callback_config';
 
 type TournamentSettingsPutBody = {
   adminWalletAddress?: string;
@@ -22,12 +21,13 @@ type TournamentSettingsPutBody = {
   auto_distribute?: boolean;
   max_retries?: number;
   max_concurrent_distributions?: number;
-  tideCallbackUrl?: string;
   creator_reward_enabled?: boolean;
   creator_reward_creation_fee_usd_cents?: number;
   creator_reward_boost_percentage?: number;
   creator_reward_standard_percentage?: number;
   creator_reward_token?: 'MEWS' | 'SUI' | 'USDC';
+  /** null clears the game setting. Omit to leave it unchanged. */
+  creationFeeRefundPercent?: number | null;
 };
 
 export async function OPTIONS(request: NextRequest) {
@@ -44,7 +44,6 @@ export const GET = withApiHandler(async () => {
   let creator_reward_boost_percentage: number | undefined;
   let creator_reward_standard_percentage: number | undefined;
   let creator_reward_token: 'MEWS' | 'SUI' | 'USDC' | undefined;
-  let tideCallbackUrl: string | undefined;
   try {
     const res = await platformAppConfigClient.getEventDistributionConfig();
     if (res.success && res.eventDistributionConfig) {
@@ -67,14 +66,6 @@ export const GET = withApiHandler(async () => {
   } catch {
     // use undefined when platform unavailable
   }
-  try {
-    const tcRes = await platformAppConfigClient.getTideCallbackConfig();
-    if (tcRes.success && tcRes.tideCallbackConfig?.callback_url) {
-      tideCallbackUrl = tcRes.tideCallbackConfig.callback_url;
-    }
-  } catch {
-    // use undefined when platform unavailable
-  }
   return {
     success: true,
     settings: {
@@ -88,7 +79,7 @@ export const GET = withApiHandler(async () => {
       creator_reward_boost_percentage,
       creator_reward_standard_percentage,
       creator_reward_token,
-      tideCallbackUrl,
+      creationFeeRefundPercent: settings.creationFeeRefundPercent,
     },
   };
 });
@@ -145,9 +136,13 @@ export const PUT = withApiHandler(async (request: NextRequest) => {
     (typeof body?.creator_reward_boost_percentage === 'number' && body.creator_reward_boost_percentage >= 0) ||
     (typeof body?.creator_reward_standard_percentage === 'number' && body.creator_reward_standard_percentage >= 0) ||
     (body?.creator_reward_token === 'MEWS' || body?.creator_reward_token === 'SUI' || body?.creator_reward_token === 'USDC');
-  const hasTideCallbackChange = body?.tideCallbackUrl !== undefined;
+  const hasCreationFeeRefundChange =
+    body?.creationFeeRefundPercent === null ||
+    (typeof body?.creationFeeRefundPercent === 'number' &&
+      body.creationFeeRefundPercent >= 0 &&
+      body.creationFeeRefundPercent <= 100);
 
-  if (!hasGraceChange && !hasDistributionChange && !hasCreatorRewardChange && !hasTideCallbackChange) {
+  if (!hasGraceChange && !hasDistributionChange && !hasCreatorRewardChange && !hasCreationFeeRefundChange) {
     const current = await getTournamentSettings();
     let auto_distribute: boolean | undefined;
     let max_retries: number | undefined;
@@ -179,13 +174,6 @@ export const PUT = withApiHandler(async (request: NextRequest) => {
     } catch {
       /* ignore */
     }
-    let tideCallbackUrl: string | undefined;
-    try {
-      const tcRes = await platformAppConfigClient.getTideCallbackConfig();
-      if (tcRes.success && tcRes.tideCallbackConfig?.callback_url) tideCallbackUrl = tcRes.tideCallbackConfig.callback_url;
-    } catch {
-      /* ignore */
-    }
     return {
       success: true,
       settings: {
@@ -199,7 +187,7 @@ export const PUT = withApiHandler(async (request: NextRequest) => {
         creator_reward_boost_percentage,
         creator_reward_standard_percentage,
         creator_reward_token,
-        tideCallbackUrl,
+        creationFeeRefundPercent: current.creationFeeRefundPercent,
       },
       message: 'No change requested.',
     };
@@ -280,40 +268,15 @@ export const PUT = withApiHandler(async (request: NextRequest) => {
     }
   }
 
-  // Write tide_callback_config to Helm when Tide callback URL changed
-  if (hasTideCallbackChange) {
-    try {
-      const url = typeof body.tideCallbackUrl === 'string' ? body.tideCallbackUrl.trim().replace(/\/+$/, '') : '';
-      const tideConfig = { callback_url: url || undefined };
-      const valueBase64 = Buffer.from(JSON.stringify(tideConfig), 'utf-8').toString('base64');
-      console.log('[GAME] Writing tide_callback_config to Helm', {
-        key: TIDE_CALLBACK_CONFIG_KEY,
-        tideConfig,
-        valueBase64Length: valueBase64.length,
-      });
-      const setRes = await platformAppConfigClient.setAppConfig(
-        { key: TIDE_CALLBACK_CONFIG_KEY, value: valueBase64, senderAddress: adminWalletService.getAddress() },
-        {}
-      );
-      if (setRes.transactionBytesBase64) {
-        const txBytes = Buffer.from(setRes.transactionBytesBase64, 'base64');
-        const signed = await adminWalletService.getKeypair().signTransaction(txBytes);
-        const sig = typeof signed === 'object' && signed !== null && 'signature' in signed ? (signed as { signature: string }).signature : String(signed);
-        const execRes = await platformTxClient.executeSigned({ transactionBytesBase64: setRes.transactionBytesBase64, signature: sig });
-        console.log('[GAME] tide_callback_config Helm write executed', {
-          success: execRes.success === true,
-          error: execRes.error,
-          digest: execRes.digest,
-        });
-        if (execRes.success) helmUpdated = true;
-      }
-    } catch {
-      // Platform unavailable
-    }
-  }
-
   const graceForFile = ms ?? (await getTournamentSettings()).gracePeriodMs;
-  const updated = await setTournamentSettings({ gracePeriodMs: graceForFile });
+  const updated = await setTournamentSettings({
+    gracePeriodMs: graceForFile,
+    ...(body?.creationFeeRefundPercent === null
+      ? { creationFeeRefundPercent: null }
+      : typeof body?.creationFeeRefundPercent === 'number'
+        ? { creationFeeRefundPercent: body.creationFeeRefundPercent }
+        : {}),
+  });
   invalidateTournamentSettingsCache();
 
   let outCreatorReward: Record<string, unknown> = {};
@@ -332,14 +295,6 @@ export const PUT = withApiHandler(async (request: NextRequest) => {
     /* ignore */
   }
 
-  let outTideCallbackUrl: string | undefined;
-  try {
-    const tcRes = await platformAppConfigClient.getTideCallbackConfig();
-    if (tcRes.success && tcRes.tideCallbackConfig?.callback_url) outTideCallbackUrl = tcRes.tideCallbackConfig.callback_url;
-  } catch {
-    /* ignore */
-  }
-
   const outSettings = {
     gracePeriodMs: updated.gracePeriodMs,
     gracePeriodMinutes: Math.round(updated.gracePeriodMs / (60 * 1000)),
@@ -347,7 +302,7 @@ export const PUT = withApiHandler(async (request: NextRequest) => {
     max_retries: currentConfig.max_retries as number | undefined,
     max_concurrent_distributions: currentConfig.max_concurrent_distributions as number | undefined,
     ...outCreatorReward,
-    tideCallbackUrl: outTideCallbackUrl,
+    creationFeeRefundPercent: updated.creationFeeRefundPercent,
   };
 
   return {

@@ -33,27 +33,32 @@ export const GET = withApiHandler(
     context: { params: Promise<{ address: string }> }
   ) => {
     const address = await getAddressParam(context.params);
+    // Static sibling paths (e.g. /api/reservoir/wallet-holdings) must not land here as [address].
+    if (!address?.startsWith('0x')) {
+      throw new Error(
+        'Invalid reservoir address. Use a Sui address (0x...), not a path segment like wallet-holdings.'
+      );
+    }
     // When no wallet is connected, frontend may call with zero address. Return empty status
     // without calling platform to avoid platform errors (e.g. ticket-units 500) and user-visible errors.
-    if (address === ZERO_ADDRESS || address?.toLowerCase() === ZERO_ADDRESS) {
+    if (address === ZERO_ADDRESS || address.toLowerCase() === ZERO_ADDRESS) {
       console.log('[TICKET-FLOW] game-pass route: zero address, returning empty without calling platform');
       return {
         success: true,
+        credits: 0,
+        tickets: 0,
         hasPass: false,
         gamesRemaining: 0,
         isActive: false,
-        packType: undefined,
         ticketCount: 0,
       };
     }
-    // Default to 'new' so the game uses the same contract as the admin (admin sends ?contract=new).
     const url = new URL(request.url);
-    const contract = url.searchParams.get('contract') || 'new';
     if (url.searchParams.has('_refresh')) {
       invalidatePlayerGamePassCacheForAddress(address);
     }
-    console.log('[TICKET-FLOW] game-pass route: calling platform', { address: address.slice(0, 10) + '...', contract });
-    const result = await platformGamePassClient.getGamePassStatus(address, buildPlatformCallOptions(request, undefined, { contract }));
+    console.log('[TICKET-FLOW] game-pass route: calling platform', { address: address.slice(0, 10) + '...' });
+    const result = await platformGamePassClient.getGamePassStatus(address, buildPlatformCallOptions(request));
     
     if (!result.success) {
       throw new Error(result.error || 'Failed to get game pass status');
@@ -66,13 +71,16 @@ export const GET = withApiHandler(
       hasPass: result.hasPass ?? false,
     });
     
+    const credits = result.credits ?? result.gamesRemaining ?? 0;
+    const tickets = result.tickets ?? result.ticketCount ?? 0;
     return {
       success: true,
-      hasPass: result.hasPass || false,
-      gamesRemaining: result.gamesRemaining || 0,
-      isActive: result.isActive || false,
-      packType: result.packType,
-      ticketCount: result.ticketCount || 0,
+      credits,
+      tickets,
+      hasPass: credits > 0,
+      gamesRemaining: credits,
+      isActive: credits > 0,
+      ticketCount: tickets,
     };
   }
 );

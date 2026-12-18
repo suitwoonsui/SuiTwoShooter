@@ -26,19 +26,20 @@ export const GET = withApiHandler(async (request: NextRequest) => {
   const { searchParams } = new URL(request.url);
   const ecosystemId = searchParams.get('ecosystemId')?.trim() || getEcosystemIdFromEnv();
   const q = searchParams.toString();
-  return callPlatformBackend(`api/game-pass/migrate${q ? `?${q}` : ''}`, {
-    method: 'GET',
-    ecosystemId,
-  });
+  void ecosystemId;
+  void q;
+  return {
+    success: false,
+    error: 'Reservoir v1 game-pass migrate is retired. Inventory is a wallet-owned PlayerHoldingsV2 bag.',
+  };
 });
 
 export const POST = withApiHandler(async (request: NextRequest) => {
   verifyGameAdmin(request);
   const body = await getRequestBody<{ playerAddress: string; oldPackageId?: string; oldGamePassSystemId?: string; ecosystemId?: string }>(request);
-  const ecosystemId = body.ecosystemId?.trim() || getEcosystemIdFromRequest(request, body) || getEcosystemIdFromEnv();
-  return callPlatformBackend('api/game-pass/migrate', {
-    method: 'POST',
-    body: JSON.stringify(body),
-    ecosystemId,
-  });
+  void body;
+  return {
+    success: false,
+    error: 'Reservoir v1 game-pass migrate is retired. Inventory is a wallet-owned PlayerHoldingsV2 bag.',
+  };
 });

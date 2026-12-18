@@ -15,6 +15,7 @@ import {
   buildPlatformCallOptions,
   callPlatformBackend,
   invalidatePlayerStatsCacheForAddress,
+  platformStatsClient,
   platformTxClient,
 } from '@/lib/services/platform/client/platform-client';
 
@@ -171,6 +172,7 @@ export const POST = withApiHandler(async (request: NextRequest) => {
   });
 
   const qs = new URLSearchParams();
+  qs.set('scope', 'app');
   qs.set('player', address);
   qs.set('limit', '200');
   qs.set('maxPages', String(maxPages));
@@ -204,22 +206,24 @@ export const POST = withApiHandler(async (request: NextRequest) => {
 
   const sessionId = `admin_fix_stats_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 
-  const res = await callPlatformBackend<{
-    success: boolean;
-    updated?: boolean;
-    transactionBytesBase64?: string;
-    error?: string;
-  }>('api/hydroscope/update', {
-    method: 'POST',
-    body: JSON.stringify({
-      address,
-      stats: aggregated.stats,
-      sessionId,
-      senderAddress: adminWallet.getAddress(),
-      forceSetAllStats: true,
-    }),
-    ...platformOptions,
-  });
+  const current = await callPlatformBackend<{ success?: boolean; stats?: Record<string, unknown> }>(
+    `api/hydroscope/${encodeURIComponent(address)}?scope=app`,
+    { method: 'GET', ...platformOptions }
+  ).catch(() => null);
+  const prev = current?.stats ?? {};
+  const desired = aggregated.stats;
+  const stats: Record<string, unknown> = { ...desired };
+  for (const key of Object.keys(desired)) {
+    if (!key.startsWith('total') || key === 'totalGames') continue;
+    const have = toNum(prev[key]);
+    const want = toNum(desired[key]);
+    stats[key] = Math.max(0, want - have);
+  }
+
+  const res = await platformStatsClient.updateStats(
+    { address, stats, sessionId },
+    platformOptions
+  );
 
   if (!res?.success) {
     return {

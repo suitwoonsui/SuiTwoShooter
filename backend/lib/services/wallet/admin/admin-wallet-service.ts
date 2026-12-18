@@ -2,13 +2,11 @@
 // Admin Wallet Service - Game-specific extensions
 // Standalone implementation that doesn't extend platform backend's AdminWalletService
 // (tournament ops go through platform API; this wallet is for game-signed ops: rewards, badges, achievements, store, app-config).
-// Env: GAME_WALLET_PRIVATE_KEY or ADMIN_WALLET_PRIVATE_KEY (bech32 or hex). Network from config (SUI_NETWORK / getConfig().sui.network).
+// Env: GAME_WALLET_PRIVATE_KEY or ADMIN_WALLET_PRIVATE_KEY (bech32 or hex). Chain reads and submits go through the platform.
 // ==========================================
 
 import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { fromHEX } from '@mysten/sui/utils';
-import { SuiClient, getFullnodeUrl } from '@mysten/sui/client';
-import { getConfig } from '@/config/config';
 import { bech32 } from 'bech32';
 
 /**
@@ -57,18 +55,11 @@ function decodePrivateKey(privateKey: string): Uint8Array {
 export class GameAdminWalletService {
   private keypair: Ed25519Keypair | null = null;
   private address: string | null = null;
-  private testnetClient: SuiClient;
-  private mainnetClient: SuiClient;
-  private gameConfig: ReturnType<typeof getConfig>;
   private initialized: boolean = false;
 
   constructor() {
-    this.gameConfig = getConfig();
-    this.testnetClient = new SuiClient({ url: getFullnodeUrl('testnet') });
-    this.mainnetClient = new SuiClient({ url: getFullnodeUrl('mainnet') });
-    // Don't initialize keypair here - do it lazily when needed
-    // This allows tournament operations (which go through platform API) to work
-    // without requiring the private key
+    // Don't initialize keypair here - do it lazily when needed.
+    // Tournament operations go through the platform API and do not need this key.
   }
 
   /**
@@ -112,30 +103,6 @@ export class GameAdminWalletService {
     this.ensureInitialized();
     return this.keypair!;
   }
-
-  /**
-   * Get testnet client (for contract operations)
-   */
-  getTestnetClient(): SuiClient {
-    return this.testnetClient;
-  }
-
-  /**
-   * Get mainnet client (for token balance checks)
-   */
-  getMainnetClient(): SuiClient {
-    return this.mainnetClient;
-  }
-
-  /**
-   * Get client for current network (from config)
-   */
-  getClient(): SuiClient {
-    return this.gameConfig.sui.network === 'testnet' 
-      ? this.testnetClient 
-      : this.mainnetClient;
-  }
-
 }
 
 // Export singleton instance

@@ -47,22 +47,6 @@ function generateHowToPlayContent() {
       </button>
     </div>
 
-    <!-- Content Carousel -->
-    <div class="how-to-play-content-carousel">
-      <button class="carousel-arrow carousel-arrow-left" id="howToPlayContentScrollPrevBtn" onclick="howToPlayScrollContent('left')" aria-label="Scroll sections left">
-        <span class="btn-icon">←</span>
-      </button>
-      
-      <!-- Content Sections Navigation -->
-      <div class="how-to-play-content-sections-nav" id="howToPlayContentSectionsNav">
-        <!-- Section buttons will be generated dynamically -->
-      </div>
-      
-      <button class="carousel-arrow carousel-arrow-right" id="howToPlayContentScrollNextBtn" onclick="howToPlayScrollContent('right')" aria-label="Scroll sections right">
-        <span class="btn-icon">→</span>
-      </button>
-    </div>
-    
     <!-- Content Container -->
     <div class="how-to-play-content-container" id="howToPlayContentContainer">
       ${generateAllTabContent()}
@@ -139,7 +123,7 @@ function generateCharacterTab() {
         <div class="how-to-play-abilities-layout">
           <div class="how-to-play-ability-item">
             <div class="how-to-play-ability-preview">
-              <canvas id="magicOrbPreview" width="200" height="200" style="max-width: 200px; margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
+              <canvas id="magicOrbPreview" width="200" height="200" style="margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
             </div>
             <div class="how-to-play-ability-content">
               <p class="how-to-play-narrative">
@@ -158,7 +142,7 @@ function generateCharacterTab() {
           </div>
           <div class="how-to-play-ability-item">
             <div class="how-to-play-ability-preview">
-              <canvas id="forceFieldPreview" width="200" height="200" style="max-width: 200px; margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
+              <canvas id="forceFieldPreview" width="200" height="200" style="margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
             </div>
             <div class="how-to-play-ability-content">
               <p class="how-to-play-narrative">
@@ -327,7 +311,7 @@ function generateCombatTab() {
       ${createContentSection('Your Magic Orbs', '', `
         <div class="how-to-play-split-layout">
           <div class="how-to-play-split-image">
-            <canvas id="playerOrbPreview" width="200" height="200" style="max-width: 200px; margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
+            <canvas id="playerOrbPreview" width="200" height="200" style="margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
           </div>
           <div class="how-to-play-split-content">
             <p class="how-to-play-narrative">
@@ -349,7 +333,7 @@ function generateCombatTab() {
       ${createContentSection('Enemy Candles', '', `
         <div class="how-to-play-split-layout">
           <div class="how-to-play-split-image">
-            <canvas id="enemyCandlePreview" width="200" height="200" style="max-width: 200px; margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
+            <canvas id="enemyCandlePreview" width="200" height="200" style="margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
           </div>
           <div class="how-to-play-split-content">
             <p class="how-to-play-narrative">
@@ -371,7 +355,7 @@ function generateCombatTab() {
       ${createContentSection('Boss Arrows', '', `
         <div class="how-to-play-split-layout">
           <div class="how-to-play-split-image">
-            <canvas id="bossArrowPreview" width="200" height="200" style="max-width: 200px; margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
+            <canvas id="bossArrowPreview" width="200" height="200" style="margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
           </div>
           <div class="how-to-play-split-content">
             <p class="how-to-play-narrative">
@@ -476,10 +460,10 @@ function generateCollectiblesTab() {
         </div>
       `, 2)}
       
-      ${createContentSection('Force Field System', '🛡️', `
+      ${createContentSection('Force Field System', typeof storeIconForId === 'function' ? storeIconForId('force_field') : '🛡️', `
         <div class="how-to-play-split-layout">
           <div class="how-to-play-split-image">
-            <canvas id="forceFieldPreviewCollectibles" width="200" height="200" style="max-width: 200px; margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
+            <canvas id="forceFieldPreviewCollectibles" width="200" height="200" style="margin: 0 auto; display: block; background: rgba(0,0,0,0.3); border-radius: 10px;"></canvas>
           </div>
           <div class="how-to-play-split-content">
             <p class="how-to-play-narrative">
@@ -595,8 +579,11 @@ function generatePremiumStoreTab() {
 
   let content = '<div id="tab-premium-store" class="how-to-play-tab-content" data-tab-index="6">';
   items.forEach((item, index) => {
+    const sectionIcon = item.id === 'itemMerging'
+      ? item.icon
+      : (typeof storeIconForId === 'function' ? storeIconForId(item.id) : item.icon);
     if (item.id === 'itemMerging') {
-      content += createContentSection(item.name, item.icon, `
+      content += createContentSection(item.name, sectionIcon, `
         <p class="how-to-play-narrative">${item.narrative}</p>
         <div class="how-to-play-gameplay">
           <h4>Merge Options</h4>
@@ -610,7 +597,7 @@ function generatePremiumStoreTab() {
       });
       levelsHtml += '</ul></div>';
       
-      content += createContentSection(item.name, item.icon, `
+      content += createContentSection(item.name, sectionIcon, `
         <p class="how-to-play-narrative">${item.narrative}</p>
         ${levelsHtml}
       `, index);

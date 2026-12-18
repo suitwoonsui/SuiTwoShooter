@@ -59,15 +59,15 @@
   left: 100%;
 }
 
-.menu-btn:hover {
-  transform: translateY(-3px);
-  border-color: #4DA2FF;
-  box-shadow: 0 8px 25px rgba(77, 162, 255, 0.3);
-  background: linear-gradient(135deg, rgba(77, 162, 255, 0.2) 0%, rgba(58, 123, 213, 0.2) 100%);
+.menu-btn:hover,
+.menu-btn:active {
+  transform: none;
 }
 
-.menu-btn:active {
-  transform: translateY(-1px);
+.menu-btn:hover {
+  border-color: #4DA2FF;
+  box-shadow: 0 0 16px rgba(77, 162, 255, 0.4);
+  background: linear-gradient(135deg, rgba(77, 162, 255, 0.2) 0%, rgba(58, 123, 213, 0.2) 100%);
 }
 
 .menu-btn.primary {
@@ -76,9 +76,14 @@
   box-shadow: 0 4px 15px rgba(77, 162, 255, 0.4);
 }
 
+.menu-btn.primary:hover,
+.menu-btn.primary:active {
+  transform: none;
+}
+
 .menu-btn.primary:hover {
   background: linear-gradient(135deg, #5db3ff, #4a8be6);
-  box-shadow: 0 8px 25px rgba(77, 162, 255, 0.5);
+  box-shadow: 0 0 16px rgba(77, 162, 255, 0.55);
 }
 
 /* Sound Button - Base Styles */
@@ -100,12 +105,10 @@
 .sound-btn:hover {
   background: linear-gradient(135deg, #4DA2FF 0%, #2a3a4a 100%);
   border-color: #39ff14;
-  transform: translateY(-2px);
   box-shadow: 0 5px 15px rgba(77, 162, 255, 0.4);
 }
 
 .sound-btn:active {
-  transform: translateY(0);
   box-shadow: 0 2px 5px rgba(77, 162, 255, 0.2);
 }
 

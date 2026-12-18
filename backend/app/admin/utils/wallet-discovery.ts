@@ -1,7 +1,7 @@
 ﻿// ==========================================
 // Wallet Discovery Utility
 // Reusable utility for discovering wallets from various contracts
-// All discover-wallets calls pass ecosystemId and appId so platform routes receive identity (same pattern for inventory, game-pass, etc.)
+// Identity for platform discovery is the corridor cap the game backend sends. Query ecosystemId/appId are not platform identity.
 // ==========================================
 
 import { getApiUrl } from './get-api-url';
@@ -20,8 +20,6 @@ export interface WalletDiscoveryOptions {
   isAdminWalletConnected: boolean;
   connectedAddress: string | null;
   adminAddress: string | null;
-  // Contract selection (new or old)
-  contract?: 'new' | 'old';
   // Optional parameters for migration/old contracts
   oldStoreObjectId?: string;
   oldStatsRegistryId?: string;
@@ -58,11 +56,6 @@ export async function discoverWallets(
   try {
     let apiUrl: string;
     const queryParams = new URLSearchParams();
-
-    // Add contract parameter if provided
-    if (options.contract) {
-      queryParams.append('contract', options.contract);
-    }
 
     // Add ecosystemId and appId when provided (platform routes use these for per-app lookup; game backend proxy adds from env when not in request)
     if (options.ecosystemId) queryParams.append('ecosystemId', options.ecosystemId);

@@ -108,6 +108,8 @@ const CSSLoader = {
     await this.loadCSS('src/game/rendering/responsive/shared/shared-responsive.css');
     await this.loadCSS('src/game/rendering/responsive/shared/shared-gameplay.css');
     await this.loadCSS('src/game/rendering/responsive/shared/shared-animations.css');
+    await this.loadCSS('src/game/rendering/responsive/shared/shared-main-menu-v2.css');
+    await this.loadCSS('src/game/rendering/ui/tournament-page-v2.css');
     console.log('✅ Shared CSS modules loaded successfully!');
   },
 

@@ -10,7 +10,6 @@ import { InventoryMigrationSubTab } from './migration/InventoryMigrationSubTab';
 import { StatsMigrationSubTab } from './migration/StatsMigrationSubTab';
 import { GamePassMigrationSubTab } from './migration/GamePassMigrationSubTab';
 import { TournamentMigrationSubTab } from './migration/TournamentMigrationSubTab';
-import { MilestoneMigrationSubTab } from './migration/MilestoneMigrationSubTab';
 
 interface MigrationTabProps {
   isAdminWalletConnected: boolean;
@@ -70,16 +69,6 @@ export function MigrationTab({ isAdminWalletConnected, connectedAddress, adminAd
             />
             🏆 Tournament Migration
           </label>
-          <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', color: styles.text }}>
-            <input
-              type="radio"
-              value="milestones"
-              checked={migrationSubType === 'milestones'}
-              onChange={(e) => setMigrationSubType(e.target.value as MigrationSubType)}
-              style={{ marginRight: '0.5rem' }}
-            />
-            🎯 Milestone Migration
-          </label>
         </div>
       </div>
 
@@ -113,15 +102,6 @@ export function MigrationTab({ isAdminWalletConnected, connectedAddress, adminAd
 
       {migrationSubType === 'tournament' && (
         <TournamentMigrationSubTab
-          isAdminWalletConnected={isAdminWalletConnected}
-          connectedAddress={connectedAddress}
-          adminAddress={adminAddress}
-          styles={styles}
-        />
-      )}
-
-      {migrationSubType === 'milestones' && (
-        <MilestoneMigrationSubTab
           isAdminWalletConnected={isAdminWalletConnected}
           connectedAddress={connectedAddress}
           adminAddress={adminAddress}

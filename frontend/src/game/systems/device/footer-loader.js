@@ -63,6 +63,11 @@ const FooterLoader = {
 
     // Insert footer at the end of game-container
     gameContainer.insertAdjacentHTML('beforeend', this.footerHTML);
+    gameContainer.querySelectorAll('.consumable-footer-item[data-item-id]').forEach((row) => {
+      const iconEl = row.querySelector('.control-icon');
+      const id = row.getAttribute('data-item-id');
+      if (iconEl && id && typeof storeIconForId === 'function') iconEl.textContent = storeIconForId(id);
+    });
     console.log('✅ Footer inserted successfully');
     return true;
   },

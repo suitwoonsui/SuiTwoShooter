@@ -114,69 +114,52 @@ export async function register() {
     }, jitterMs);
   }
 
-  // Keep the public tournaments bootstrap slice warm in the *game backend process*.
-  // Match the cadence to the cache TTL used by bootstrap/public routes.
-  // Disable with TOURNAMENTS_PUBLIC_CACHE_WARM_ENABLED=false.
-  if (process.env.NEXT_RUNTIME === 'nodejs' && process.env.TOURNAMENTS_PUBLIC_CACHE_WARM_ENABLED !== 'false') {
-    // Override the TTL itself via PUBLIC_DATA_TOURNAMENTS_TTL_MS.
-    const intervalMs = await (async () => {
-      try {
-        const { PUBLIC_TOURNAMENTS_TTL_MS } = await import('@/lib/cache/public-nonuser-data-cache');
-        return Math.max(1_000, Number(PUBLIC_TOURNAMENTS_TTL_MS) || 120_000);
-      } catch (_) {
-        return 120_000; // 2 minutes fallback
-      }
-    })();
-
-    // Small jitter so multiple processes don't thundering-herd at exact minute boundaries.
+  // Fill the non-player copy once when this process starts and the copy is empty.
+  // A slice already stored is read and not fetched again. Writes replace a slice later.
+  // Disable with PUBLIC_NONPLAYER_STARTUP_FILL_ENABLED=false.
+  if (process.env.NEXT_RUNTIME === 'nodejs' && process.env.PUBLIC_NONPLAYER_STARTUP_FILL_ENABLED !== 'false') {
     const jitterMs = Math.floor(Math.random() * 5_000);
-
     setTimeout(() => {
-      const run = async () => {
+      void (async () => {
         try {
-          const { getOrLoadTournamentsPublicList } = await import('@/lib/cache/public-nonuser-data-cache');
-          await getOrLoadTournamentsPublicList('activeAndUpcoming', { forceRefresh: true });
-        } catch (e) {
-          // Avoid noisy logs; this is best-effort warm.
+          const { fillNonPlayerPublicDataAtStartup } = await import('@/lib/cache/public-nonuser-data-cache');
+          await fillNonPlayerPublicDataAtStartup();
+        } catch (_) {
+          // fillNonPlayerPublicDataAtStartup logs each slice. Import failures stay non-fatal.
         }
-      };
-      void run();
-      setInterval(() => {
-        void run();
-      }, intervalMs);
+      })();
     }, jitterMs);
   }
 
-  // Optional: keep the public leaderboard slice warm (useful when lots of score submissions happen).
-  // Disable with LEADERBOARD_PUBLIC_CACHE_WARM_ENABLED=false.
-  if (process.env.NEXT_RUNTIME === 'nodejs' && process.env.LEADERBOARD_PUBLIC_CACHE_WARM_ENABLED !== 'false') {
-    const limit = Math.max(1, Math.min(parseInt(process.env.LEADERBOARD_PUBLIC_CACHE_WARM_LIMIT || '200', 10) || 200, 200));
-    // Match the cadence to the cache TTL used by bootstrap/public routes.
-    // Override the TTL itself via PUBLIC_DATA_LEADERBOARD_TTL_MS.
-    const intervalMs = await (async () => {
-      try {
-        const { PUBLIC_LEADERBOARD_TTL_MS } = await import('@/lib/cache/public-nonuser-data-cache');
-        return Math.max(1_000, Number(PUBLIC_LEADERBOARD_TTL_MS) || 120_000);
-      } catch (_) {
-        return 120_000; // 2 minutes fallback
-      }
-    })();
-    const jitterMs = Math.floor(Math.random() * 5_000);
-
-    setTimeout(() => {
-      const run = async () => {
-        try {
-          const { getOrLoadLeaderboardResponse } = await import('@/lib/cache/public-nonuser-data-cache');
-          await getOrLoadLeaderboardResponse({ limit, useMock: false }, { forceRefresh: true });
-        } catch (e) {
-          // Best-effort warm; ignore errors to avoid noisy logs.
-        }
-      };
-      void run();
-      setInterval(() => {
+  // Lifecycle cycle (E28): the app owns it. In production the host scheduler calls GET /api/cron/lifecycle
+  // (Vercel Cron today via vercel.json; any other host's cron works the same way). For local dev and
+  // self-hosted long-running servers, set LIFECYCLE_LOCAL_INTERVAL_MS (e.g. 60000) to run it in-process.
+  // Defaults to 60s in development, off otherwise. Set to 0 to disable.
+  if (process.env.NEXT_RUNTIME === 'nodejs') {
+    const raw = process.env.LIFECYCLE_LOCAL_INTERVAL_MS;
+    const parsed = raw !== undefined && raw !== '' ? Number(raw) : NaN;
+    const intervalMs = Number.isFinite(parsed)
+      ? parsed
+      : process.env.NODE_ENV === 'development'
+        ? 60_000
+        : 0;
+    if (intervalMs >= 5_000) {
+      const jitterMs = 10_000 + Math.floor(Math.random() * 5_000);
+      setTimeout(() => {
+        const run = async () => {
+          try {
+            const { runLifecycleCycle } = await import('@/lib/services/tournament/lifecycle/run-lifecycle-cycle');
+            await runLifecycleCycle();
+          } catch (_) {
+            // runLifecycleCycle never throws; import failures are non-fatal here.
+          }
+        };
         void run();
-      }, intervalMs);
-    }, jitterMs);
+        setInterval(() => {
+          void run();
+        }, intervalMs);
+      }, jitterMs);
+    }
   }
 
   if (process.env.NODE_ENV === 'development' && process.env.NEXT_RUNTIME === 'nodejs') {
@@ -184,12 +167,12 @@ export async function register() {
     const base = `http://127.0.0.1:${port}`;
     // Schedule warmup after the server is listening (register completes before server starts).
     setTimeout(() => {
-      // Keep warmups via HTTP API calls (Platform + game backend are separate apps/environments).
-      // Consolidate warmups into a single fan-out route to reduce request spam.
+      // Compile player routes only. Shared slices are filled at startup; warmup does not
+      // request menu bootstrap. Platform Harbor owns module-route compile.
       fetch(
         `${base}/api/warmup?source=server_warmup&dummyAddress=${encodeURIComponent(
           WARMUP_DUMMY_ADDRESS
-        )}&limit=10&platform=1`
+        )}&limit=10`
       ).catch(() => {});
     }, 5000);
   }

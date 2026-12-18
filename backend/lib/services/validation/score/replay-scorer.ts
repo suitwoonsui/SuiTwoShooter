@@ -17,6 +17,7 @@ function isReplayEvent(e: unknown): e is ReplayEvent {
   if (t === 'enemy_kill') return 'enemyType' in e && typeof (e as { enemyType: unknown }).enemyType === 'number';
   if (t === 'boss_hit') return true;
   if (t === 'boss_kill') return 'tier' in e && typeof (e as { tier: unknown }).tier === 'number';
+  if (t === 'streak_break') return true;
   return false;
 }
 
@@ -55,14 +56,14 @@ export function computeScoreFromReplay(replay: ReplayPayload): ReplayComputedSco
         break;
       case 'enemy_kill':
         enemyTypes.push(Math.round(e.enemyType));
-        currentCoinStreak = 0;
         break;
       case 'boss_hit':
         bossHits++;
-        currentCoinStreak = 0;
         break;
       case 'boss_kill':
         bossTiers.push(Math.round(e.tier));
+        break;
+      case 'streak_break':
         currentCoinStreak = 0;
         break;
     }

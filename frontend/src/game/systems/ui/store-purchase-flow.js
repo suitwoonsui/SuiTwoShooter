@@ -5,7 +5,7 @@
 
 console.log('✅ [STORE PURCHASE FLOW] Store purchase flow module loaded');
 
-const STORE_CART_PURCHASE_BTN_IDLE_HTML = '<span class="btn-icon">💳</span> Purchase';
+const STORE_CART_PURCHASE_BTN_IDLE_HTML = '<span class="btn-icon">💳</span> Confirm purchase';
 
 function formatStorePurchaseErrorForUser(err) {
   const msg = err?.message || String(err);
@@ -157,7 +157,8 @@ async function proceedToPurchase() {
     
     // Check user's balance using consolidated utility
     let userBalance = 0;
-    const network = 'testnet'; // Store uses testnet
+    const network =
+      String(window.GAME_CONFIG?.NETWORK || '').trim().toLowerCase() === 'mainnet' ? 'mainnet' : 'testnet';
     
     if (!window.TokenBalanceUtils || typeof window.TokenBalanceUtils.fetchTokenBalance !== 'function') {
       throw new Error('Token balance utility not available');
@@ -337,27 +338,50 @@ async function proceedToPurchase() {
       priceAge: pricesTimestamp ? `${Math.round((Date.now() - pricesTimestamp) / 1000)}s` : 'N/A',
     });
     
-    const purchaseResponse = await fetch(`${API_BASE_URL}/store/purchase`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        playerAddress: walletAddress,
-        lines,
-        paymentToken: paymentToken,
-        badgeDiscount: badgeDiscount,  // Send badge discount to backend for validation
-        prices: prices,  // Send prices used by frontend (for consistency)
-        pricesTimestamp: pricesTimestamp  // Send timestamp of prices (for validation)
-      })
-    });
-    
-    if (!purchaseResponse.ok) {
-      const errorData = await purchaseResponse.json().catch(() => ({}));
-      throw new Error(errorData.error || `Purchase failed: ${purchaseResponse.status} ${purchaseResponse.statusText}`);
+    const purchaseBody = {
+      playerAddress: walletAddress,
+      lines,
+      paymentToken: paymentToken,
+      badgeDiscount: badgeDiscount,
+      prices: prices,
+      pricesTimestamp: pricesTimestamp,
+    };
+    const requestPurchase = async () => {
+      const purchaseResponse = await fetch(`${API_BASE_URL}/store/purchase`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(purchaseBody),
+      });
+      if (!purchaseResponse.ok) {
+        const errorData = await purchaseResponse.json().catch(() => ({}));
+        throw new Error(errorData.error || `Purchase failed: ${purchaseResponse.status} ${purchaseResponse.statusText}`);
+      }
+      return purchaseResponse.json();
+    };
+
+    let purchaseData = await requestPurchase();
+    for (let createAttempt = 0; purchaseData?.phase === 'create-holdings' && purchaseData.transaction && createAttempt < 3; createAttempt += 1) {
+      setStoreCartPurchaseButtonsLoading('<span class="btn-icon">⏳</span> Creating play wallet...');
+      if (!window.walletAPIInstance || !window.walletAPIInstance.isConnected()) {
+        throw new Error('Wallet not connected. Please connect your wallet.');
+      }
+      const storeSuiNetworkPrelude =
+        (typeof window.GAME_CONFIG?.NETWORK === 'string' && window.GAME_CONFIG.NETWORK.trim()) ||
+        (typeof window.WalletService !== 'undefined' && window.WalletService._network) ||
+        'testnet';
+      const preludeChain = storeSuiNetworkPrelude === 'mainnet' ? 'sui:mainnet' : 'sui:testnet';
+      const created = await window.walletAPIInstance.signAndExecuteTransaction(purchaseData.transaction, {
+        chain: preludeChain,
+      });
+      if (!created?.success) {
+        throw new Error(created?.error || 'Play wallet creation failed');
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+      purchaseData = await requestPurchase();
     }
-    
-    const purchaseData = await purchaseResponse.json();
+    if (purchaseData?.phase === 'create-holdings') {
+      throw new Error(purchaseData.message || 'Play wallet was created. Try the purchase again in a moment.');
+    }
     
     if (!purchaseData.success || !purchaseData.transaction) {
       throw new Error(purchaseData.error || 'Failed to build purchase transaction');
@@ -392,7 +416,7 @@ async function proceedToPurchase() {
     const storeSuiNetId = storeSuiNetwork === 'mainnet' ? 'mainnet' : 'testnet';
 
     const refreshStoreAndWalletBalances = async (reason) => {
-      if (!walletAddress) return;
+      if (!walletAddress) return false;
       try {
         if (window.TokenBalanceUtils?.invalidateTokenBalanceCache) {
           window.TokenBalanceUtils.invalidateTokenBalanceCache(walletAddress, storeSuiNetId, ['sui', 'mews', 'usdc']);
@@ -407,15 +431,52 @@ async function proceedToPurchase() {
           log.debug('STORE PURCHASE FLOW', 'Refreshing balances', { reason });
           await updateStoreBalance();
         }
+        return true;
       } catch (e) {
         log.warn('STORE PURCHASE FLOW', 'Post-purchase balance refresh failed', e);
+        return false;
       }
     };
 
-    const signResult = await window.walletAPIInstance.signAndExecuteTransaction(purchaseData.transaction, {
-      chain: storeSuiNetwork === 'mainnet' ? 'sui:mainnet' : 'sui:testnet',
-    });
-    
+    const storeChain = storeSuiNetwork === 'mainnet' ? 'sui:mainnet' : 'sui:testnet';
+    let signResult;
+
+    if (purchaseData.requiresExecutorCosign) {
+      if (typeof window.walletAPIInstance.signTransaction !== 'function') {
+        throw new Error(
+          'Store checkout requires wallet signTransaction (AppExecutor co-sign). Update your wallet or wallet API.'
+        );
+      }
+      const playerSigned = await window.walletAPIInstance.signTransaction(purchaseData.transaction, {
+        chain: storeChain,
+      });
+      const playerSignature =
+        typeof playerSigned === 'string'
+          ? playerSigned
+          : playerSigned?.signature || playerSigned?.bytes;
+      if (!playerSignature) {
+        throw new Error('Wallet did not return a player signature');
+      }
+      const executeResponse = await fetch(`${API_BASE_URL}/store/purchase/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transaction: purchaseData.transaction,
+          playerSignature,
+          playerAddress: walletAddress,
+        }),
+      });
+      const executeData = await executeResponse.json().catch(() => ({}));
+      if (!executeResponse.ok || !executeData?.success || !executeData?.digest) {
+        throw new Error(executeData.error || `Co-sign execute failed: ${executeResponse.status}`);
+      }
+      signResult = { success: true, digest: executeData.digest };
+    } else {
+      signResult = await window.walletAPIInstance.signAndExecuteTransaction(purchaseData.transaction, {
+        chain: storeChain,
+      });
+    }
+
     if (!signResult.success) {
       throw new Error(signResult.error || 'Transaction signing failed');
     }
@@ -466,33 +527,8 @@ async function proceedToPurchase() {
     // No separate /store/fulfill call.
     const fulfillmentResult = null;
 
-    // Step 4.5: Settlement (forward MEWS/USDC from platform wallet → game admin wallet).
-    // Paid fulfillment is routed on-chain through the platform inventory/settlement path; the game backend then settles to the app admin wallet.
-    let settlementResult = null;
-    if (confirmed && paymentToken !== 'SUI') {
-      try {
-        setStoreCartPurchaseButtonsLoading('<span class="btn-icon">⏳</span> Settling payment...');
-        const settleUrl = `${API_BASE_URL}/store/settle/${paymentDigest}`;
-        log.debug('STORE PURCHASE FLOW', 'Calling settlement endpoint', { settleUrl, paymentDigest, paymentToken });
-        const settleRes = await fetch(settleUrl, { method: 'POST' });
-        if (settleRes.ok) {
-          settlementResult = await settleRes.json().catch(() => null);
-          if (settlementResult?.success && settlementResult?.settled && settlementResult?.settleDigest) {
-            log.debug('STORE PURCHASE FLOW', 'Settlement completed', settlementResult);
-            if (typeof showToast === 'function') {
-              showToast(`Payment settled! Tx: ${String(settlementResult.settleDigest).slice(0, 8)}...`, 'success');
-            }
-          } else {
-            log.warn('STORE PURCHASE FLOW', 'Settlement returned but did not settle', settlementResult);
-          }
-        } else {
-          const err = await settleRes.json().catch(() => ({}));
-          log.warn('STORE PURCHASE FLOW', 'Settlement failed', { status: settleRes.status, error: err?.error || err?.message || 'Unknown error' });
-        }
-      } catch (e) {
-        log.warn('STORE PURCHASE FLOW', 'Settlement request errored', e);
-      }
-    }
+    // Checkout PTB funds the wallet bag. There is no second settlement transaction.
+    const settlementResult = null;
 
     // Step 4.6: Platform terminal store fee (game admin pays platform, separate tx).
     // Player should not pay platform fee in the player-signed purchase PTB.
@@ -553,10 +589,13 @@ async function proceedToPurchase() {
     // Non-balance items (consumables/levels) should refresh inventory.
     const offerIds = Array.isArray(lines) ? lines.map((l) => l?.offerId) : [];
     const balanceOnly = offerIds.length > 0 && offerIds.every((id) => isBalanceOnlyOfferId(id));
+    const creditOffer = offerIds.some((id) => offerGrantsCredits(id));
+    const ticketOffer = offerIds.some((id) => offerGrantsTickets(id));
+    const balanceGrant = creditOffer || ticketOffer;
     if (walletAddress && window.PlayerInventoryCache?.refreshAfterRewardBackground) {
       window.PlayerInventoryCache.refreshAfterRewardBackground(walletAddress, {
         inventory: !balanceOnly,
-        gamePass: true,
+        gamePass: !balanceGrant,
       });
     } else {
       if (walletAddress && window.PlayerInventoryCache) {
@@ -579,13 +618,31 @@ async function proceedToPurchase() {
       }
     }
     
-    // Second pass: confirmation + inventory delay — invalidate cache again and sync wallet header.
-    await refreshStoreAndWalletBalances('after_confirm');
-
     if (typeof updateStoreUI === 'function') {
       await updateStoreUI();
     }
-    
+
+    if (confirmed && balanceGrant && walletAddress && window.GamePassDisplay?.refreshAfterPurchase) {
+      const updated = await window.GamePassDisplay.refreshAfterPurchase(walletAddress, {
+        credits: creditOffer,
+        tickets: ticketOffer,
+        addCredits: creditOffer ? grantedBalanceAmount(lines, 'credits') : 0,
+        addTickets: ticketOffer ? grantedBalanceAmount(lines, 'tickets') : 0,
+      });
+      if (!updated || updated.ok !== true) {
+        throw new Error('the chain write succeeded but the stored copy was not updated');
+      }
+    }
+    if (confirmed && !balanceOnly && walletAddress && window.PlayerInventoryCache) {
+      await window.PlayerInventoryCache.fetchPlayerInventoryAndCache(walletAddress, { forceRefresh: true });
+    }
+    if (confirmed) {
+      const balancesStored = await refreshStoreAndWalletBalances('after_confirm');
+      if (!balancesStored) {
+        throw new Error('the chain write succeeded but the stored copy was not updated');
+      }
+    }
+
     // Show success message
     const successMsg = confirmed
       ? `Purchase confirmed! Tx: ${paymentDigest.slice(0, 8)}...`
@@ -630,6 +687,50 @@ async function proceedToPurchase() {
       });
     }
   }
+}
+
+function offerLineBaseKeys(offerId) {
+  const id = String(offerId || '').trim();
+  const state = typeof getStoreState === 'function' ? getStoreState() : null;
+  const offers = state?.storeOffers && typeof state.storeOffers === 'object' ? state.storeOffers : null;
+  const offer = offers ? offers[id] || offers[id.toLowerCase()] : null;
+  const lines = offer?.bundleLines || offer?.bundle_lines;
+  if (!Array.isArray(lines)) return [];
+  return lines
+    .map((line) => String(line?.balanceKey ?? line?.balance_key ?? '').trim().toLowerCase().split(':')[0])
+    .filter(Boolean);
+}
+
+function grantedBalanceAmount(cartLines, kind) {
+  const offers = typeof getStoreState === 'function' ? getStoreState()?.storeOffers : null;
+  if (!offers || !Array.isArray(cartLines)) return 0;
+  let total = 0;
+  for (const cartLine of cartLines) {
+    const offerId = cartLine?.offerId;
+    const bought = Number(cartLine?.quantity ?? 1) || 1;
+    const offer = offers[offerId] || offers[String(offerId || '').toLowerCase()];
+    const bundle = offer?.bundleLines || offer?.bundle_lines || [];
+    for (const line of bundle) {
+      const key = String(line?.balanceKey ?? line?.balance_key ?? '').trim().toLowerCase().split(':')[0];
+      if (key !== kind) continue;
+      total += (Number(line.amount ?? line.quantity ?? line.count ?? 0) || 0) * bought;
+    }
+  }
+  return total;
+}
+
+function offerGrantsCredits(offerId) {
+  const id = String(offerId || '').trim().toLowerCase();
+  if (!id) return false;
+  if (id === 'credits' || id.startsWith('credit_pack_') || id.startsWith('credit_bundle_')) return true;
+  return offerLineBaseKeys(offerId).includes('credits');
+}
+
+function offerGrantsTickets(offerId) {
+  const id = String(offerId || '').trim().toLowerCase();
+  if (!id) return false;
+  if (id === 'tickets' || id.startsWith('ticket_pack_') || id.startsWith('ticket_bundle_')) return true;
+  return offerLineBaseKeys(offerId).includes('tickets');
 }
 
 function isBalanceOnlyOfferId(offerId) {

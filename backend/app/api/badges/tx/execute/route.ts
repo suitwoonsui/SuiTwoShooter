@@ -47,7 +47,10 @@ export const POST = withApiHandler(
       const badgeRow = await badgeService.getBadge(playerAddress);
       const tier = badgeRow && Number.isFinite(badgeRow.tier) ? badgeRow.tier : null;
       if (tier !== null) {
-        const repaired = await ensureInsigniaTierMatchesBadge(playerAddress, tier, options);
+        const repaired = await ensureInsigniaTierMatchesBadge(playerAddress, tier, {
+          ...options,
+          ...(badgeRow?.badgeId ? { badgeObjectId: badgeRow.badgeId } : {}),
+        });
         PlatformLogger.info('Badge tx execute: insignia sync attempted', {
           playerAddress,
           tier,

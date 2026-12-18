@@ -13,6 +13,7 @@ import {
   buildBadgeGameFeePurchaseTransaction,
   getBadgeMintGameFeeUsdCents,
 } from '@/lib/services/badge/payment/badge-game-fee';
+import { getBadgeService } from '@/lib/services/badge/core/badge-service';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -35,6 +36,13 @@ export const POST = withApiHandler(
       );
     }
     PlatformValidators.validateAddress(playerAddress);
+
+    if (!(await getBadgeService().hasRecordedGame(playerAddress))) {
+      throw new PlatformError(
+        PlatformErrorCode.INVALID_INPUT,
+        'Play a game before minting a badge'
+      );
+    }
 
     const feeUsdCents = await getBadgeMintGameFeeUsdCents();
     if (feeUsdCents <= 0) {

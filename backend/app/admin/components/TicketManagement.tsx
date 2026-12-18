@@ -38,6 +38,8 @@ export function TicketManagement({
   // Wallet ticket data cache (address -> ticket data)
   const [walletTicketData, setWalletTicketData] = useState<Record<string, {
     ticketInfo: TicketInfo[] | null;
+    ticketCount?: number;
+    credits?: number;
     loading: boolean;
     error: string | null;
   }>>({});
@@ -55,6 +57,7 @@ export function TicketManagement({
 
   // Ticket lookup by ID (for manual lookup)
   const [lookupTicketId, setLookupTicketId] = useState<string>('');
+  const [lookupPlayerAddress, setLookupPlayerAddress] = useState<string>('');
   const [lookupTicketInfo, setLookupTicketInfo] = useState<TicketInfo[] | null>(null);
   const [loadingLookupTicketInfo, setLoadingLookupTicketInfo] = useState(false);
 
@@ -83,13 +86,24 @@ export function TicketManagement({
         body: JSON.stringify({ playerAddress: address }),
       });
       const infoData = await infoResponse.json();
+      const ticketInfo = Array.isArray(infoData.tickets)
+        ? infoData.tickets
+            .map((t: { ticketId?: number; unitId?: number; valuePaidUsdCents?: number; purchasedAt?: number }) => ({
+              ticketId: Number(t.ticketId ?? t.unitId ?? 0),
+              valuePaidUsdCents: Number(t.valuePaidUsdCents ?? 0),
+              purchasedAt: Number(t.purchasedAt ?? 0),
+            }))
+            .filter((t: TicketInfo) => t.ticketId > 0)
+        : [];
 
       setWalletTicketData(prev => ({
         ...prev,
         [address]: {
-          ticketInfo: infoData.success ? (infoData.tickets || []) : null,
+          ticketInfo,
+          ticketCount: ticketInfo.length,
+          credits: typeof infoData.credits === 'number' ? infoData.credits : undefined,
           loading: false,
-          error: null
+          error: infoData.success ? null : (infoData.error || 'Failed to read tickets'),
         }
       }));
     } catch (error) {
@@ -225,8 +239,8 @@ export function TicketManagement({
 
   // Load ticket info by ticket ID (for manual lookup)
   const handleLookupTicketById = async () => {
-    if (!lookupTicketId.trim()) {
-      alert('Please enter a ticket ID');
+    if (!lookupPlayerAddress.trim().startsWith('0x') || !lookupTicketId.trim()) {
+      alert('Enter the player wallet and the ticket unit id. Tickets live on that wallet’s bag.');
       return;
     }
 
@@ -237,12 +251,16 @@ export function TicketManagement({
       const response = await fetch(getApiUrl('api/admin/tournaments/ticket-info'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticketId: parseInt(lookupTicketId) }),
+        body: JSON.stringify({ playerAddress: lookupPlayerAddress.trim(), ticketId: parseInt(lookupTicketId, 10) }),
       });
 
       const data = await response.json();
       if (data.success) {
-        setLookupTicketInfo(data.tickets || []);
+        const id = parseInt(lookupTicketId, 10);
+        const tickets = (Array.isArray(data.tickets) ? data.tickets : []).filter(
+          (t: TicketInfo) => Number(t.ticketId) === id
+        );
+        setLookupTicketInfo(tickets);
       } else {
         alert(data.error || 'Failed to load ticket info');
       }
@@ -289,7 +307,7 @@ export function TicketManagement({
           onToggleExpansion={toggleWalletExpansion}
           getWalletData={(address) => walletTicketData[address] || { ticketInfo: null, loading: false, error: null }}
           renderWalletContent={(address, isExpanded, walletData) => {
-            const data = walletData as { ticketInfo: TicketInfo[] | null; loading: boolean; error: string | null };
+            const data = walletData as { ticketInfo: TicketInfo[] | null; ticketCount?: number; credits?: number; loading: boolean; error: string | null };
 
             if (data.loading) {
               return <div style={{ color: styles.textSecondary }}>Loading ticket data...</div>;
@@ -302,6 +320,10 @@ export function TicketManagement({
             return (
               <div>
                 {/* Ticket Info */}
+                <div style={{ marginBottom: '1rem', color: styles.text }}>
+                  <div>Tickets: <strong>{data.ticketInfo?.length ?? 0}</strong></div>
+                  {typeof data.credits === 'number' && <div>Credits: <strong>{data.credits}</strong></div>}
+                </div>
                 {data.ticketInfo && data.ticketInfo.length > 0 && (
                   <div>
                     <h4 style={{ marginBottom: '0.5rem', color: styles.text }}>Ticket Details ({data.ticketInfo.length} tickets)</h4>
@@ -517,13 +539,32 @@ export function TicketManagement({
       <div style={{ marginTop: '2rem', padding: '1rem', backgroundColor: styles.bgTertiary, borderRadius: '4px', border: `1px solid ${styles.border}` }}>
         <h3 style={{ marginBottom: '1rem', color: styles.text, fontSize: '1.2rem' }}>🔍 Lookup Ticket by ID</h3>
         <p style={{ marginBottom: '1rem', fontSize: '0.9rem', color: styles.textSecondary }}>
-          Find ticket information by ticket ID (useful when you only have the ticket ID).
+          Each ticket is a unit on a player bag. Enter that wallet and the unit id.
         </p>
         
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '1rem', alignItems: 'end', marginBottom: '1rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '1rem', alignItems: 'end', marginBottom: '1rem' }}>
           <div>
             <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
-              Ticket ID:
+              Player wallet:
+            </label>
+            <input
+              type="text"
+              value={lookupPlayerAddress}
+              onChange={(e) => setLookupPlayerAddress(e.target.value)}
+              placeholder="0x..."
+              style={{
+                width: '100%',
+                padding: '0.5rem',
+                border: `1px solid ${styles.border}`,
+                borderRadius: '4px',
+                backgroundColor: styles.inputBg,
+                color: styles.text,
+              }}
+            />
+          </div>
+          <div>
+            <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold', color: styles.text }}>
+              Ticket unit id:
             </label>
             <input
               type="text"
@@ -543,14 +584,14 @@ export function TicketManagement({
           <button
             type="button"
             onClick={handleLookupTicketById}
-            disabled={loadingLookupTicketInfo || !lookupTicketId.trim()}
+            disabled={loadingLookupTicketInfo || !lookupTicketId.trim() || !lookupPlayerAddress.trim().startsWith('0x')}
             style={{
               padding: '0.5rem 1rem',
-              backgroundColor: loadingLookupTicketInfo || !lookupTicketId.trim() ? styles.buttonDisabled : styles.buttonPrimary,
+              backgroundColor: loadingLookupTicketInfo || !lookupTicketId.trim() || !lookupPlayerAddress.trim().startsWith('0x') ? styles.buttonDisabled : styles.buttonPrimary,
               color: 'white',
               border: 'none',
               borderRadius: '4px',
-              cursor: loadingLookupTicketInfo || !lookupTicketId.trim() ? 'not-allowed' : 'pointer',
+              cursor: loadingLookupTicketInfo || !lookupTicketId.trim() || !lookupPlayerAddress.trim().startsWith('0x') ? 'not-allowed' : 'pointer',
               fontWeight: 'bold',
             }}
           >

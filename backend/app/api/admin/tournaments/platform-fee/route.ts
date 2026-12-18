@@ -33,8 +33,8 @@ export const GET = withApiHandler(async () => {
   let tokenPrices:
     | {
         SUI: number;
-        MEWS: number;
         USDC: number;
+        MEWS?: number;
       }
     | undefined;
 
@@ -46,8 +46,8 @@ export const GET = withApiHandler(async () => {
     vaultCreationFeeUsdCentsEstimate = Math.round(vaultFeeSui * prices.prices.sui * 100);
     tokenPrices = {
       SUI: prices.prices.sui,
-      MEWS: prices.prices.mews,
       USDC: prices.prices.usdc,
+      ...(typeof prices.prices.mews === 'number' && prices.prices.mews > 0 ? { MEWS: prices.prices.mews } : {}),
     };
   }
 

@@ -25,24 +25,47 @@ function readU64(buf: Uint8Array): number {
   return Number(buf[0]! | (buf[1]! << 8) | (buf[2]! << 16) | (buf[3]! << 24)) + Number(buf[4]! | (buf[5]! << 8) | (buf[6]! << 16) | (buf[7]! << 24)) * 0x1_0000_0000;
 }
 
-const SESSION_CREATED_EVENT_TYPE = 'SessionCreated';
-
-function parseSessionIdFromEvents(events: unknown): number | null {
-  const arr = events as Array<{ type?: string; parsedJson?: Record<string, unknown> }> | undefined;
-  if (!Array.isArray(arr)) return null;
-  for (const ev of arr) {
-    if (!ev?.type?.endsWith(SESSION_CREATED_EVENT_TYPE)) continue;
-    const sessionId = ev.parsedJson?.session_id;
-    if (typeof sessionId === 'number' && Number.isInteger(sessionId) && sessionId >= 0) return sessionId;
-    if (typeof sessionId === 'string') {
-      const n = Number(sessionId);
-      if (Number.isInteger(n) && n >= 0) return n;
-    }
+function readSessionId(parsed: Record<string, unknown> | undefined): number | null {
+  const sessionId = parsed?.session_id ?? parsed?.sessionId;
+  if (typeof sessionId === 'number' && Number.isInteger(sessionId) && sessionId >= 0) return sessionId;
+  if (typeof sessionId === 'string' && /^\d+$/.test(sessionId.trim())) {
+    const n = Number(sessionId);
+    if (Number.isInteger(n) && n >= 0) return n;
   }
   return null;
 }
 
-function parseSessionIdFromResult(effects: unknown, topLevelResults: unknown, events: unknown): number | null {
+/** SessionCreated and SessionCreatedV2. Sonar often omits `type` and still sends module + parsedJson. */
+function isAnchorSessionCreatedEvent(ev: {
+  type?: string;
+  transactionModule?: string;
+  parsedJson?: Record<string, unknown>;
+}): boolean {
+  const type = typeof ev.type === 'string' ? ev.type : '';
+  if (type.endsWith('SessionCreated') || type.endsWith('SessionCreatedV2')) return true;
+  const moduleName = String(ev.transactionModule ?? '');
+  const parsed = ev.parsedJson;
+  if (moduleName !== 'anchor' || !parsed || typeof parsed !== 'object') return false;
+  if ('claim_id' in parsed || 'claimId' in parsed) return false;
+  return 'session_id' in parsed || 'sessionId' in parsed;
+}
+
+function parseSessionIdFromEvents(events: unknown): number | null {
+  const arr = events as Array<{
+    type?: string;
+    transactionModule?: string;
+    parsedJson?: Record<string, unknown>;
+  }> | undefined;
+  if (!Array.isArray(arr)) return null;
+  for (const ev of arr) {
+    if (!ev || !isAnchorSessionCreatedEvent(ev)) continue;
+    const sessionId = readSessionId(ev.parsedJson);
+    if (sessionId != null) return sessionId;
+  }
+  return null;
+}
+
+export function parseAnchorCreatedSessionId(effects: unknown, topLevelResults: unknown, events: unknown): number | null {
   const tryResults = (results: unknown): number | null => {
     const arr = results as Array<{ returnValues?: Array<[number[] | Uint8Array, string]> }> | undefined;
     if (!Array.isArray(arr) || arr.length === 0) return null;
@@ -127,7 +150,7 @@ async function createClaimsSession(): Promise<number> {
     {}
   );
   if (!execRes.success) throw new Error(execRes.error ?? 'Failed to execute create_session transaction');
-  const sessionId = parseSessionIdFromResult(execRes.effects, execRes.results, execRes.events);
+  const sessionId = parseAnchorCreatedSessionId(execRes.effects, execRes.results, execRes.events);
   if (sessionId == null || sessionId < 0) {
     throw new Error('Anchor session was created but sessionId could not be read from transaction result or SessionCreated event.');
   }

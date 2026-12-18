@@ -19,6 +19,15 @@ import {
 } from '@/lib/services/platform/client/platform-client';
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000000000000000000000000000';
+const WARM_SLOT = '__shooterPlayerWarmInFlight';
+
+function warmInFlight(): Map<string, Promise<Record<string, unknown>>> {
+  const slot = globalThis as typeof globalThis & {
+    [WARM_SLOT]?: Map<string, Promise<Record<string, unknown>>>;
+  };
+  if (!slot[WARM_SLOT]) slot[WARM_SLOT] = new Map();
+  return slot[WARM_SLOT];
+}
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -39,36 +48,56 @@ export const GET = withApiHandler(
 
     PlatformValidators.validateAddress(address);
 
-    if (refresh) {
-      invalidatePlayerStatsCacheForAddress(address);
-      invalidatePlayerGamePassCacheForAddress(address);
+    const key = `${address.toLowerCase()}|${refresh ? '1' : '0'}`;
+    const inflight = warmInFlight();
+    const existing = inflight.get(key);
+    if (existing) return existing;
+
+    const load = (async () => {
+      if (refresh) {
+        invalidatePlayerStatsCacheForAddress(address);
+        invalidatePlayerGamePassCacheForAddress(address);
+      }
+
+      const platformOptions = buildPlatformCallOptions(request, undefined);
+      const { getTournamentService } = await import('@/lib/services/tournament/core/tournament-service');
+
+      const started = Date.now();
+      const [stats, gamePass, entered] = await Promise.all([
+        platformGameScoreClient.getPlayerStats(address, platformOptions),
+        platformGamePassClient.getGamePassStatus(address, platformOptions),
+        getTournamentService()
+          .refreshPlayerEnteredTournaments(address, platformOptions)
+          .then((rows) => ({ success: true as const, count: rows.length }))
+          .catch(() => ({ success: false as const, count: 0 })),
+      ]);
+
+      PlatformLogger.debug('[PLAYER WARM] Session caches populated', {
+        address: `${address.slice(0, 10)}…`,
+        statsOk: stats.success,
+        gamePassOk: gamePass.success,
+        enteredOk: entered.success,
+        enteredCount: entered.count,
+        refresh,
+        elapsedMs: Date.now() - started,
+      });
+
+      return {
+        success: true,
+        warmed: true,
+        refresh,
+        stats: { success: stats.success },
+        gamePass: { success: gamePass.success },
+        warmedAt: Date.now(),
+      };
+    })();
+
+    inflight.set(key, load);
+    try {
+      return await load;
+    } finally {
+      if (inflight.get(key) === load) inflight.delete(key);
     }
-
-    const platformOptions = buildPlatformCallOptions(request, undefined);
-    const contract = url.searchParams.get('contract') || 'new';
-
-    const started = Date.now();
-    const [stats, gamePass] = await Promise.all([
-      platformGameScoreClient.getPlayerStats(address, platformOptions),
-      platformGamePassClient.getGamePassStatus(address, { ...platformOptions, contract }),
-    ]);
-
-    PlatformLogger.debug('[PLAYER WARM] Session caches populated', {
-      address: `${address.slice(0, 10)}…`,
-      statsOk: stats.success,
-      gamePassOk: gamePass.success,
-      refresh,
-      elapsedMs: Date.now() - started,
-    });
-
-    return {
-      success: true,
-      warmed: true,
-      refresh,
-      stats: { success: stats.success },
-      gamePass: { success: gamePass.success },
-      warmedAt: Date.now(),
-    };
   },
   { logRequest: false }
 );

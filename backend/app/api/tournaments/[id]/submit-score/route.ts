@@ -1,6 +1,6 @@
 // ==========================================
 // Tournament Score Submission API Route
-// Admin wallet signs and pays gas fees
+// The app executor signs and records the score for the session owner.
 // Tournament games do NOT increment total_games
 // ==========================================
 
@@ -15,12 +15,15 @@ import { validateScoreData, type ScoreDataForValidation } from '@/lib/services/v
 import { computeScoreFromReplay } from '@/lib/services/validation/score/replay-scorer';
 import type { ReplayPayload } from '@/lib/services/validation/score/replay-schema';
 import { guardScoreSubmit, recordScoreSubmit } from '@/lib/services/validation/score/score-submit-guard';
+import { patchStoredTournament } from '@/lib/cache/public-nonuser-data-cache';
+import { rememberTournamentScore } from '@/lib/cache/tournament-board-store';
 import {
   buildBatchViaChannel,
   platformEventsClient,
   platformTxClient,
   buildPlatformCallOptions,
   getCorridorCapabilityObjectIdFromEnv,
+  getAppExecutorCapObjectIdFromEnv,
 } from '@/lib/services/platform/client/platform-client';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { getTournamentGracePeriodMs } from '@/lib/services/tournament/tournament-settings';
@@ -94,11 +97,11 @@ export const POST = withApiHandler(
       sessionId === null ||
       typeof sessionId !== 'number' ||
       Number.isNaN(sessionId) ||
-      sessionId < 1
+      sessionId < 0
     ) {
       throw new PlatformError(
         PlatformErrorCode.INVALID_ADDRESS,
-        'sessionId is required and must be a positive Anchor session ID. Create a session when starting the tournament via POST /api/tournaments/create-anchor-session; if that fails, do not start the game.'
+        'sessionId is required and must be an Anchor session ID (0 or greater). Create a session when starting the tournament via POST /api/tournaments/create-anchor-session; if that fails, do not start the game.'
       );
     }
 
@@ -196,7 +199,7 @@ export const POST = withApiHandler(
     const gracePeriodEnd = tournament.endTime + graceMs;
 
     if (now > gracePeriodEnd) {
-      // Grace period ended. Distribution is handled by Tide or admin (vault path only).
+      // Grace period ended. Distribution is handled by the lifecycle cycle or admin (vault path only).
       throw new PlatformError(
         PlatformErrorCode.INVALID_ADDRESS,
         'Tournament has ended and grace period has expired. Score submission is no longer available.'
@@ -286,11 +289,19 @@ export const POST = withApiHandler(
     const categoryValue = scoreData[categoryValueMap[tournament.category]];
 
     const corridorCap = getCorridorCapabilityObjectIdFromEnv();
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId.startsWith('0x')) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'APP_EXECUTOR_CAP_OBJECT_ID is required for tournament score submit (CorridorCapV2 cannot use the legacy submit path).'
+      );
+    }
     const adminWallet = getAdminWalletService();
     const gasOwnerAddress = adminWallet.getAddress();
     const platformOptions = buildPlatformCallOptions(request, body);
 
-    // Game-level semantics:
+    // Game-level semantics (E26 replace + app skip-if-not-better):
+    // - Station overwrite is replace; this route decides whether a write is "better."
     // - Do NOT overwrite a player's tournament submission unless the category value is higher.
     // - Do NOT overwrite playerName once set.
     // - For all numeric stats, keep max(existing, new) so a later run can't decrease fields.
@@ -298,9 +309,16 @@ export const POST = withApiHandler(
       tournamentObjectId,
       platformOptions
     );
+    const padAddr = (raw: string) => {
+      let hex = raw.trim().toLowerCase();
+      if (hex.startsWith('0x')) hex = hex.slice(2);
+      if (!hex || hex.length > 64 || !/^[0-9a-f]+$/.test(hex)) return '';
+      return `0x${hex.padStart(64, '0')}`;
+    };
+    const playerKey = padAddr(playerAddress);
     const existing = submissionsRes.success && Array.isArray(submissionsRes.submissions)
       ? submissionsRes.submissions.find(
-          (s) => String(s.participant || '').toLowerCase() === playerAddress.toLowerCase()
+          (s) => padAddr(String(s.participant || '')) === playerKey
         )
       : undefined;
     const existingData = (existing?.submissionData && typeof existing.submissionData === 'object')
@@ -312,7 +330,9 @@ export const POST = withApiHandler(
       : Number(existingValueRaw ?? 0) || 0;
     const existingName = typeof existingData['playerName'] === 'string' ? String(existingData['playerName']) : '';
 
-    if (existing && categoryValue <= existingCategoryValue) {
+    const incomingName = typeof playerName === 'string' ? playerName.trim() : '';
+    const nameUpgrade = incomingName.length > 0 && existingName.trim().length === 0;
+    if (existing && (categoryValue < existingCategoryValue || (categoryValue === existingCategoryValue && !nameUpgrade))) {
       PlatformLogger.info('🏆 [TOURNAMENT SCORE API] Skipping submit: not a new high score for this tournament', {
         requestId,
         sessionId,
@@ -342,6 +362,10 @@ export const POST = withApiHandler(
       score: Math.max(Number(existingData['score'] ?? 0) || 0, scoreData.score),
       distance: Math.max(Number(existingData['distance'] ?? 0) || 0, scoreData.distance),
       coins: Math.max(Number(existingData['coins'] ?? 0) || 0, scoreData.coins),
+      longestCoinStreak: Math.max(
+        Number(existingData['longestCoinStreak'] ?? 0) || 0,
+        scoreData.longestCoinStreak
+      ),
       bossesDefeated: Math.max(Number(existingData['bossesDefeated'] ?? 0) || 0, scoreData.bossesDefeated),
       enemiesDefeated: Math.max(Number(existingData['enemiesDefeated'] ?? 0) || 0, scoreData.enemiesDefeated),
       // Only set name once (first non-empty wins).
@@ -356,6 +380,7 @@ export const POST = withApiHandler(
       category: tournament.category,
       categoryValue,
       claimType: 'tournament_score',
+      appExecutorCapPrefix: appExecutorCapObjectId.slice(0, 14),
       corridorCapabilityPrefix: typeof corridorCap === 'string' ? corridorCap.slice(0, 14) : null,
       gasOwnerAddress: gasOwnerAddress,
     });
@@ -371,7 +396,7 @@ export const POST = withApiHandler(
               playerAddress,
               claimType: 'tournament_score',
               submission,
-              corridorCapabilityObjectId: corridorCap,
+              appExecutorCapObjectId,
               gasOwnerAddress,
             },
           },
@@ -420,11 +445,6 @@ export const POST = withApiHandler(
 
     if (!execRes.success) {
       const errStr = String(execRes.error ?? '');
-      const errLower = errStr.toLowerCase();
-      const looksLikeDynamicFieldAddAbort =
-        errLower.includes('identifier("dynamic_field")') &&
-        errLower.includes('function_name: some("add")') &&
-        errLower.includes(' in command');
       PlatformLogger.error('🏆 [TOURNAMENT SCORE API] Channel execute failed', {
         requestId,
         sessionId,
@@ -432,7 +452,6 @@ export const POST = withApiHandler(
         playerAddress,
         errorLength: errStr.length,
         errorPrefix: errStr.slice(0, 800),
-        looksLikeDynamicFieldAddAbort,
       });
       throw new PlatformError(
         PlatformErrorCode.TRANSACTION_FAILED,
@@ -440,7 +459,17 @@ export const POST = withApiHandler(
       );
     }
 
+    patchStoredTournament(tournamentObjectId, (row) => ({
+      ...row,
+      submissionCount: Number(row.submissionCount ?? 0) + 1,
+    }));
     recordScoreSubmit(playerAddress);
+    const recorded = rememberTournamentScore(tournamentObjectId, playerAddress, categoryValue);
+    const tournamentScore = {
+      objectId: tournamentObjectId,
+      score: recorded.value,
+      rank: recorded.rank,
+    };
 
     PlatformLogger.info('🏆 [TOURNAMENT SCORE API] Tournament score submitted via Channel', {
       requestId,
@@ -452,19 +481,17 @@ export const POST = withApiHandler(
       categoryValue,
     });
 
-    // Note: Tournament games do NOT trigger badge operations
-    // Tournament games do NOT increment total_games
-
     return {
       success: true,
       digest: execRes.digest,
       playerAddress,
       gasPaidBy: 'admin_wallet',
-      message: 'Tournament score submitted successfully. Admin wallet paid gas fees.',
+      message: 'Tournament score submitted successfully.',
       tournamentId: tournament.tournamentId,
       tournamentName: tournament.name,
       category: tournament.category,
       categoryValue,
+      playerCopy: { tournamentScore },
     };
   },
   {

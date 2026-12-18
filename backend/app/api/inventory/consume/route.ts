@@ -1,8 +1,7 @@
 // ==========================================
 // Inventory Consume API Route
-// Consumes items from player inventory (admin wallet signs).
-// Build via Channel batch (reservoir-consume-items), sign and submit via Channel.
-// Inventory is separated from Store: use this for mid-game consumables (e.g. slow_time, destroy_all).
+// Consumes items from player reservoir holdings. The app wallet signs.
+// Build via Channel batch (reservoir-v2-consume-fungible-batch), sign and submit via Channel.
 // ==========================================
 
 import { NextRequest } from 'next/server';
@@ -15,11 +14,13 @@ import {
   buildBatchViaChannel,
   platformTxClient,
   buildPlatformCallOptions,
-  getCorridorCapabilityObjectIdFromEnv,
+  getAppExecutorCapObjectIdFromEnv,
 } from '@/lib/services/platform/client/platform-client';
 import { getConfig } from '@/config/config';
-import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
+import { getReservoirExecutorWalletForCapOwner } from '@/lib/services/wallet/executor/reservoir-executor-wallet';
+import { readAppHoldings, resolveAppHoldingsObjectId } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { applyKnownHoldingsChange } from '@/lib/cache/commit-player-copy';
+import { holdingsUnitKey } from '@/lib/services/store/catalog/item-id';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -69,32 +70,50 @@ export const POST = withApiHandler(
       }
     }
 
-    const platformItems = items.map((item) => ({
-      itemKey: toDynamicProvisionKey(item.itemId),
-      level: item.level,
-      quantity: item.quantity,
-    }));
+    const appExecutorCapObjectId = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCapObjectId) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'APP_EXECUTOR_CAP_OBJECT_ID (or _TESTNET/_MAINNET) is required for inventory consume.'
+      );
+    }
 
-    const corridorCap = getCorridorCapabilityObjectIdFromEnv();
-    const adminWallet = getAdminWalletService();
-    const senderAddress = adminWallet.getAddress();
+    const executorWallet = await getReservoirExecutorWalletForCapOwner();
+    const gameWalletAddress = executorWallet.getAddress();
     const platformOptions = buildPlatformCallOptions(request, body);
+    await readAppHoldings(playerAddress, platformOptions);
 
-    PlatformLogger.info('Consuming items via Channel batch (reservoir-consume-items)', {
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress, platformOptions);
+    if (!holdingsObjectId) {
+      throw new PlatformError(PlatformErrorCode.CONFIG_INVALID, 'No app play wallet for this address.');
+    }
+
+    const nonce = `${Date.now()}`;
+    const lines = items.map((item, index) => {
+      const unitKey = holdingsUnitKey(item.itemId, item.level);
+      return {
+        unitKey,
+        amount: item.quantity,
+        actionRef: `inventory-consume:${unitKey}:${nonce}:${index}`,
+      };
+    });
+
+    PlatformLogger.info('Consuming items via Channel batch (reservoir-v2-consume-fungible-batch)', {
       playerAddress,
-      itemCount: platformItems.length,
+      itemCount: lines.length,
     });
 
     const batchRes = await buildBatchViaChannel(
       {
         operations: [
           {
-            operationId: 'reservoir-consume-items',
+            operationId: 'reservoir-v2-consume-fungible-batch',
             params: {
               playerAddress,
-              items: platformItems,
-              senderAddress,
-              corridorCapabilityObjectId: corridorCap,
+              lines,
+              holdingsObjectId,
+              gameWalletAddress,
+              appExecutorCapObjectId,
             },
           },
         ],
@@ -108,7 +127,7 @@ export const POST = withApiHandler(
     }
 
     const txBase64 = batchRes.transactions[0];
-    const signed = await adminWallet.getKeypair().signTransaction(Buffer.from(txBase64, 'base64'));
+    const signed = await executorWallet.getKeypair().signTransaction(Buffer.from(txBase64, 'base64'));
     const execRes = await platformTxClient.executeSigned(
       { transactionBytesBase64: txBase64, signature: signed.signature },
       platformOptions
@@ -128,6 +147,10 @@ export const POST = withApiHandler(
       itemCount: items.length,
     });
 
+    const playerCopy = applyKnownHoldingsChange(playerAddress, {
+      items: items.map((item) => ({ itemId: item.itemId, level: item.level, quantity: item.quantity })),
+    });
+
     return {
       success: true,
       digest: execRes.digest,
@@ -136,6 +159,7 @@ export const POST = withApiHandler(
       appId,
       gasPaidBy: 'admin_wallet',
       message: 'Items consumed successfully. Admin wallet paid gas fees.',
+      playerCopy,
     };
   },
   { logRequest: true }

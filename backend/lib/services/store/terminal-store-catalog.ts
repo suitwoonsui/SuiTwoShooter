@@ -15,6 +15,10 @@ export type StoreCatalogPayload = {
   offers: Record<string, unknown>;
   bundleAndPackSkus: unknown[];
   offerOrder: string[];
+  /** Unfiltered on-chain catalog order from Terminal; admin order UI prefers this over `offerOrder`. */
+  catalogOrder?: string[];
+  /** Full Provisions catalog from Terminal (`definitions`). Admin reads this; public GET strips it. */
+  definitions?: Record<string, unknown>;
   /** SHA-256 hex from Aqueduct Terminal (`terminalCatalogHashV1`); absent on older platform deploys. */
   catalogContentHash?: string;
   prices: {
@@ -25,19 +29,9 @@ export type StoreCatalogPayload = {
   timestamp: number;
 };
 
-const TERMINAL_STORE_CATALOG_TIMEOUT_MS = 30_000;
-const TERMINAL_STORE_CATALOG_RETRY_ON_TIMEOUT = 2;
-const REQUIRED_CORE_ITEM_IDS = new Set([
-  'extra_lives',
-  'force_field',
-  'orb_level',
-  'coin_tractor_beam',
-  'slow_time',
-  'destroy_all',
-  'boss_kill_shot',
-  'credits',
-  'tickets',
-]);
+/** Cold Next compile of platform `/api/terminal/store-catalog` often exceeds 30s. Do not stack retries — the abandoned fetch keeps running. */
+const TERMINAL_STORE_CATALOG_TIMEOUT_MS = 90_000;
+const TERMINAL_STORE_CATALOG_RETRY_ON_TIMEOUT = 0;
 
 function makeStoreCatalogTraceId(): string {
   return `sc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -157,6 +151,16 @@ function ensureCatalogOfferOrder(terminalRes: { offerOrder?: unknown }, payload:
   payload.offerOrder = buildFallbackOfferOrder(payload);
 }
 
+/** Public HTTP shape: drop internal prices + admin definitions. */
+export function toPublicStoreCatalogPayload(data: StoreCatalogPayload): Record<string, unknown> {
+  const full = withGuaranteedOfferOrder(data) as Record<string, unknown>;
+  const { prices: _omitPrices, definitions: _omitDefinitions, catalogOrder: _omitCatalogOrder, ...withoutInternal } = full;
+  void _omitCatalogOrder;
+  void _omitPrices;
+  void _omitDefinitions;
+  return withoutInternal;
+}
+
 export function withGuaranteedOfferOrder(data: StoreCatalogPayload): StoreCatalogPayload {
   const oo = Array.isArray(data.offerOrder) ? sanitizeOfferOrder(data.offerOrder) : [];
   if (oo.length > 0) {
@@ -166,84 +170,27 @@ export function withGuaranteedOfferOrder(data: StoreCatalogPayload): StoreCatalo
   return { ...data, offerOrder: filled };
 }
 
-function isCatalogCompleteEnough(payload: StoreCatalogPayload): boolean {
-  const items = Array.isArray(payload.items) ? payload.items : [];
-  const idSet = new Set(
-    items
-      .map((it: any) => String(it?.id || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-  for (const id of REQUIRED_CORE_ITEM_IDS) {
-    if (!idSet.has(id)) return false;
-  }
-
-  const multi = new Map<string, number>([
-    ['extra_lives', 3],
-    ['force_field', 3],
-    ['orb_level', 3],
-    ['coin_tractor_beam', 3],
-    ['slow_time', 3],
-  ]);
-  for (const [id, minLevels] of multi.entries()) {
-    const row = items.find((it: any) => String(it?.id || '').trim().toLowerCase() === id);
-    const n = Array.isArray((row as any)?.levels) ? (row as any).levels.length : 0;
-    if (n < minLevels) return false;
-  }
-
-  const offerKeys = new Set(Object.keys(payload.offers || {}));
-  if (!offerKeys.has('credits') || !offerKeys.has('tickets')) return false;
-
-  const ord = Array.isArray(payload.offerOrder) ? payload.offerOrder.length : 0;
-  if (ord === 0) return false;
-
+/**
+ * Catalog is "complete" when Terminal returned a well-formed payload.
+ * SKU membership is app-defined — empty items/offers is valid for apps with no store.
+ */
+export function isCatalogCompleteEnough(payload: StoreCatalogPayload): boolean {
+  if (!payload || payload.success !== true) return false;
+  if (!Array.isArray(payload.items)) return false;
+  if (!payload.offers || typeof payload.offers !== 'object') return false;
+  if (!Array.isArray(payload.offerOrder)) return false;
   return true;
 }
 
-function getCatalogCompletenessDiagnostics(payload: StoreCatalogPayload): {
+export function getCatalogCompletenessDiagnostics(payload: StoreCatalogPayload): {
   itemCount: number;
   offerCount: number;
-  hasSingles: { credits: boolean; tickets: boolean };
-  missingCoreIds: string[];
-  levelCounts: Record<string, number>;
-  underleveled: Array<{ id: string; expected: number; actual: number }>;
+  offerOrderCount: number;
 } {
-  const items = Array.isArray(payload.items) ? payload.items : [];
-  const itemCount = items.length;
-  const offerCount = offersKeyCount(payload.offers);
-  const idSet = new Set(
-    items.map((it: any) => String(it?.id || '').trim().toLowerCase()).filter(Boolean)
-  );
-  const missingCoreIds = Array.from(REQUIRED_CORE_ITEM_IDS).filter((id) => !idSet.has(id));
-
-  const expectedLevels = new Map<string, number>([
-    ['extra_lives', 3],
-    ['force_field', 3],
-    ['orb_level', 3],
-    ['coin_tractor_beam', 3],
-    ['slow_time', 3],
-  ]);
-
-  const levelCounts: Record<string, number> = {};
-  const underleveled: Array<{ id: string; expected: number; actual: number }> = [];
-  for (const [id, expected] of expectedLevels.entries()) {
-    const row = items.find((it: any) => String(it?.id || '').trim().toLowerCase() === id);
-    const actual = Array.isArray((row as any)?.levels) ? (row as any).levels.length : 0;
-    levelCounts[id] = actual;
-    if (actual < expected) underleveled.push({ id, expected, actual });
-  }
-
-  const hasSingles = {
-    credits: Object.prototype.hasOwnProperty.call(payload.offers || {}, 'credits'),
-    tickets: Object.prototype.hasOwnProperty.call(payload.offers || {}, 'tickets'),
-  };
-
   return {
-    itemCount,
-    offerCount,
-    hasSingles,
-    missingCoreIds,
-    levelCounts,
-    underleveled,
+    itemCount: Array.isArray(payload.items) ? payload.items.length : 0,
+    offerCount: offersKeyCount(payload.offers),
+    offerOrderCount: Array.isArray(payload.offerOrder) ? payload.offerOrder.length : 0,
   };
 }
 
@@ -324,6 +271,11 @@ async function fetchFreshStoreCatalog(): Promise<StoreCatalogPayload> {
   const catalogContentHash =
     typeof rawHash === 'string' && /^[a-f0-9]{64}$/i.test(rawHash.trim()) ? rawHash.trim().toLowerCase() : undefined;
 
+  const definitions =
+    terminalRes.definitions && typeof terminalRes.definitions === 'object' && !Array.isArray(terminalRes.definitions)
+      ? (terminalRes.definitions as Record<string, unknown>)
+      : undefined;
+
   const payload: StoreCatalogPayload = {
     success: true,
     catalogSource: 'terminal/store-catalog' as const,
@@ -332,6 +284,10 @@ async function fetchFreshStoreCatalog(): Promise<StoreCatalogPayload> {
     offers: terminalRes.offers && typeof terminalRes.offers === 'object' ? terminalRes.offers : {},
     bundleAndPackSkus: Array.isArray(terminalRes.bundleAndPackSkus) ? terminalRes.bundleAndPackSkus : [],
     offerOrder: [],
+    ...(Array.isArray(terminalRes.catalogOrder)
+      ? { catalogOrder: terminalRes.catalogOrder.map((s: unknown) => String(s ?? '').trim()).filter(Boolean) }
+      : {}),
+    ...(definitions ? { definitions } : {}),
     ...(catalogContentHash ? { catalogContentHash } : {}),
     prices: {
       sui: pricesResult.prices.sui,
@@ -366,12 +322,8 @@ async function fetchFreshStoreCatalog(): Promise<StoreCatalogPayload> {
 function catalogCompletenessScore(p: StoreCatalogPayload): number {
   const items = Array.isArray(p.items) ? p.items.length : 0;
   const offers = offersKeyCount(p.offers);
-  const singles =
-    Object.prototype.hasOwnProperty.call(p.offers || {}, 'credits') &&
-    Object.prototype.hasOwnProperty.call(p.offers || {}, 'tickets')
-      ? 1
-      : 0;
-  return items * 1000 + offers * 10 + singles;
+  const order = Array.isArray(p.offerOrder) ? p.offerOrder.length : 0;
+  return items * 1000 + offers * 10 + order;
 }
 
 /** Full completeness retry sequence — used as loader for public cache. */

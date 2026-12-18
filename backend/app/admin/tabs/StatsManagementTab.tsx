@@ -49,18 +49,13 @@ interface PlayerStats {
 
 export function StatsManagementTab({ isAdminWalletConnected, connectedAddress, adminAddress, styles }: StatsManagementTabProps) {
   
-  // Contract selection (new or old)
-  const [contractSelection, setContractSelection] = useState<'new' | 'old'>('new');
-  
   // Wallet stats cache (address -> stats data)
   const [walletStats, setWalletStats] = useState<Record<string, { stats: PlayerStats | null; loading: boolean; error: string | null }>>({});
 
   // Check if wallet has stats
   const checkWalletExists = async (address: string): Promise<boolean> => {
     try {
-      // Include contract selection in the API call
-      const contractParam = contractSelection;
-      const response = await fetch(getApiUrl(`api/stats/${address}?contract=${contractParam}`));
+      const response = await fetch(getApiUrl(`api/stats/${address}`));
       const data = await response.json();
       return response.ok && data.success;
     } catch {
@@ -75,7 +70,6 @@ export function StatsManagementTab({ isAdminWalletConnected, connectedAddress, a
     adminAddress,
     discoveryType: 'stats',
     checkWalletExists,
-    contract: contractSelection,
     onWalletsDiscovered: () => {
       setWalletStats({});
     },
@@ -92,16 +86,6 @@ export function StatsManagementTab({ isAdminWalletConnected, connectedAddress, a
   
   // Filter wallets based on search term (use hook's filteredWallets)
   const effectiveFilteredWallets = walletDiscovery.filteredWallets;
-
-  // Refresh all stats when contract selection changes
-  useEffect(() => {
-    if (effectiveDiscoveredWallets.length > 0) {
-      // Refresh stats for all discovered wallets when contract selection changes
-      effectiveDiscoveredWallets.forEach(address => {
-        refreshWalletStats(address);
-      });
-    }
-  }, [contractSelection]); // Only depend on contractSelection
 
   // Toggle wallet expansion with data loading
   const toggleWalletExpansion = (address: string) => {
@@ -120,16 +104,14 @@ export function StatsManagementTab({ isAdminWalletConnected, connectedAddress, a
     }));
 
     try {
-      // Include contract selection in the API call
-      const contractParam = contractSelection;
       const forceRefresh = Boolean(opts && opts.forceRefresh);
       const q = new URLSearchParams();
-      q.set('contract', contractParam);
       if (forceRefresh) {
         q.set('_refresh', '1');
         q.set('_t', String(Date.now()));
       }
-      const response = await fetch(getApiUrl(`api/stats/${address}?${q.toString()}`));
+      const qs = q.toString();
+      const response = await fetch(getApiUrl(`api/stats/${address}${qs ? `?${qs}` : ''}`));
       const data = await response.json();
 
       if (response.ok && data.success) {
@@ -211,9 +193,6 @@ export function StatsManagementTab({ isAdminWalletConnected, connectedAddress, a
         searchingWallet={walletDiscovery.searchingWallet}
         discoveringWallets={walletDiscovery.discoveringWallets}
         discoveredWalletsCount={effectiveDiscoveredWallets.length}
-        contractSelection={contractSelection}
-        setContractSelection={setContractSelection}
-        contractSelectionEnvVar="OLD_ACHIEVEMENT_REGISTRY_OBJECT_ID_TESTNET"
       />
 
       <WalletList

@@ -15,8 +15,6 @@ import { TabNavigation } from './components/TabNavigation';
 import { AdminStylesProvider } from './components/AdminStyles';
 import { ItemsTab } from './tabs/ItemsTab';
 import { BadgesTab } from './tabs/BadgesTab';
-import { InsigniaTab } from './tabs/InsigniaTab';
-import { MigrationTab } from './tabs/MigrationTab';
 import { TournamentsTab } from './tabs/TournamentsTab';
 import { MilestonesTab } from './tabs/MilestonesTab';
 import { VaultsTab } from './tabs/VaultsTab';
@@ -172,22 +170,10 @@ export default function AdminPage() {
           />
         )}
 
-        {activeTab === 'insignia' && (
-          <InsigniaTab
-            isAdminWalletConnected={isAdminWalletConnected}
-            connectedAddress={connectedAddress}
-            adminAddress={adminAddress}
-            styles={styles}
-          />
-        )}
-
         {activeTab === 'migration' && (
-          <MigrationTab
-            isAdminWalletConnected={isAdminWalletConnected}
-            connectedAddress={connectedAddress}
-            adminAddress={adminAddress}
-            styles={styles}
-          />
+          <div style={{ padding: '1.5rem', color: styles.text }}>
+            Migration is disabled. The screens are still in the project and are not available from this tab.
+          </div>
         )}
 
         {activeTab === 'tournaments' && (

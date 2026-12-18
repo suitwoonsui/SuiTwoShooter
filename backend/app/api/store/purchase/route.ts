@@ -16,10 +16,17 @@ import { getBadgeService } from '@/lib/services/badge/core/badge-service';
 import { getDiscounts } from '@/lib/services/badge/utilities/badge-utilities';
 import { getGameConfigService } from '@/lib/services/config/game-config/game-config-service';
 import { getMEWSDecimals } from '@/lib/services/payments/converter/price-converter';
-import { buildBatchViaChannel } from '@/lib/services/platform/client/platform-client';
+import {
+  buildBatchViaChannel,
+  buildPlatformCallOptions,
+  callPlatformBackend,
+  getAppExecutorCapObjectIdFromEnv,
+  getCorridorCapabilityObjectIdFromEnv,
+} from '@/lib/services/platform/client/platform-client';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
 import { toDynamicProvisionKey } from '@/lib/services/store/catalog/item-id';
-import { callPlatformBackend, buildPlatformCallOptions, getCorridorCapabilityObjectIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { resolveAppHoldingsObjectId } from '@/lib/services/platform/reservoir/wallet-holdings';
+import { getConfig } from '@/config/config';
 
 // Handle CORS preflight
 export async function OPTIONS(request: NextRequest) {
@@ -305,15 +312,27 @@ export const POST = withApiHandler(
         'CORRIDOR_CAPABILITY_OBJECT_ID (or _TESTNET/_MAINNET) is required for paid checkout.'
       );
     }
+    const appExecutorCap = getAppExecutorCapObjectIdFromEnv();
+    if (!appExecutorCap?.startsWith('0x')) {
+      throw new PlatformError(
+        PlatformErrorCode.CONFIG_INVALID,
+        'APP_EXECUTOR_CAP_OBJECT_ID (or _TESTNET/_MAINNET) is required for paid checkout.'
+      );
+    }
 
     const cartLines: Array<{ offerId: string; redeemCount: number }> =
       lines.map((l) => ({ offerId: String(l.offerId).trim(), redeemCount: Number(l.redeemCount) }));
 
-    PlatformLogger.info('Building single-transaction cart purchase via Channel', {
+    const platformOptions = buildPlatformCallOptions(request);
+    // Prefer known bag id when present; Channel ensureHoldings resolves or returns create-holdings phase.
+    const holdingsObjectId = await resolveAppHoldingsObjectId(playerAddress, platformOptions);
+
+    PlatformLogger.info('Building cart purchase via Channel (ensureHoldings)', {
       playerAddress,
       paymentToken,
       totalTokenAmount: conversionResult.tokenAmount,
       cartLineCount: cartLines.length,
+      hasHoldingsObjectId: Boolean(holdingsObjectId),
     });
 
     const buildResult = await buildBatchViaChannel(
@@ -323,17 +342,24 @@ export const POST = withApiHandler(
             operationId: 'store-cart-purchase',
             params: {
               senderAddress: playerAddress,
-              // Admin address no longer needed: Reservoir transfers payment to `ReservoirSystem.admin` inside the paid purchase.
               tokenType: paymentToken as 'SUI' | 'MEWS' | 'USDC',
               amount: conversionResult.tokenAmount,
               corridorCapabilityObjectId: getCorridorCapabilityObjectIdFromEnv(),
+              fulfillmentSigner: 'player',
               playerAddress,
+              recipientAddress: adminAddress,
+              ensureHoldings: true,
+              allowAppExecutorSpend: true,
+              custody: 'shared',
+              binding: 'app',
+              appExecutorCapObjectId: appExecutorCap,
+              ...(holdingsObjectId ? { holdingsObjectId } : {}),
               lines: cartLines,
             },
           },
         ],
       },
-      buildPlatformCallOptions(request)
+      platformOptions
     );
 
     if (!buildResult.success || !buildResult.transactions?.[0]) {
@@ -345,6 +371,23 @@ export const POST = withApiHandler(
 
     const transaction = buildResult.transactions[0];
     const gasEstimate = buildResult.gasEstimateMist != null ? String(buildResult.gasEstimateMist) : undefined;
+    const phase =
+      typeof (buildResult as { phase?: string }).phase === 'string'
+        ? (buildResult as { phase?: string }).phase
+        : undefined;
+
+    if (phase === 'create-holdings') {
+      return {
+        success: true,
+        phase: 'create-holdings',
+        transaction,
+        gasEstimate,
+        message:
+          (buildResult as { message?: string }).message ||
+          'Sign to create your play wallet, then checkout continues.',
+        playerAddress,
+      };
+    }
 
     PlatformLogger.info('Store cart purchase transaction built successfully', {
       playerAddress,
@@ -357,15 +400,14 @@ export const POST = withApiHandler(
 
     return {
       success: true,
-      // Backward-compatible field name used by the existing frontend store flow.
-      // This is a single cart PTB: payment + stockroom redeem + reservoir grant.
       transaction,
+      requiresExecutorCosign: false,
       gasEstimate,
       totalUSD: totalUSD.toFixed(2),
       originalTotalUSD: priceResult.totalUSD.toFixed(2),
       discountApplied: appliedDiscount,
       totalToken: conversionResult.tokenAmount,
-      totalTokenDisplay, // Human-readable formatted amount (matches wallet confirmation)
+      totalTokenDisplay,
       paymentToken,
       lines: cartLines,
       playerAddress,

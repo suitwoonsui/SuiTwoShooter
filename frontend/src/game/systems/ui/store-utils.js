@@ -136,6 +136,70 @@ function formatUsdPrice(price) {
   });
 }
 
+function escapeStorePriceText(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Shelf price before a catalog discount such as a bundle markdown. `payUsd` is the offer price. */
+function storeListUsdBeforeOfferDiscount(payUsd, discountPct) {
+  const pay = Number(payUsd);
+  const pct = Number(discountPct);
+  if (!(pay > 0) || !(pct > 0) || pct >= 100) return pay;
+  return pay / (1 - pct / 100);
+}
+
+function storeDiscountPctFromOffer(offer) {
+  if (!offer || typeof offer !== 'object') return 0;
+  if (typeof offer.bundleDiscountPct === 'number' && Number.isFinite(offer.bundleDiscountPct)) {
+    return Math.max(0, Math.min(100, offer.bundleDiscountPct));
+  }
+  const raw = offer.additionalData ?? offer.additional_data;
+  if (typeof raw !== 'string' || !raw.trim()) return 0;
+  try {
+    const parsed = JSON.parse(raw);
+    const n = parsed?.discountPct ?? parsed?.bundleDiscountPct;
+    if (typeof n === 'number' && Number.isFinite(n)) return Math.max(0, Math.min(100, n));
+  } catch (_) {
+    /* ignore */
+  }
+  return 0;
+}
+
+/** "15% off · save $0.05" when the price the player pays is below the list price. */
+function storeDiscountLabel(listUsd, payUsd) {
+  const list = Number(listUsd);
+  const pay = Number(payUsd);
+  if (!Number.isFinite(list) || !Number.isFinite(pay) || !(list > pay + 0.0001)) return '';
+  const saved = list - pay;
+  const pct = list > 0 ? Math.round((saved / list) * 100) : 0;
+  const save = `save ${formatUsdPrice(saved)}`;
+  return pct > 0 ? `${pct}% off · ${save}` : save;
+}
+
+/** Token amount on the first line, dollar amount underneath, savings when any discount applies. */
+function storePriceCaptionInnerHtml(tokenNow, tokenWas, usdNow, usdWas) {
+  const label = storeDiscountLabel(usdWas, usdNow);
+  const wasToken = label && tokenWas ? escapeStorePriceText(tokenWas) : '';
+  const usdWasHtml = label
+    ? `<span class="store-item-price-usd-was">${escapeStorePriceText(formatUsdPrice(usdWas))}</span> `
+    : '';
+  const saveHtml = label
+    ? `<span class="store-item-price-save">${escapeStorePriceText(label)}</span>`
+    : '';
+  return (
+    '<span class="store-item-price-line">' +
+      `<span class="store-item-price-was" ${wasToken ? '' : 'hidden'}>${wasToken}</span>` +
+      `<span class="store-item-price-now">${escapeStorePriceText(tokenNow)}</span>` +
+    '</span>' +
+    `<span class="store-item-price-usd">${usdWasHtml}${escapeStorePriceText(formatUsdPrice(usdNow))}</span>` +
+    saveHtml
+  );
+}
+
 /**
  * Normalize badge tier from API (number or numeric string). Tier 0 is valid — never use `tier || 1`.
  * @param {unknown} raw

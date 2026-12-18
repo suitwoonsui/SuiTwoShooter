@@ -34,6 +34,7 @@ export const GET = withApiHandler(
     // Get limit from query params (default 100)
     const { searchParams } = new URL(request.url);
     const limit = parseInt(searchParams.get('limit') || '100', 10);
+    const playerAddress = searchParams.get('playerAddress')?.trim() || undefined;
 
     PlatformLogger.info('🏆 [LEADERBOARD API] Request parameters', {
       tournamentObjectId,
@@ -79,7 +80,8 @@ export const GET = withApiHandler(
     
     const leaderboardResult = await tournamentService.getTournamentLeaderboard(
       tournamentObjectId,
-      limit
+      limit,
+      playerAddress
     );
 
     if (!leaderboardResult.success) {
@@ -112,6 +114,7 @@ export const GET = withApiHandler(
       success: true,
       tournament: tournamentResult.tournament,
       leaderboard: leaderboardResult.leaderboard || [],
+      viewer: leaderboardResult.viewer ?? null,
       limit,
     };
   }

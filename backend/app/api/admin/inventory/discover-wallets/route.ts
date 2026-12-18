@@ -8,7 +8,7 @@ import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
 import { withApiHandler } from '@/lib/api/api-handler';
 import { getAdminWalletService } from '@/lib/services/wallet/admin/admin-wallet-service';
-import { callPlatformBackend, buildPlatformCallOptions, getEcosystemIdFromEnv } from '@/lib/services/platform/client/platform-client';
+import { callPlatformBackend, buildPlatformCallOptions } from '@/lib/services/platform/client/platform-client';
 
 export async function OPTIONS(request: NextRequest) {
   return handleCorsPreflight(request);
@@ -21,16 +21,16 @@ export const GET = withApiHandler(async (request: NextRequest) => {
     throw new Error('Unauthorized. X-Admin-Wallet must match the game admin.');
   }
   const { searchParams } = new URL(request.url);
-  const contract = searchParams.get('contract') || 'new';
-  const ecosystemId = searchParams.get('ecosystemId')?.trim() || getEcosystemIdFromEnv();
   const offset = searchParams.get('offset');
   const limit = searchParams.get('limit');
-  // Platform admin discovery is corridor-scoped; do not send legacy ecosystem/app identity.
-  // Keep query params for UI pagination only.
   const path =
-    `api/admin/inventory/discover-wallets?contract=${encodeURIComponent(contract)}` +
-    (offset != null ? `&offset=${encodeURIComponent(offset)}` : '') +
-    (limit != null ? `&limit=${encodeURIComponent(limit)}` : '');
+    `api/admin/inventory/discover-wallets` +
+    (offset != null || limit != null
+      ? `?${new URLSearchParams({
+          ...(offset != null ? { offset } : {}),
+          ...(limit != null ? { limit } : {}),
+        }).toString()}`
+      : '');
   return callPlatformBackend<{ success: boolean; wallets?: string[]; count?: number }>(path, {
     method: 'GET',
     ...buildPlatformCallOptions(request),

@@ -2,7 +2,7 @@
 // Notify Tournament Created API
 // ==========================================
 // Called by frontend after successful tournament creation.
-// Distribution and move-to-past are scheduled on the platform (Tide); no game scheduler.
+// Advance-to-pending and distribution run in the app lifecycle cycle (/api/cron/lifecycle).
 
 import { NextRequest } from 'next/server';
 import { handleCorsPreflight } from '@/lib/cors';
@@ -50,7 +50,7 @@ export const POST = withApiHandler(
 
     const tournament = result.tournament;
 
-    PlatformLogger.info('🏆 [NOTIFY CREATED] Tournament creation acknowledged; platform Tide handles distribution', {
+    PlatformLogger.info('🏆 [NOTIFY CREATED] Tournament creation acknowledged; lifecycle cycle handles advance and distribution', {
       tournamentId: tournament.tournamentId,
       name: tournament.name,
       endTime: new Date(tournament.endTime).toISOString(),
@@ -58,7 +58,7 @@ export const POST = withApiHandler(
 
     return {
       success: true,
-      message: 'Tournament created. Distribution is handled by the platform (Tide).',
+      message: 'Tournament created. Advance and distribution are handled by the app lifecycle cycle.',
       tournament: {
         tournamentId: tournament.tournamentId,
         name: tournament.name,

@@ -33,6 +33,7 @@ const MENU_SCRIPTS = [
   'src/game/systems/ui/menu-service.js',
   
   // Wallet Service (NEW - handles wallet connection, disconnection, UI updates)
+  'src/game/systems/ui/aqueduct-wallet-connect.js',
   'src/game/systems/ui/wallet-service.js',
   
   // Game Service (NEW - handles game lifecycle: start, stop, readiness)
@@ -47,9 +48,13 @@ const MENU_SCRIPTS = [
   // Token Balance Utils (NEW - consolidated token balance fetching)
   'src/game/systems/ui/token-balance-utils.js',     // Token balance utilities (MEWS, SUI, USDC)
   
+  // Shared room title row (store, leaderboard, how to play, tournaments)
+  'src/game/systems/ui/room-header.js',
+
   // Store Modules (NEW - extracted from store-ui.js)
   'src/game/systems/ui/store-utils.js',              // Price/formatting utilities
   'src/game/systems/ui/store-offer-utils.js',        // Shared offerId + price resolution (cart + cards + tabs)
+  'src/game/systems/ui/store-icons.js',              // One icon per id (credits, tickets, items)
   'src/game/systems/ui/store-data-sources.js',       // Game-config + token prices (single read path)
   'src/game/systems/ui/store-item-loader.js',        // Item loading from backend
   'src/game/systems/ui/store-item-rendering.js',     // Item card rendering
@@ -503,121 +508,7 @@ function loadScripts(scripts, type = 'scripts') {
       onScriptLoad(); // Still count it so we can continue
     }
     
-    // Load wallet module separately (only for menu scripts)
-    // Note: WalletService.initialize() will be called after all menu scripts load
-    if (type === 'menu') {
-      const resolveWalletBaseUrl = async () => {
-        const configured = window.GAME_CONFIG?.WALLET_MODULE_URL;
-
-        const apiBase = window.GAME_CONFIG?.API_BASE_URL;
-        const hostname = typeof window !== 'undefined' && window.location ? window.location.hostname : '';
-        const isLocalhost =
-          hostname === 'localhost' ||
-          hostname === '127.0.0.1' ||
-          hostname === '0.0.0.0' ||
-          hostname.startsWith('192.168.') ||
-          hostname.startsWith('10.');
-
-        // Production: game backend resolves wallet URL from PLATFORM_BACKEND_URL (never localhost).
-        if (!isLocalhost && apiBase) {
-          try {
-            const u = new URL(String(apiBase), window.location.origin);
-            const path = u.pathname.replace(/\/+$/, '');
-            const configPath = path.endsWith('/api') ? `${path}/config` : '/api/config';
-            const configUrl = `${u.origin}${configPath}?source=wallet-loader`;
-            const resp = await fetch(configUrl, { method: 'GET', cache: 'no-store' });
-            if (resp.ok) {
-              const json = await resp.json();
-              if (json?.success === true && typeof json.walletModuleUrl === 'string' && json.walletModuleUrl.length > 0) {
-                return json.walletModuleUrl;
-              }
-            }
-            console.error('❌ [WALLET] Game /api/config did not return walletModuleUrl', {
-              status: resp.status,
-              apiBase,
-            });
-          } catch (e) {
-            console.error('❌ [WALLET] Failed to fetch game /api/config', e);
-          }
-        }
-
-        if (configured && !String(configured).includes('your-base-backend.vercel.app') && !String(configured).includes('localhost')) {
-          return configured;
-        }
-
-        if (isLocalhost) {
-          return 'http://localhost:3000/wallet-api.umd.cjs';
-        }
-
-        throw new Error('Wallet module URL unavailable. Set PLATFORM_BACKEND_URL on the game backend and redeploy.');
-      };
-
-      const withWalletCacheBust = (baseUrl) => {
-        // Add a cache-buster to prevent sticky "downloaded as attachment / wrong MIME" caching from earlier runs.
-        try {
-          const u = new URL(baseUrl, window.location.origin);
-          u.searchParams.set('v', String(Date.now()));
-          return u.toString();
-        } catch (_) {
-          const sep = String(baseUrl).includes('?') ? '&' : '?';
-          return `${baseUrl}${sep}v=${Date.now()}`;
-        }
-      };
-
-      const loadWalletBundleOnce = (walletModuleUrl, attempt) =>
-        new Promise((resolveWallet) => {
-          const walletScript = document.createElement('script');
-          walletScript.src = walletModuleUrl;
-          walletScript.async = true;
-          walletScript.dataset.walletBundle = 'true';
-          walletScript.dataset.walletAttempt = String(attempt);
-
-          walletScript.onload = function () {
-            console.log('✅ Wallet bundle loaded', {
-              attempt,
-              hasWalletAPI: typeof window.WalletAPI !== 'undefined',
-              walletApiType: typeof window.WalletAPI,
-            });
-            if (typeof window.WalletAPI === 'undefined') {
-              console.error('❌ WalletAPI global missing after loading wallet module', { walletModuleUrl, attempt });
-            }
-            resolveWallet({ ok: true });
-          };
-
-          walletScript.onerror = function (e) {
-            console.error('❌ Failed to load wallet module', {
-              walletModuleUrl,
-              attempt,
-              eventType: e && e.type,
-            });
-            resolveWallet({ ok: false });
-          };
-
-          document.head.appendChild(walletScript);
-        });
-
-      // Best-effort: retry once if load fails or WalletAPI didn't materialize.
-      (async () => {
-        try {
-          const baseUrl = await resolveWalletBaseUrl();
-          const walletModuleUrl = withWalletCacheBust(baseUrl);
-          console.log('📦 Loading wallet module from:', walletModuleUrl, { baseUrl });
-
-          const r1 = await loadWalletBundleOnce(walletModuleUrl, 1);
-          if (typeof window.WalletAPI !== 'undefined') return;
-          if (!r1.ok || typeof window.WalletAPI === 'undefined') {
-            console.warn('⚠️ Wallet bundle retrying (WalletAPI still missing)', {
-              hasWalletAPI: typeof window.WalletAPI !== 'undefined',
-            });
-            const retryUrl = withWalletCacheBust(baseUrl);
-            await loadWalletBundleOnce(retryUrl, 2);
-          }
-        } catch (walletErr) {
-          console.error('❌ [WALLET] Could not resolve wallet module URL', walletErr);
-        }
-      })();
-    }
-    
+    // The wallet module is loaded by ensureWalletApi inside WalletService.
     // Load all scripts (skip if already loaded)
     scripts.forEach((src, index) => {
       if (isScriptLoaded(src)) {

@@ -42,20 +42,20 @@ function updateStoreStateReference() {
  * Follows the leaderboard modal pattern
  * Now delegates to StoreService
  */
-async function showStore(context = 'main-menu', skipUpgradeCheck = false) {
-  console.log('🛒 showStore() called', { context });
+async function showStore(context = 'main-menu', skipUpgradeCheck = false, landing = null) {
+  console.log('🛒 showStore() called', { context, landing });
   
   // Update local state reference
   updateStoreStateReference();
   
   // Show loading dialog immediately so the user gets instant feedback
   if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.show) {
-    MenuPanelLoading.show('Loading store... Please wait');
+    MenuPanelLoading.show(landing === 'inventory' ? 'Opening your inventory.' : 'Opening the store.');
   }
   
   // Delegate to StoreService if available
   if (typeof StoreService !== 'undefined' && StoreService.show) {
-    await StoreService.show(context, skipUpgradeCheck);
+    await StoreService.show(context, skipUpgradeCheck, landing);
     // Update local reference after service call
     updateStoreStateReference();
     return;
@@ -63,25 +63,11 @@ async function showStore(context = 'main-menu', skipUpgradeCheck = false) {
   
   // Fallback: original implementation
   console.warn('⚠️ [STORE] StoreService not available, using fallback');
-  
-  // Check if wallet is connected
-  let walletAddress = null;
-  if (typeof getWalletAddress === 'function') {
-    walletAddress = getWalletAddress();
-  } else if (window.walletAPIInstance && window.walletAPIInstance.isConnected()) {
-    walletAddress = window.walletAPIInstance.getAddress();
-  }
-  
-  if (!walletAddress) {
-    // Show wallet connection modal
-    showStoreWalletConnectModal();
-    if (typeof MenuPanelLoading !== 'undefined' && MenuPanelLoading.hide) {
-      MenuPanelLoading.hide();
-    }
-    return;
-  }
-  
-  await showStoreInternal(context);
+  await showStoreInternal(context, landing);
+}
+
+function showInventory() {
+  return showStore('main-menu', false, 'inventory');
 }
 
 /**
@@ -103,6 +89,32 @@ async function showStore(context = 'main-menu', skipUpgradeCheck = false) {
 // Functions: showStoreWalletConnectModal, handleStoreWalletConnect, 
 //           cancelStoreWalletConnect, closeStoreWalletConnectModal
 // These functions are now loaded from the store-wallet-connection.js module
+
+/**
+ * Keep the store open for a credit/ticket purchase click.
+ * Those buttons replace their label during the click. The clicked icon is then
+ * detached, and the store's outside-click handler would otherwise close the modal.
+ * @param {Event} [event]
+ */
+function beginStorePurchaseClick(event) {
+  if (event && typeof event.preventDefault === 'function') {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.storePurchase = '1';
+  }
+}
+
+function endStorePurchaseClick() {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    delete document.documentElement.dataset.storePurchase;
+  }
+}
+
+function isStorePurchaseClick() {
+  return typeof document !== 'undefined' && document.documentElement?.dataset?.storePurchase === '1';
+}
 
 /**
  * Hide store modal
@@ -298,6 +310,9 @@ async function setPaymentToken(token) {
 if (typeof window !== 'undefined') {
   window.showStore = showStore;
   window.hideStore = hideStore;
+  window.beginStorePurchaseClick = beginStorePurchaseClick;
+  window.endStorePurchaseClick = endStorePurchaseClick;
+  window.isStorePurchaseClick = isStorePurchaseClick;
   window.setPaymentToken = setPaymentToken;
   window.selectStoreItem = selectStoreItem;
   window.addItemToSelection = addItemToSelection;

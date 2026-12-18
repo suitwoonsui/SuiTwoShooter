@@ -740,6 +740,12 @@ export function MergeRecipeBuilder(props: {
             </button>
           </div>
 
+          {initResult && (
+            <div style={{ marginBottom: '0.75rem', color: initResult.success ? styles.textSuccess : styles.textError, fontSize: '0.9rem' }}>
+              {initResult.success ? (initResult.message || 'Initialized default recipes.') : `Error: ${initResult.error || 'Unknown error'}`}
+            </div>
+          )}
+
           {leftTab === 'items' && (
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
@@ -760,12 +766,6 @@ export function MergeRecipeBuilder(props: {
                   {initLoading ? 'Initializing...' : '⚙️ Initialize default recipes'}
                 </button>
               </div>
-
-              {initResult && (
-                <div style={{ marginTop: '0.5rem', color: initResult.success ? styles.textSuccess : styles.textError, fontSize: '0.9rem' }}>
-                  {initResult.success ? (initResult.message || 'Initialized default recipes.') : `Error: ${initResult.error || 'Unknown error'}`}
-                </div>
-              )}
 
               {catalogError && (
                 <div style={{ marginTop: '0.75rem', color: styles.textSecondary, fontSize: '0.85rem' }}>

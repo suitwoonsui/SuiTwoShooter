@@ -168,6 +168,14 @@ async function loadStatsPayloadForWallet(walletAddress, options = {}) {
  * Update best score / games played on the main menu (same cache key as fetchRegistryGames: stats:${address}).
  * @param {{ forceRefresh?: boolean }} [options] - When true, bypass apiRequestCache (e.g. after a run or forced GameDataFlow load).
  */
+/** A recorded regular game (Hydroscope totalGames), not a demo or a tournament run. */
+async function walletHasRecordedGame(walletAddress) {
+  if (!walletAddress || typeof loadStatsPayloadForWallet !== 'function') return false;
+  const data = await loadStatsPayloadForWallet(walletAddress);
+  const totalGames = Number(data && data.totalGames);
+  return Number.isFinite(totalGames) && totalGames >= 1;
+}
+
 async function updateMenuStats(options = {}) {
   const forceRefresh = Boolean(options && options.forceRefresh);
   const bestScoreElement = document.getElementById('bestScoreDisplay');
@@ -230,9 +238,123 @@ function invalidateMenuStatsCacheForConnectedWallet() {
   }
 }
 
+const PLAYER_COPY_MISS = 'the chain write succeeded but the stored copy was not updated';
+
+function rememberGamePassCopy(address, gamePass) {
+  if (!gamePass || !window.GamePassService) return;
+  const credits = gamePass.gamesRemaining ?? gamePass.credits ?? 0;
+  const ticketCount = gamePass.ticketCount ?? gamePass.tickets ?? 0;
+  window.GamePassService._statusCache = {
+    success: true,
+    playerAddress: address,
+    credits,
+    ticketCount,
+    gamesRemaining: credits,
+    hasPass: credits > 0,
+    isActive: credits > 0,
+  };
+  window.GamePassService._cacheTimestamp = Date.now();
+  if (window.GamePassDisplay && typeof window.GamePassDisplay._rememberStatus === 'function') {
+    window.GamePassDisplay._rememberStatus(address, credits, ticketCount);
+  }
+  if (window.GamePassDisplay && typeof window.GamePassDisplay.updateMainMenuDisplay === 'function') {
+    window.GamePassDisplay.updateMainMenuDisplay(credits, ticketCount);
+  }
+}
+
+async function storeEnteredTournaments(address) {
+  const base = String(
+    window.GameApi
+      ? window.GameApi.getBaseUrl()
+      : (window.GAME_CONFIG?.GAME_BACKEND_URL || window.GAME_CONFIG?.API_BASE_URL || 'http://localhost:3001/api')
+  ).replace(/\/?$/, '');
+  const response = await fetch(`${base}/tournaments/my-tournaments?playerAddress=${encodeURIComponent(address)}`, {
+    cache: 'no-store',
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || data.success !== true || !Array.isArray(data.tournaments)) {
+    throw new Error(data && data.error ? data.error : PLAYER_COPY_MISS);
+  }
+  window.__prefetchedMyTournaments = {
+    success: true,
+    tournaments: data.tournaments,
+    address,
+    at: Date.now(),
+    playerTicketCount: data.playerTicketCount,
+  };
+}
+
+/**
+ * Store the player slices a write changed. The caller reports success only after this resolves.
+ * @param {string} address
+ * @param {{ playerCopy?: object, stats?: boolean, gamePass?: boolean, inventory?: boolean, entered?: boolean, tournamentScore?: boolean }} spec
+ */
+async function commitPlayerSlicesAfterWrite(address, spec) {
+  const copy = spec && spec.playerCopy ? spec.playerCopy : null;
+  if (!address) throw new Error(PLAYER_COPY_MISS);
+
+  if (spec && spec.stats) {
+    if (copy && copy.stats && window.apiRequestCache) {
+      window.apiRequestCache.set(`stats:${address}`, copy.stats, null, address);
+    } else {
+      const data = await loadStatsPayloadForWallet(address, { forceRefresh: true });
+      if (!data || data.success === false) throw new Error(PLAYER_COPY_MISS);
+    }
+  }
+
+  if (spec && spec.gamePass) {
+    if (copy && copy.gamePass) rememberGamePassCopy(address, copy.gamePass);
+    else if (window.GamePassDisplay && typeof window.GamePassDisplay.refresh === 'function') {
+      await window.GamePassDisplay.refresh(address, true, false, false);
+    } else {
+      throw new Error(PLAYER_COPY_MISS);
+    }
+  }
+
+  if (spec && spec.inventory) {
+    if (copy && copy.inventory && window.PlayerInventoryCache) {
+      window.PlayerInventoryCache.setInventory(address, copy.inventory, { source: 'player-copy' });
+    } else if (window.PlayerInventoryCache) {
+      await window.PlayerInventoryCache.fetchPlayerInventoryAndCache(address, { forceRefresh: true });
+    } else {
+      throw new Error(PLAYER_COPY_MISS);
+    }
+  }
+
+  if (spec && spec.entered) {
+    await storeEnteredTournaments(address);
+  }
+
+  if (spec && spec.tournamentScore && copy && copy.tournamentScore) {
+    const score = copy.tournamentScore;
+    const prev = window.__prefetchedMyTournaments;
+    if (prev && prev.address === address && Array.isArray(prev.tournaments)) {
+      window.__prefetchedMyTournaments = {
+        ...prev,
+        at: Date.now(),
+        tournaments: prev.tournaments.map((row) => (
+          row && row.objectId === score.objectId
+            ? {
+                ...row,
+                playerData: {
+                  ...(row.playerData || {}),
+                  hasEntered: true,
+                  score: score.score,
+                  rank: score.rank,
+                },
+              }
+            : row
+        )),
+      };
+    }
+  }
+}
+
 if (typeof window !== 'undefined') {
+  window.commitPlayerSlicesAfterWrite = commitPlayerSlicesAfterWrite;
   window.invalidateMenuStatsCacheForConnectedWallet = invalidateMenuStatsCacheForConnectedWallet;
   window.loadStatsPayloadForWallet = loadStatsPayloadForWallet;
+  window.walletHasRecordedGame = walletHasRecordedGame;
 }
 
 // Apply settings to the game
